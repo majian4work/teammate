@@ -747,6 +747,20 @@ pub(crate) fn shorten_path_display(path: &str) -> String {
     }
 }
 
+pub(crate) const MAX_CACHED_HISTORY_PAGES: usize = 3;
+pub(crate) const HISTORY_PAGE_SIZE: u32 = 500;
+pub(crate) const PREFETCH_THRESHOLD_LOCAL_LINES: usize = 250;
+pub(crate) const PREFETCH_THRESHOLD_REMOTE_LINES: usize = 500;
+pub(crate) const SCROLLBAR_DRAG_FETCH_DEBOUNCE_MS: u64 = 80;
+
+#[derive(Debug, Clone)]
+pub(crate) struct CachedHistoryPage {
+    pub(crate) start_seq: u64,
+    pub(crate) end_seq: u64,
+    pub(crate) rows: Vec<tmate_term::RenderRow>,
+    pub(crate) last_used_tick: u64,
+}
+
 /// Live terminal state for one session: raw-offset bookkeeping for the 250ms PTY-output poll
 /// loop, plus a real VT100 grid (`alacritty_terminal`) fed from that polled output so the
 /// center pane can render actual colors/cursor-addressed redraws instead of flat stripped text.
@@ -763,6 +777,21 @@ pub struct PaneTerminalBuffer {
     pub selecting: bool,
     pub selection_anchor: Option<GridPoint>,
     pub hovered_link: Option<HoveredLink>,
+    pub scrollbar: tmate_term::ScrollbarState,
+    /// Runner-authoritative total scrollback lines (reported on change via `TerminalChunk` / `HistoryPage`).
+    pub runner_total_history_lines: u64,
+    /// Runner-authoritative generation; any change invalidates `history_pages`.
+    pub history_generation: u64,
+    /// Virtual scroll offset (`0` = live bottom, up to `effective_total_history_lines()`).
+    pub virtual_display_offset: usize,
+    /// Strictly bounded 3-page LRU cache of parsed runner history rows.
+    pub(crate) history_pages: Vec<CachedHistoryPage>,
+    pub(crate) history_lru_tick: u64,
+    /// Flipped to `false` silently when talking to an older runner/daemon without `scrollback_paging`.
+    pub history_paging_supported: bool,
+    pub history_fetch_in_flight: bool,
+    pub history_pending_before_seq: Option<u64>,
+    pub history_drag_debounce_gen: u64,
 }
 
 impl PaneTerminalBuffer {
@@ -780,6 +809,16 @@ impl PaneTerminalBuffer {
             selecting: false,
             selection_anchor: None,
             hovered_link: None,
+            scrollbar: tmate_term::ScrollbarState::new(),
+            runner_total_history_lines: 0,
+            history_generation: 0,
+            virtual_display_offset: 0,
+            history_pages: Vec::new(),
+            history_lru_tick: 0,
+            history_paging_supported: true,
+            history_fetch_in_flight: false,
+            history_pending_before_seq: None,
+            history_drag_debounce_gen: 0,
         }
     }
 
@@ -797,7 +836,231 @@ impl PaneTerminalBuffer {
             selecting: false,
             selection_anchor: None,
             hovered_link: None,
+            scrollbar: tmate_term::ScrollbarState::new(),
+            runner_total_history_lines: 0,
+            history_generation: 0,
+            virtual_display_offset: 0,
+            history_pages: Vec::new(),
+            history_lru_tick: 0,
+            history_paging_supported: true,
+            history_fetch_in_flight: false,
+            history_pending_before_seq: None,
+            history_drag_debounce_gen: 0,
         }
+    }
+
+    /// Total scrollback history lines addressable by the scrollbar and virtual viewport.
+    pub(crate) fn effective_total_history_lines(&self) -> usize {
+        if self.grid.is_alt_screen() {
+            return 0;
+        }
+        let local = self.grid.history_size();
+        if self.history_paging_supported {
+            (self.runner_total_history_lines as usize).max(local)
+        } else {
+            local
+        }
+    }
+
+    pub(crate) fn effective_display_offset(&self) -> usize {
+        if self.grid.is_alt_screen() {
+            return 0;
+        }
+        self.virtual_display_offset
+            .min(self.effective_total_history_lines())
+    }
+
+    pub(crate) fn set_virtual_display_offset(&mut self, offset: usize) {
+        let clamped = offset.min(self.effective_total_history_lines());
+        self.virtual_display_offset = clamped;
+        let local_hist = self.grid.history_size();
+        self.grid.set_display_offset(clamped.min(local_hist));
+    }
+
+    pub(crate) fn scroll_virtual_display(&mut self, delta_lines: i32) {
+        let cur = self.effective_display_offset() as i64;
+        let max_off = self.effective_total_history_lines() as i64;
+        let next = (cur + delta_lines as i64).clamp(0, max_off) as usize;
+        self.set_virtual_display_offset(next);
+    }
+
+    pub(crate) fn scroll_virtual_to_bottom(&mut self) {
+        self.set_virtual_display_offset(0);
+    }
+
+    pub(crate) fn scroll_virtual_to_line(&mut self, grid_line: i32) {
+        let rows = self.grid.rows() as i32;
+        if grid_line >= 0 && grid_line < rows {
+            self.set_virtual_display_offset(0);
+            return;
+        }
+        let half = rows / 2;
+        let desired = (half - grid_line).max(0) as usize;
+        self.set_virtual_display_offset(desired);
+    }
+
+    pub(crate) fn apply_history_metadata(&mut self, total: Option<u64>, generation: Option<u64>) {
+        if let Some(gen_id) = generation
+            && gen_id != self.history_generation
+        {
+            self.history_generation = gen_id;
+            self.history_pages.clear();
+            self.history_pending_before_seq = None;
+        }
+        if let Some(tot) = total {
+            self.runner_total_history_lines = tot;
+        }
+        let clamped = self.effective_display_offset();
+        self.virtual_display_offset = clamped;
+        let local_hist = self.grid.history_size();
+        self.grid.set_display_offset(clamped.min(local_hist));
+    }
+
+    pub(crate) fn insert_history_page(
+        &mut self,
+        lines: &[tmate_protocol::TerminalHistoryLine],
+        total: u64,
+        generation: u64,
+    ) {
+        if generation != self.history_generation {
+            self.history_generation = generation;
+            self.history_pages.clear();
+        }
+        self.runner_total_history_lines = total;
+        if lines.is_empty() {
+            return;
+        }
+        let start_seq = lines[0].seq;
+        let end_seq = lines[lines.len() - 1].seq.saturating_add(1);
+        let ansi_refs: Vec<&str> = lines.iter().map(|l| l.ansi.as_str()).collect();
+        let rows = tmate_term::parse_ansi_lines_to_render_rows(&ansi_refs, self.grid.cols());
+        self.history_pages
+            .retain(|p| !(p.start_seq == start_seq && p.end_seq == end_seq));
+        self.history_lru_tick = self.history_lru_tick.saturating_add(1);
+        self.history_pages.push(CachedHistoryPage {
+            start_seq,
+            end_seq,
+            rows,
+            last_used_tick: self.history_lru_tick,
+        });
+        while self.history_pages.len() > MAX_CACHED_HISTORY_PAGES {
+            if let Some((oldest_idx, _)) = self
+                .history_pages
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, p)| p.last_used_tick)
+            {
+                self.history_pages.remove(oldest_idx);
+            } else {
+                break;
+            }
+        }
+    }
+
+    pub(crate) fn lookup_cached_history_row(&self, seq: u64) -> Option<&tmate_term::RenderRow> {
+        for page in &self.history_pages {
+            if seq >= page.start_seq && seq < page.end_seq {
+                return page.rows.get((seq - page.start_seq) as usize);
+            }
+        }
+        None
+    }
+
+    pub(crate) fn desired_prefetch_before_seq(&self, is_remote: bool) -> Option<u64> {
+        if !self.history_paging_supported || self.grid.is_alt_screen() {
+            return None;
+        }
+        let total = self.runner_total_history_lines as usize;
+        let local_hist = self.grid.history_size();
+        if total <= local_hist {
+            return None;
+        }
+        let local_start = total - local_hist;
+        let v = self.effective_display_offset();
+        let visible_rows = self.grid.rows();
+        let threshold = if is_remote {
+            PREFETCH_THRESHOLD_REMOTE_LINES
+        } else {
+            PREFETCH_THRESHOLD_LOCAL_LINES
+        };
+        let top_idx = total.saturating_sub(v);
+
+        if v > local_hist {
+            // Check visible rows above the local window for any cache miss first.
+            let vis_end = (top_idx + visible_rows).min(local_start);
+            for seq in top_idx..vis_end {
+                if self.lookup_cached_history_row(seq as u64).is_none() {
+                    let half = (HISTORY_PAGE_SIZE as usize) / 2;
+                    let target_before = (seq + half).min(local_start).max(seq + 1);
+                    return Some(target_before as u64);
+                }
+            }
+            // All visible rows are cached: prefetch one page ahead when approaching older boundary.
+            if top_idx > 0 {
+                let lookahead_seq = top_idx.saturating_sub(threshold);
+                if self
+                    .lookup_cached_history_row(lookahead_seq as u64)
+                    .is_none()
+                {
+                    return Some(top_idx as u64);
+                }
+            }
+            None
+        } else if v + threshold >= local_hist {
+            // Approaching top of local 2,000-line window: warm the page just above `local_start`.
+            let probe_seq = local_start.saturating_sub(1) as u64;
+            if self.lookup_cached_history_row(probe_seq).is_none() {
+                return Some(local_start as u64);
+            }
+            None
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn compose_paginated_rows(&self) -> Option<(Vec<tmate_term::RenderRow>, usize)> {
+        if self.grid.is_alt_screen() {
+            return None;
+        }
+        let v = self.effective_display_offset();
+        let local_hist = self.grid.history_size();
+        if v <= local_hist {
+            return None;
+        }
+        let total = self.effective_total_history_lines();
+        let local_start = total.saturating_sub(local_hist);
+        let visible_rows = self.grid.rows();
+        let top_idx = total.saturating_sub(v);
+        let mut rows = Vec::with_capacity(visible_rows);
+        for r in 0..visible_rows {
+            let idx = top_idx + r;
+            if idx < local_start {
+                if let Some(cached) = self.lookup_cached_history_row(idx as u64) {
+                    rows.push(cached.clone());
+                } else {
+                    rows.push(tmate_term::placeholder_render_row(r));
+                }
+            } else {
+                let grid_line = (idx as i32) - (total as i32);
+                rows.push(self.grid.snapshot_grid_line(grid_line));
+            }
+        }
+        Some((rows, v))
+    }
+
+    /// Compute overlay scrollbar thumb geometry for the current layout and scrollback state.
+    pub(crate) fn scrollbar_metrics(&self) -> Option<tmate_term::ScrollbarMetrics> {
+        let layout = self.layout.get();
+        let track_height =
+            (f32::from(layout.bounds_height) - tmate_term::SCROLLBAR_MARGIN_Y * 2.0).max(0.0);
+        let visible_rows = layout.rows.max(self.grid.rows());
+        tmate_term::ScrollbarMetrics::compute(
+            visible_rows,
+            self.effective_total_history_lines(),
+            self.effective_display_offset(),
+            self.grid.is_alt_screen(),
+            track_height,
+        )
     }
 }
 
@@ -977,6 +1240,8 @@ pub struct TmateApp {
     pub(crate) terminal_font: Font,
     pub(crate) terminal_font_size: f32,
     pub(crate) terminal_font_size_input: Entity<InputState>,
+    pub(crate) terminal_scrollback_lines: u32,
+    pub(crate) terminal_scrollback_lines_input: Entity<InputState>,
     pub(crate) term_search_open: bool,
     pub(crate) term_search_input: Entity<InputState>,
     pub(crate) term_search_matches: Vec<SearchMatch>,
@@ -1063,6 +1328,7 @@ pub struct TmateApp {
     pub(crate) upgrade_rollback_notice: Option<UpgradeRollbackNotice>,
     pub(crate) upgrade_rollback_dismissed: bool,
     pub(crate) checking_updates: bool,
+    pub(crate) last_update_check_failure_kind: Option<views::servers::UpdateCheckFailureKind>,
 
     // Interactive inputs
     pub(crate) diff_comment_input: Entity<InputState>,
@@ -1375,6 +1641,29 @@ impl TmateApp {
             },
         );
 
+        let terminal_scrollback_lines = tmate_protocol::DEFAULT_SCROLLBACK_LINES;
+        let terminal_scrollback_lines_input = cx.new(|cx| {
+            InputState::new(window, cx).default_value(terminal_scrollback_lines.to_string())
+        });
+        let terminal_scrollback_lines_sub = cx.subscribe_in(
+            &terminal_scrollback_lines_input,
+            window,
+            |this, entity, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                    let raw = entity.read(cx).value().to_string();
+                    if let Ok(parsed) = raw.trim().replace([',', '_', ' '], "").parse::<u32>() {
+                        this.set_terminal_scrollback_lines(parsed, cx);
+                    }
+                    let formatted = this.terminal_scrollback_lines.to_string();
+                    if raw != formatted {
+                        entity.update(cx, |st, cx| {
+                            st.set_value(formatted, window, cx);
+                        });
+                    }
+                }
+            },
+        );
+
         let files_filter_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder(t(initial_locale, TextKey::FilesFilterPlaceholder))
@@ -1676,8 +1965,8 @@ impl TmateApp {
                             {
                                 if let Some(buf) = this.terminal_buffers.get_mut(&sid) {
                                     buf.selection = None;
-                                    if buf.grid.display_offset() > 0 {
-                                        buf.grid.scroll_to_bottom();
+                                    if buf.effective_display_offset() > 0 {
+                                        buf.scroll_virtual_to_bottom();
                                     }
                                 }
                                 this.send_terminal_bytes(&sid, bytes, cx);
@@ -1835,6 +2124,8 @@ impl TmateApp {
             terminal_font,
             terminal_font_size,
             terminal_font_size_input,
+            terminal_scrollback_lines,
+            terminal_scrollback_lines_input,
             term_search_open: false,
             term_search_input,
             term_search_matches: Vec::new(),
@@ -1911,6 +2202,7 @@ impl TmateApp {
             upgrade_rollback_notice: None,
             upgrade_rollback_dismissed: false,
             checking_updates: false,
+            last_update_check_failure_kind: None,
             diff_comment_input,
             ns_server_id: "local".to_string(),
             ns_cwd_input,
@@ -1991,6 +2283,7 @@ impl TmateApp {
                 team_new_name_sub,
                 team_new_member_filter_sub,
                 terminal_font_size_sub,
+                terminal_scrollback_lines_sub,
                 files_filter_sub,
                 shortcuts_search_sub,
                 quick_switcher_sub,
@@ -2009,6 +2302,17 @@ impl TmateApp {
             Ok(snap) => {
                 app.local_protocol_mismatch = None;
                 app.sync_tabs_with_snapshot(&snap);
+                if let Some(lines) = snap
+                    .status
+                    .as_ref()
+                    .and_then(|s| s.terminal_scrollback_lines)
+                {
+                    let clamped = tmate_protocol::clamp_scrollback_lines(lines);
+                    app.terminal_scrollback_lines = clamped;
+                    app.terminal_scrollback_lines_input.update(cx, |st, cx| {
+                        st.set_value(clamped.to_string(), window, cx);
+                    });
+                }
                 app.snapshot = snap;
             }
             Err(tmate_client::ClientError::ProtocolMismatch {
@@ -3206,6 +3510,61 @@ mod tests {
     }
 
     #[test]
+    fn pane_terminal_buffer_paginates_lru_evicts_and_invalidates_generation() {
+        let mut buf = super::PaneTerminalBuffer::with_size(80, 10);
+        for i in 0..2_500 {
+            buf.grid.feed(format!("local-{i:04}\r\n").as_bytes());
+        }
+        assert_eq!(
+            buf.grid.history_size(),
+            tmate_term::DESKTOP_LOCAL_SCROLLBACK_LINES
+        );
+
+        buf.apply_history_metadata(Some(10_000), Some(1));
+        assert_eq!(buf.effective_total_history_lines(), 10_000);
+
+        buf.set_virtual_display_offset(1_800);
+        assert_eq!(buf.desired_prefetch_before_seq(false), Some(8_000));
+        assert!(buf.compose_paginated_rows().is_none());
+
+        let make_page = |start: u64| -> Vec<tmate_protocol::TerminalHistoryLine> {
+            (start..start + 500)
+                .map(|seq| tmate_protocol::TerminalHistoryLine {
+                    seq,
+                    ansi: format!("hist-{seq:05}"),
+                    wrapped: false,
+                })
+                .collect()
+        };
+        buf.insert_history_page(&make_page(7500), 10_000, 1);
+        buf.insert_history_page(&make_page(7000), 10_000, 1);
+        buf.insert_history_page(&make_page(6500), 10_000, 1);
+        buf.insert_history_page(&make_page(6000), 10_000, 1);
+        assert_eq!(buf.history_pages.len(), super::MAX_CACHED_HISTORY_PAGES);
+        assert!(buf.lookup_cached_history_row(7500).is_none());
+        assert!(buf.lookup_cached_history_row(6000).is_some());
+
+        buf.set_virtual_display_offset(3_995);
+        let (rows, v_off) = buf
+            .compose_paginated_rows()
+            .expect("should compose paginated rows above local window");
+        assert_eq!(v_off, 3_995);
+        assert_eq!(rows.len(), 10);
+
+        buf.apply_history_metadata(Some(5_000), Some(2));
+        assert!(buf.history_pages.is_empty());
+        assert_eq!(buf.history_generation, 2);
+        assert_eq!(buf.effective_total_history_lines(), 5_000);
+
+        buf.history_paging_supported = false;
+        assert_eq!(
+            buf.effective_total_history_lines(),
+            tmate_term::DESKTOP_LOCAL_SCROLLBACK_LINES
+        );
+        assert!(buf.desired_prefetch_before_seq(false).is_none());
+    }
+
+    #[test]
     fn bootstrap_progress_formats_all_stages_in_en_and_zh() {
         let delegating = super::BootstrapProgressUi {
             stage: "delegating".into(),
@@ -3745,36 +4104,128 @@ mod tests {
                 t(Locale::En, TextKey::UpdatesLatestReleaseLabel)
             )
         );
-        assert_eq!(
+        // FU62: update-check errors & rate limits route to bottom-right notifications,
+        // never permanently occupying the Servers header summary slot.
+        assert!(
             super::views::servers::format_release_summary(
                 false,
                 None,
                 Some("DNS lookup failed"),
                 Locale::En
-            ),
-            t(Locale::En, TextKey::UpdatesCheckFailedStatus)
+            )
+            .is_empty()
         );
-        assert_eq!(
+        assert!(
             super::views::servers::format_release_summary(
                 false,
                 None,
                 Some("Failed to check GitHub Releases: Invoke-RestMethod : (403) Forbidden"),
                 Locale::En
-            ),
-            t(Locale::En, TextKey::UpdatesRateLimitedStatus)
+            )
+            .is_empty()
         );
-        assert_eq!(
+        assert!(
             super::views::servers::format_release_summary(
                 false,
                 None,
                 Some("HTTP 429 Too Many Requests"),
                 Locale::ZhCn
-            ),
-            t(Locale::ZhCn, TextKey::UpdatesRateLimitedStatus)
+            )
+            .is_empty()
         );
         assert!(
             super::views::servers::format_release_summary(false, None, None, Locale::En).is_empty()
         );
+    }
+
+    #[test]
+    fn update_check_failure_notice_classifies_and_gates_manual_vs_background() {
+        use super::views::servers::{
+            UpdateCheckFailureKind, classify_update_check_failure,
+            format_update_check_failure_notice, should_notify_update_check_failure,
+        };
+
+        assert_eq!(
+            classify_update_check_failure("HTTP 429 Too Many Requests"),
+            UpdateCheckFailureKind::RateLimited
+        );
+        assert_eq!(
+            classify_update_check_failure("Timed out checking GitHub Releases"),
+            UpdateCheckFailureKind::Network
+        );
+        assert_eq!(
+            classify_update_check_failure("invalid release JSON payload"),
+            UpdateCheckFailureKind::Other
+        );
+
+        assert_eq!(
+            format_update_check_failure_notice("HTTP 429 Too Many Requests", Locale::En),
+            t(Locale::En, TextKey::UpdatesCheckFailedRateLimitNotice)
+        );
+        assert_eq!(
+            format_update_check_failure_notice("DNS lookup failed", Locale::ZhCn),
+            t(Locale::ZhCn, TextKey::UpdatesCheckFailedNetworkNotice)
+        );
+        assert_eq!(
+            format_update_check_failure_notice("parse error", Locale::ZhCn),
+            t(Locale::ZhCn, TextKey::UpdatesCheckFailedOtherNotice)
+        );
+
+        let mut last_kind = None;
+        // Background check failures stay silent.
+        assert!(!should_notify_update_check_failure(
+            false,
+            Some(UpdateCheckFailureKind::Network),
+            &mut last_kind
+        ));
+        // Manual check failures notify every time.
+        assert!(should_notify_update_check_failure(
+            true,
+            Some(UpdateCheckFailureKind::Network),
+            &mut last_kind
+        ));
+        assert!(should_notify_update_check_failure(
+            true,
+            Some(UpdateCheckFailureKind::Network),
+            &mut last_kind
+        ));
+        // Subsequent background failure still stays silent.
+        assert!(!should_notify_update_check_failure(
+            false,
+            Some(UpdateCheckFailureKind::RateLimited),
+            &mut last_kind
+        ));
+        // Success resets tracked failure state and stays silent.
+        assert!(!should_notify_update_check_failure(
+            true,
+            None,
+            &mut last_kind
+        ));
+        assert_eq!(last_kind, None);
+    }
+
+    #[test]
+    fn notification_history_deduplicates_non_adjacent_messages() {
+        let mut history = Vec::new();
+        let mut next_id = 1u64;
+        super::app::shell::record_notification_dedup(
+            &mut history,
+            &mut next_id,
+            "Couldn't check for updates (network error)".to_string(),
+        );
+        super::app::shell::record_notification_dedup(
+            &mut history,
+            &mut next_id,
+            "Workspace renamed".to_string(),
+        );
+        super::app::shell::record_notification_dedup(
+            &mut history,
+            &mut next_id,
+            "Couldn't check for updates (network error)".to_string(),
+        );
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0].1, "Couldn't check for updates (network error)");
+        assert_eq!(history[1].1, "Workspace renamed");
     }
 
     #[test]

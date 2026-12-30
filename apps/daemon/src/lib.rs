@@ -61,19 +61,19 @@ pub(crate) use tmate_memory::{
 pub(crate) use tmate_mesh_sync::MeshSyncEngine;
 pub(crate) use tmate_mesh_transport::{NodeIdentity, bind_tls_mesh_listener};
 pub(crate) use tmate_protocol::{
-    BootstrapPlanSummary, ClientEnvelope, ClientRequest, ClientResponse, CredentialCatalogView,
-    DaemonEvent, DaemonStatus, DataDirKind, DevContainerInfoView, EPOCH, HandoffReport,
-    IncompatibleControlRow, IncompatibleEntitiesReport, IncompatibleRunnerInfo,
-    IncompatibleRunnerRow, L0_PLANE_TAG, L0_STRATEGY_DRY_RUN, L0_STRATEGY_IN_PLACE_RELEASE,
-    L0_STRATEGY_REJECTED, L0_STRATEGY_RESTART_UNAVAILABLE, L0_STRATEGY_SELF_RESTART,
-    L0_STRATEGY_UPGRADE_FAILED, L0_SUPPORTED, L0_VERSION, L0Envelope, L0Request, L0Response,
-    MIN_COMPAT_PROTOCOL_VERSION, MIN_COMPAT_VERSION, MemoryConfigView, MeshFrame, MeshSyncReport,
-    NodeUpgradeOutcome, PROTOCOL_VERSION, PrSyncReport, RemoteBootstrapOutcome,
-    RemoteSshProbeResult, RepoDiffFile, RunnerDescriptor, RunnerRequest, RunnerResponse,
-    SelfEvolveLaunchView, SelfEvolvePlanView, StagedBinaryDigest, TerminalChunk, UpdateSource,
-    WorkspaceFileContent, WorkspaceFileEntry, default_control_capabilities, is_compatible_version,
-    is_version_newer, negotiate_l0_version, read_frame, read_raw_frame, send_runner_request,
-    write_frame,
+    BootstrapPlanSummary, CAP_SCROLLBACK_PAGING, ClientEnvelope, ClientRequest, ClientResponse,
+    CredentialCatalogView, DEFAULT_SCROLLBACK_LINES, DaemonEvent, DaemonStatus, DataDirKind,
+    DevContainerInfoView, EPOCH, HandoffReport, IncompatibleControlRow, IncompatibleEntitiesReport,
+    IncompatibleRunnerInfo, IncompatibleRunnerRow, L0_PLANE_TAG, L0_STRATEGY_DRY_RUN,
+    L0_STRATEGY_IN_PLACE_RELEASE, L0_STRATEGY_REJECTED, L0_STRATEGY_RESTART_UNAVAILABLE,
+    L0_STRATEGY_SELF_RESTART, L0_STRATEGY_UPGRADE_FAILED, L0_SUPPORTED, L0_VERSION, L0Envelope,
+    L0Request, L0Response, MIN_COMPAT_PROTOCOL_VERSION, MIN_COMPAT_VERSION, MemoryConfigView,
+    MeshFrame, MeshSyncReport, NodeUpgradeOutcome, PROTOCOL_VERSION, PrSyncReport,
+    RemoteBootstrapOutcome, RemoteSshProbeResult, RepoDiffFile, RunnerDescriptor, RunnerRequest,
+    RunnerResponse, SelfEvolveLaunchView, SelfEvolvePlanView, StagedBinaryDigest, TerminalChunk,
+    UpdateSource, WorkspaceFileContent, WorkspaceFileEntry, clamp_scrollback_lines,
+    default_control_capabilities, is_compatible_version, is_version_newer, negotiate_l0_version,
+    read_frame, read_raw_frame, send_runner_request, write_frame,
 };
 pub(crate) use tmate_self_evolve::{
     build_self_evolve_plan, materialize_worktree, remove_worktree_and_branch,
@@ -469,6 +469,8 @@ pub struct TmatedEngine {
     /// Active L2 Agent Bridge tasks keyed by `runner_id` (MCP HTTP forwarding + hook queue drain).
     runner_agent_bridges:
         Arc<Mutex<std::collections::HashMap<String, tokio::task::JoinHandle<()>>>>,
+    /// Cached L2 `control_capabilities` advertised by live runners, keyed by runner IPC endpoint.
+    runner_control_caps: Arc<Mutex<std::collections::HashMap<String, Vec<String>>>>,
     /// Locally detected incompatible `tmate-runner` processes isolated from normal views.
     incompatible_runners: Arc<Mutex<Vec<IncompatibleRunnerInfo>>>,
     /// Whether the user chose "Ignore Incompatible & Continue" for this daemon lifetime.
@@ -603,6 +605,7 @@ impl TmatedEngine {
             dispatch_runtime: Arc::new(Mutex::new(dispatch::DispatchRuntime::default())),
             agent_control: agent_control::AgentControlRuntime::default(),
             runner_agent_bridges: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            runner_control_caps: Arc::new(Mutex::new(std::collections::HashMap::new())),
             incompatible_runners: Arc::new(Mutex::new(Vec::new())),
             ignore_incompatible_policy: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             auto_upgrade_last_attempt: Arc::new(Mutex::new(std::collections::HashMap::new())),
@@ -847,8 +850,11 @@ impl TmatedEngine {
                     ClientResponse::Terminal(chunk) => {
                         backoff_ms = 100;
                         consecutive_unreachable = 0;
-                        let progressed =
-                            !chunk.data.is_empty() || chunk.next_offset != cursor || chunk.exited;
+                        let progressed = !chunk.data.is_empty()
+                            || chunk.next_offset != cursor
+                            || chunk.exited
+                            || chunk.total_history_lines.is_some()
+                            || chunk.history_generation.is_some();
                         cursor = chunk.next_offset;
                         let exited = chunk.exited;
                         // Only broadcast raw terminal chunks when at least one L1 subscriber is
@@ -1517,6 +1523,7 @@ impl TmatedEngine {
                         l0_supported,
                         protocol_version,
                         app_version,
+                        control_capabilities,
                         ..
                     }) => {
                         if epoch != EPOCH
@@ -1549,6 +1556,7 @@ impl TmatedEngine {
                             });
                             continue;
                         }
+                        self.record_runner_control_caps(&desc.endpoint, control_capabilities);
                     }
                     Ok(RunnerResponse::Error { message }) => {
                         tracing::warn!(
@@ -2722,6 +2730,39 @@ impl TmatedEngine {
                     self.handle_read_terminal(pane_id, since_offset, wait_ms, is_forwarded)
                         .await
                 }
+                ClientRequest::ReadTerminalHistory {
+                    pane_id,
+                    before_seq,
+                    limit,
+                    generation,
+                } => {
+                    self.handle_read_terminal_history(
+                        pane_id,
+                        before_seq,
+                        limit,
+                        generation,
+                        is_forwarded,
+                    )
+                    .await
+                }
+                ClientRequest::SearchTerminalHistory {
+                    pane_id,
+                    query,
+                    case_sensitive,
+                    max_matches,
+                } => {
+                    self.handle_search_terminal_history(
+                        pane_id,
+                        query,
+                        case_sensitive,
+                        max_matches,
+                        is_forwarded,
+                    )
+                    .await
+                }
+                ClientRequest::SetTerminalScrollbackLines { lines } => {
+                    self.handle_set_terminal_scrollback_lines(lines).await
+                }
                 ClientRequest::WriteTerminal { pane_id, data } => {
                     self.handle_write_terminal(pane_id, data, is_forwarded)
                         .await
@@ -3105,9 +3146,12 @@ pub(crate) fn runner_ipc_endpoint(data_dir: &Path, runner_id: &str) -> String {
     }
 }
 
-pub(crate) async fn wait_for_runner_ready(endpoint: &str) -> bool {
+pub(crate) async fn wait_for_runner_ready(endpoint: &str) -> Option<Vec<String>> {
     for _ in 0..40 {
-        if send_runner_request(
+        if let Ok(RunnerResponse::HelloAck {
+            control_capabilities,
+            ..
+        }) = send_runner_request(
             endpoint,
             &RunnerRequest::Hello {
                 epoch: EPOCH,
@@ -3119,13 +3163,12 @@ pub(crate) async fn wait_for_runner_ready(endpoint: &str) -> bool {
             },
         )
         .await
-        .is_ok()
         {
-            return true;
+            return Some(control_capabilities);
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
-    false
+    None
 }
 
 /// Serve one Client <-> `tmated` local IPC connection (supports L0 control plane,
@@ -4507,6 +4550,8 @@ mod env_sync_tests {
             exited: false,
             exit_code: None,
             last_command_exit_code: None,
+            total_history_lines: None,
+            history_generation: None,
         });
         engine.broadcast_pane_output_for_test(TerminalChunk {
             pane_id: "p1".into(),
@@ -4515,6 +4560,8 @@ mod env_sync_tests {
             exited: false,
             exit_code: None,
             last_command_exit_code: None,
+            total_history_lines: None,
+            history_generation: None,
         });
         engine.broadcast_pane_output_for_test(TerminalChunk {
             pane_id: "p2".into(),
@@ -4523,6 +4570,8 @@ mod env_sync_tests {
             exited: false,
             exit_code: None,
             last_command_exit_code: None,
+            total_history_lines: None,
+            history_generation: None,
         });
         engine.broadcast_pane_output_for_test(TerminalChunk {
             pane_id: "p2".into(),
@@ -4531,6 +4580,8 @@ mod env_sync_tests {
             exited: false,
             exit_code: None,
             last_command_exit_code: None,
+            total_history_lines: None,
+            history_generation: None,
         });
 
         // Desktop A should receive 2 full PaneOutput for p1 + 1 coalesced PaneOutputAvailable for p2.
@@ -4584,6 +4635,8 @@ mod env_sync_tests {
             exited: false,
             exit_code: None,
             last_command_exit_code: None,
+            total_history_lines: None,
+            history_generation: None,
         });
         engine.broadcast_pane_output_for_test(TerminalChunk {
             pane_id: "p2".into(),
@@ -4592,6 +4645,8 @@ mod env_sync_tests {
             exited: false,
             exit_code: None,
             last_command_exit_code: None,
+            total_history_lines: None,
+            history_generation: None,
         });
 
         let a4: ClientResponse = read_frame(&mut sub_a).await.unwrap();
@@ -4666,6 +4721,8 @@ mod env_sync_tests {
             exited: false,
             exit_code: None,
             last_command_exit_code: None,
+            total_history_lines: None,
+            history_generation: None,
         });
         let msg = tokio::time::timeout(std::time::Duration::from_secs(3), sub.next())
             .await
@@ -5158,6 +5215,9 @@ mod env_sync_tests {
             vt_snapshot_supported: false,
             agent_http_addr: None,
             agent_token: None,
+            total_history_lines: 0,
+            history_generation: 0,
+            scrollback_limit: DEFAULT_SCROLLBACK_LINES,
         }
     }
 
@@ -5216,6 +5276,8 @@ mod env_sync_tests {
                                 detected_agent: Some("copilot".into()),
                                 detected_agent_checked: true,
                                 last_command_exit_code: None,
+                                total_history_lines: None,
+                                history_generation: None,
                             }
                         } else {
                             tokio::time::sleep(std::time::Duration::from_millis(60)).await;
@@ -5228,6 +5290,8 @@ mod env_sync_tests {
                                 detected_agent: None,
                                 detected_agent_checked: true,
                                 last_command_exit_code: None,
+                                total_history_lines: None,
+                                history_generation: None,
                             }
                         }
                     }
@@ -5422,6 +5486,8 @@ mod env_sync_tests {
                             detected_agent: None,
                             detected_agent_checked: false,
                             last_command_exit_code: None,
+                            total_history_lines: None,
+                            history_generation: None,
                         };
                         let _ = write_frame(&mut stream, &resp).await;
                     }
@@ -6900,5 +6966,141 @@ HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Internet Settings
             .is_some(),
             "post-delivery connection drop must abort fallback chain"
         );
+    }
+
+    #[tokio::test]
+    async fn old_runner_without_scrollback_paging_returns_unsupported() {
+        let dir = tempfile::tempdir().unwrap();
+        let endpoint = test_runner_ipc_endpoint(dir.path(), "old-runner-no-paging");
+        let srv_ep = endpoint.clone();
+        #[cfg(unix)]
+        let unix_listener = {
+            let _ = std::fs::remove_file(&srv_ep);
+            tokio::net::UnixListener::bind(&srv_ep).expect("bind mock old runner unix sock")
+        };
+
+        let saw_paging_req = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_paging_req_srv = Arc::clone(&saw_paging_req);
+        let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
+
+        let mock_runner = tokio::spawn(async move {
+            #[cfg(unix)]
+            let _ = &srv_ep;
+            loop {
+                #[cfg(windows)]
+                let mut stream = {
+                    use tokio::net::windows::named_pipe::ServerOptions;
+                    let srv = ServerOptions::new()
+                        .create(&srv_ep)
+                        .expect("create mock old runner pipe");
+                    tokio::select! {
+                        r = srv.connect() => {
+                            if r.is_err() { break; }
+                            srv
+                        }
+                        _ = stop_rx.changed() => break,
+                    }
+                };
+                #[cfg(unix)]
+                let mut stream = {
+                    tokio::select! {
+                        r = unix_listener.accept() => {
+                            match r {
+                                Ok((s, _)) => s,
+                                Err(_) => break,
+                            }
+                        }
+                        _ = stop_rx.changed() => break,
+                    }
+                };
+                let Ok(req) = read_frame::<_, RunnerRequest>(&mut stream).await else {
+                    break;
+                };
+                let resp = match req {
+                    RunnerRequest::Hello { .. } => RunnerResponse::HelloAck {
+                        epoch: EPOCH,
+                        l0_version: L0_VERSION,
+                        l0_supported: L0_SUPPORTED,
+                        protocol_version: PROTOCOL_VERSION,
+                        min_supported_protocol: MIN_COMPAT_PROTOCOL_VERSION,
+                        app_version: "0.4.0-old".into(),
+                        // Older runner omits CAP_SCROLLBACK_PAGING.
+                        control_capabilities: default_control_capabilities(),
+                        runner_id: "run-old".into(),
+                    },
+                    RunnerRequest::ReadHistory { .. }
+                    | RunnerRequest::SearchHistory { .. }
+                    | RunnerRequest::SetScrollbackLines { .. } => {
+                        saw_paging_req_srv.store(true, Ordering::SeqCst);
+                        RunnerResponse::Error {
+                            message: "unknown variant".into(),
+                        }
+                    }
+                    _ => RunnerResponse::Ok,
+                };
+                let _ = write_frame(&mut stream, &resp).await;
+            }
+        });
+
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+
+        let cfg = DaemonConfig {
+            data_dir: dir.path().join("data"),
+            config_dir: dir.path().join("config"),
+            ipc_endpoint: dir.path().join("tmated-old.sock").display().to_string(),
+            mesh_listen_addr: "127.0.0.1:0".into(),
+            node_name: Some("old-runner-test".into()),
+            repo_root_hint: None,
+            runner_binary: None,
+            sandbox_mode: true,
+        };
+        let engine = TmatedEngine::initialize(cfg).await.unwrap();
+        let pane = PaneRecord {
+            id: "pane-old".into(),
+            title: "old-shell".into(),
+            workspace_id: "ws-old".into(),
+            workspace_name: "ws-old".into(),
+            workspace_num: 1,
+            tab_num: 1,
+            pane_num: 1,
+            server_id: "local".into(),
+            working_dir: dir.path().to_string_lossy().to_string(),
+            runtime: tmate_domain::RuntimeKind::LoginShell,
+            status: PaneStatus::Running,
+            runner_id: Some("run-old".into()),
+            runner_socket: Some(endpoint),
+            ..Default::default()
+        };
+        engine.store.upsert_pane(&pane).unwrap();
+
+        let resp_read = engine
+            .handle_read_terminal_history("pane-old".into(), None, 500, None, false)
+            .await;
+        assert!(
+            matches!(resp_read, ClientResponse::Error { ref code, .. } if code == "unsupported"),
+            "expected unsupported for old runner ReadTerminalHistory, got {resp_read:?}"
+        );
+
+        let resp_search = engine
+            .handle_search_terminal_history("pane-old".into(), "needle".into(), false, None, false)
+            .await;
+        assert!(
+            matches!(resp_search, ClientResponse::Error { ref code, .. } if code == "unsupported"),
+            "expected unsupported for old runner SearchTerminalHistory, got {resp_search:?}"
+        );
+
+        // SetTerminalScrollbackLines persists setting and skips old runners without sending L2 frame.
+        let resp_set = engine.handle_set_terminal_scrollback_lines(25_000).await;
+        match resp_set {
+            ClientResponse::Status(st) => assert_eq!(st.terminal_scrollback_lines, Some(25_000)),
+            other => panic!("expected Status response, got {other:?}"),
+        }
+        assert!(
+            !saw_paging_req.load(Ordering::SeqCst),
+            "daemon must not send ReadHistory/SearchHistory/SetScrollbackLines to a runner without scrollback_paging"
+        );
+
+        let _ = stop_tx.send(true);
+        let _ = mock_runner.await;
     }
 }

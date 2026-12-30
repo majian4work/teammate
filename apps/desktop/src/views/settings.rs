@@ -527,6 +527,22 @@ impl TmateApp {
                 )
                 .into_any_element();
 
+            let scrollback_ctrl = h_flex()
+                .gap_1p5()
+                .items_center()
+                .child(
+                    div()
+                        .w(px(80.0))
+                        .child(Input::new(&self.terminal_scrollback_lines_input).small()),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(t(loc, TextKey::TerminalScrollbackLinesUnit)),
+                )
+                .into_any_element();
+
             col = col.child(Self::section_group(
                 vec![
                     settings_row(
@@ -543,6 +559,12 @@ impl TmateApp {
                             self.terminal_font.family
                         ),
                         font_ctrl,
+                        cx,
+                    ),
+                    settings_row(
+                        t(loc, TextKey::TerminalScrollbackLinesSetting).to_string(),
+                        t(loc, TextKey::TerminalScrollbackLinesNote).to_string(),
+                        scrollback_ctrl,
                         cx,
                     ),
                 ],

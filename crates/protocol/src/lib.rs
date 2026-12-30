@@ -412,6 +412,30 @@ pub enum ClientRequest {
         cols: u16,
         rows: u16,
     },
+    /// Paginated read of runner-authoritative terminal scrollback history (newest-first bounded
+    /// by `before_seq`; oldest-to-newest order inside the returned page).
+    ReadTerminalHistory {
+        pane_id: PaneId,
+        #[serde(default)]
+        before_seq: Option<u64>,
+        limit: u32,
+        #[serde(default)]
+        generation: Option<u64>,
+    },
+    /// Full-scrollback search executed on the pane's owning runner (excludes alternate screen).
+    SearchTerminalHistory {
+        pane_id: PaneId,
+        query: String,
+        #[serde(default)]
+        case_sensitive: bool,
+        #[serde(default)]
+        max_matches: Option<u32>,
+    },
+    /// Update `terminal.scrollback_lines` (1,000–100,000), persist in daemon config, and apply
+    /// live to all local runners without restarting login shells.
+    SetTerminalScrollbackLines {
+        lines: u32,
+    },
     ListPrs,
     LinkPr {
         repo: String,
@@ -849,6 +873,9 @@ pub struct DaemonStatus {
     /// Current monotonic L1 event revision on this `tmated` instance.
     #[serde(default)]
     pub current_revision: u64,
+    /// Authoritative runner scrollback limit (`terminal.scrollback_lines`) configured on this daemon.
+    #[serde(default)]
+    pub terminal_scrollback_lines: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1003,6 +1030,63 @@ pub struct RemoteBootstrapOutcome {
     pub artifact_source: Option<String>,
 }
 
+/// L2 capability advertising runner-authoritative paginated scrollback & history search.
+pub const CAP_SCROLLBACK_PAGING: &str = "scrollback_paging";
+/// Default runner scrollback limit (`terminal.scrollback_lines`).
+pub const DEFAULT_SCROLLBACK_LINES: u32 = 10_000;
+/// Minimum allowed `terminal.scrollback_lines`.
+pub const MIN_SCROLLBACK_LINES: u32 = 1_000;
+/// Maximum allowed `terminal.scrollback_lines`.
+pub const MAX_SCROLLBACK_LINES: u32 = 100_000;
+/// Server-side cap on lines returned by a single `ReadHistory` / `ReadTerminalHistory` page.
+pub const MAX_HISTORY_PAGE_LIMIT: u32 = 500;
+/// Approximate byte budget (~1 MB) for a single serialized history page response.
+pub const MAX_HISTORY_PAGE_BYTES: usize = 1_024 * 1_024;
+/// Maximum length (in bytes) of a scrollback search query.
+pub const MAX_HISTORY_SEARCH_QUERY_LEN: usize = 256;
+/// Default `max_matches` when omitted on history search.
+pub const DEFAULT_HISTORY_SEARCH_MAX_MATCHES: u32 = 1_000;
+/// Hard ceiling on `max_matches` for history search.
+pub const MAX_HISTORY_SEARCH_MAX_MATCHES: u32 = 5_000;
+
+/// Clamp `terminal.scrollback_lines` to the supported `[MIN_SCROLLBACK_LINES, MAX_SCROLLBACK_LINES]` range.
+pub fn clamp_scrollback_lines(lines: u32) -> u32 {
+    lines.clamp(MIN_SCROLLBACK_LINES, MAX_SCROLLBACK_LINES)
+}
+
+/// Default L2 `control_capabilities` advertised by `tmate-runner` in `HelloAck`.
+/// Kept separate from `l0::default_control_capabilities()` so L0 golden snapshots stay untouched.
+pub fn default_runner_control_capabilities() -> Vec<String> {
+    let mut caps = crate::l0::default_control_capabilities();
+    caps.push(CAP_SCROLLBACK_PAGING.to_string());
+    caps
+}
+
+/// A single styled scrollback line returned by both L2 (`RunnerResponse::HistoryPage`) and L1
+/// (`ClientResponse::TerminalHistoryPage`). Neutral naming shared across both layers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalHistoryLine {
+    /// Monotonic 0-based line sequence within the current `history_generation` (0 = oldest
+    /// retained line at the time of generation start, increasing toward newer lines).
+    pub seq: u64,
+    /// Self-contained ANSI SGR-encoded line text (no trailing CR/LF).
+    pub ansi: String,
+    /// `true` when this visual line soft-wrapped onto the following visual line.
+    #[serde(default)]
+    pub wrapped: bool,
+}
+
+/// A single match location within runner-authoritative scrollback history, shared across L1/L2.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalHistoryMatch {
+    /// Line sequence number matching [`TerminalHistoryLine::seq`].
+    pub seq: u64,
+    /// Inclusive 0-based start column.
+    pub col_start: u16,
+    /// Exclusive 0-based end column.
+    pub col_end: u16,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TerminalChunk {
     pub pane_id: PaneId,
@@ -1013,6 +1097,12 @@ pub struct TerminalChunk {
     /// Exit code reported by shell integration OSC 133 D inside this chunk's byte range, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_command_exit_code: Option<i32>,
+    /// Present only when runner's `total_history_lines` changed since the previous frame.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_history_lines: Option<u64>,
+    /// Present only when runner's `history_generation` changed since the previous frame.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_generation: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1138,6 +1228,18 @@ pub enum ClientResponse {
     Panes(Vec<PaneRecord>),
     Pane(PaneRecord),
     Terminal(TerminalChunk),
+    TerminalHistoryPage {
+        lines: Vec<TerminalHistoryLine>,
+        total_history_lines: u64,
+        history_generation: u64,
+        has_more: bool,
+    },
+    TerminalHistorySearchMatches {
+        matches: Vec<TerminalHistoryMatch>,
+        total_history_lines: u64,
+        history_generation: u64,
+        truncated: bool,
+    },
     Prs(Vec<PrRecord>),
     Pr(PrRecord),
     PrSync(PrSyncReport),
@@ -1703,6 +1805,29 @@ pub enum RunnerRequest {
         env: std::collections::BTreeMap<String, String>,
         cols: u16,
         rows: u16,
+        /// Initial runner scrollback limit (`terminal.scrollback_lines`); avoids post-start race.
+        #[serde(default)]
+        scrollback_lines: Option<u32>,
+    },
+    /// Paginated read of runner-authoritative primary-screen scrollback history.
+    ReadHistory {
+        #[serde(default)]
+        before_seq: Option<u64>,
+        limit: u32,
+        #[serde(default)]
+        generation: Option<u64>,
+    },
+    /// Full primary-screen scrollback search (excludes alternate screen).
+    SearchHistory {
+        query: String,
+        #[serde(default)]
+        case_sensitive: bool,
+        #[serde(default)]
+        max_matches: Option<u32>,
+    },
+    /// Dynamically adjust the runner's scrollback limit without restarting the PTY child.
+    SetScrollbackLines {
+        lines: u32,
     },
     /// Upgrade this L2 IPC stream into the long-lived bidirectional Agent HTTP Forwarding
     /// & bounded Hook Queue Drain bridge.
@@ -1824,6 +1949,15 @@ pub struct RunnerInfo {
     /// Per-runner bearer token authenticating Agent HTTP requests (immutable for runner lifetime).
     #[serde(default)]
     pub agent_token: Option<String>,
+    /// Current primary-screen scrollback line count retained by this runner.
+    #[serde(default)]
+    pub total_history_lines: u64,
+    /// Monotonic generation incremented on resize reflow, ED3 clear (`\e[3J`), or scrollback shrink.
+    #[serde(default)]
+    pub history_generation: u64,
+    /// Effective scrollback limit (`terminal.scrollback_lines`) on this runner.
+    #[serde(default)]
+    pub scrollback_limit: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1866,6 +2000,24 @@ pub enum RunnerResponse {
         /// Exit code reported by shell integration OSC 133 D within `(since_offset, next_offset]`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         last_command_exit_code: Option<i32>,
+        /// Present only when `total_history_lines` changed since the previous frame.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        total_history_lines: Option<u64>,
+        /// Present only when `history_generation` changed since the previous frame.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        history_generation: Option<u64>,
+    },
+    HistoryPage {
+        lines: Vec<TerminalHistoryLine>,
+        total_history_lines: u64,
+        history_generation: u64,
+        has_more: bool,
+    },
+    SearchMatches {
+        matches: Vec<TerminalHistoryMatch>,
+        total_history_lines: u64,
+        history_generation: u64,
+        truncated: bool,
     },
     Ok,
     Unsupported {

@@ -192,6 +192,9 @@ pub enum TextKey {
     SettingsAboutReleases,
     TerminalFontSizeSetting,
     TerminalFontSizeNote,
+    TerminalScrollbackLinesSetting,
+    TerminalScrollbackLinesNote,
+    TerminalScrollbackLinesUnit,
     LabsSection,
     LabsPrsDesc,
     LabsSyncDesc,
@@ -226,6 +229,9 @@ pub enum TextKey {
     UpdatesCheckingStatus,
     UpdatesCheckFailedStatus,
     UpdatesRateLimitedStatus,
+    UpdatesCheckFailedNetworkNotice,
+    UpdatesCheckFailedRateLimitNotice,
+    UpdatesCheckFailedOtherNotice,
     UpdatesNoCompatibleRelease,
     UpdatesNoCompatibleReleaseWithTag,
     UpdatesDevSyncSectionTitle,
@@ -1018,6 +1024,19 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
         }
         (Locale::ZhCn, TextKey::TerminalFontSizeNote) => "调整内置终端的字体大小（立即生效）",
 
+        (Locale::En, TextKey::TerminalScrollbackLinesSetting) => "Terminal Scrollback",
+        (Locale::ZhCn, TextKey::TerminalScrollbackLinesSetting) => "终端回滚历史",
+
+        (Locale::En, TextKey::TerminalScrollbackLinesNote) => {
+            "Lines kept per terminal runner (1,000–50,000)"
+        }
+        (Locale::ZhCn, TextKey::TerminalScrollbackLinesNote) => {
+            "每个终端 runner 保留的历史行数（1,000–50,000）"
+        }
+
+        (Locale::En, TextKey::TerminalScrollbackLinesUnit) => "lines",
+        (Locale::ZhCn, TextKey::TerminalScrollbackLinesUnit) => "行",
+
         (Locale::En, TextKey::LabsSection) => "Labs",
         (Locale::ZhCn, TextKey::LabsSection) => "实验室",
 
@@ -1118,6 +1137,18 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
             "Update check rate limited — try again later"
         }
         (Locale::ZhCn, TextKey::UpdatesRateLimitedStatus) => "检查更新触发限流，请稍后再试",
+        (Locale::En, TextKey::UpdatesCheckFailedNetworkNotice) => {
+            "Couldn't check for updates (network error)"
+        }
+        (Locale::ZhCn, TextKey::UpdatesCheckFailedNetworkNotice) => "检查更新失败（网络错误）",
+        (Locale::En, TextKey::UpdatesCheckFailedRateLimitNotice) => {
+            "Couldn't check for updates (GitHub rate limit)"
+        }
+        (Locale::ZhCn, TextKey::UpdatesCheckFailedRateLimitNotice) => "检查更新失败（GitHub 限流）",
+        (Locale::En, TextKey::UpdatesCheckFailedOtherNotice) => {
+            "Couldn't check for updates (unexpected error)"
+        }
+        (Locale::ZhCn, TextKey::UpdatesCheckFailedOtherNotice) => "检查更新失败（其他错误）",
         (Locale::En, TextKey::UpdatesNoCompatibleRelease) => "No compatible release available yet",
         (Locale::ZhCn, TextKey::UpdatesNoCompatibleRelease) => "暂无兼容的发布版本",
         (Locale::En, TextKey::UpdatesNoCompatibleReleaseWithTag) => {

@@ -635,6 +635,8 @@ fn l0_runner_golden_snapshots_match() {
             detected_agent: None,
             detected_agent_checked: false,
             last_command_exit_code: None,
+            total_history_lines: None,
+            history_generation: None,
         },
     );
     assert_golden("runner_ok", &RunnerResponse::Ok);

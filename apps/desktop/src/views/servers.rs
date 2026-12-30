@@ -27,7 +27,6 @@ impl TmateApp {
         let check_report = self.update_check.as_ref();
         let latest_release_ver = check_report.and_then(|r| r.latest_release_version.as_deref());
         let latest_release_tag = check_report.and_then(|r| r.latest_release_tag.clone());
-        let check_error = check_report.and_then(|r| r.error.as_deref());
         let local_dev_ver = check_report
             .and_then(|r| r.local_dev_build_version.clone())
             .unwrap_or_else(|| desktop_ver.clone());
@@ -42,7 +41,7 @@ impl TmateApp {
         let release_summary = format_release_summary(
             self.checking_updates,
             latest_release_tag.as_deref(),
-            check_error,
+            None,
             loc,
         );
         let latest_release_compatible =
@@ -142,48 +141,25 @@ impl TmateApp {
                     ),
             )
             .when(is_nodes, |bar| {
-                bar.child(
-                    h_flex()
-                        .items_center()
-                        .gap_2()
-                        .when(!release_summary.is_empty(), |el| {
-                            let full_err = check_error.map(str::to_string);
-                            el.child(
+                let mut actions = h_flex().items_center().gap_2();
+                for slot in
+                    servers_header_action_slots(!release_summary.is_empty(), has_outdated_node)
+                {
+                    match slot {
+                        ServersHeaderActionSlot::ReleaseSummary => {
+                            actions = actions.child(
                                 div()
                                     .id("srv-release-summary")
                                     .text_xs()
                                     .max_w(px(280.))
                                     .truncate()
-                                    .text_color(if check_error.is_some() {
-                                        cx.theme().danger
-                                    } else {
-                                        cx.theme().muted_foreground
-                                    })
-                                    .when_some(full_err, |d, tip| {
-                                        d.tooltip(move |window, cx| {
-                                            gpui_kit::component::tooltip::Tooltip::new(tip.clone())
-                                                .build(window, cx)
-                                        })
-                                    })
-                                    .child(release_summary),
-                            )
-                        })
-                        .child(
-                            header_action_button("srv-check-updates-btn")
-                                .outline()
-                                .loading(self.checking_updates)
-                                .disabled(self.checking_updates)
-                                .label(if self.checking_updates {
-                                    t(loc, TextKey::UpdatesCheckingStatus)
-                                } else {
-                                    t(loc, TextKey::UpdatesCheckNowAction)
-                                })
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.trigger_check_updates(true, cx);
-                                })),
-                        )
-                        .when(has_outdated_node, |el| {
-                            el.child(
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(release_summary.clone()),
+                            );
+                        }
+                        ServersHeaderActionSlot::UpdateAll => {
+                            let release_tag_for_all = release_tag_for_all.clone();
+                            actions = actions.child(
                                 div()
                                     .id("srv-update-all-wrap")
                                     .when_some(update_all_tooltip.clone(), |w, tip| {
@@ -213,9 +189,27 @@ impl TmateApp {
                                                 );
                                             })),
                                     ),
-                            )
-                        }),
-                )
+                            );
+                        }
+                        ServersHeaderActionSlot::CheckUpdates => {
+                            actions = actions.child(
+                                header_action_button("srv-check-updates-btn")
+                                    .outline()
+                                    .loading(self.checking_updates)
+                                    .disabled(self.checking_updates)
+                                    .label(if self.checking_updates {
+                                        t(loc, TextKey::UpdatesCheckingStatus)
+                                    } else {
+                                        t(loc, TextKey::UpdatesCheckNowAction)
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.trigger_check_updates(true, cx);
+                                    })),
+                            );
+                        }
+                    }
+                }
+                bar.child(actions)
             });
 
         if is_env {
@@ -1220,109 +1214,126 @@ impl TmateApp {
                                             ),
                                     ),
                             )
-                            .child(
-                                h_flex()
-                                    .gap_2()
-                                    .items_center()
-                                    .flex_shrink_0()
-                                    .child({
-                                        let peer_restart_target = peer_target.clone();
-                                        row_action_button(SharedString::from(format!(
-                                            "srv-incompat-restart-{}",
-                                            peer.node_id
-                                        )))
-                                        .outline()
-                                        .loading(is_restarting)
-                                        .disabled(is_busy)
-                                        .label(if is_restarting {
-                                            t(loc, TextKey::RestartStatusRestarting)
-                                        } else {
-                                            t(loc, TextKey::ProtocolMismatchRestartDaemon)
-                                        })
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.restart_server_daemon(
-                                                peer_restart_target.clone(),
-                                                cx,
-                                            );
-                                        }))
-                                    })
-                                    .when(!peer_is_newer, |bar| {
-                                        bar.child(
-                                            div()
-                                                .id(SharedString::from(format!(
-                                                    "srv-incompat-upd-wrap-{}",
-                                                    peer.node_id
-                                                )))
-                                                .when_some(
-                                                    incompat_release_tooltip.clone(),
-                                                    |w, tip| {
-                                                        w.tooltip(move |window, cx| {
-                                                            gpui_kit::component::tooltip::Tooltip::new(
-                                                                tip.clone(),
-                                                            )
-                                                            .build(window, cx)
-                                                        })
-                                                    },
-                                                )
-                                                .child(
-                                                    row_action_button(SharedString::from(format!(
-                                                        "srv-incompat-upd-{}",
+                            .child({
+                                let mut row_actions =
+                                    h_flex().gap_2().items_center().flex_shrink_0();
+                                for slot in incompatible_peer_action_slots(!peer_is_newer) {
+                                    match slot {
+                                        IncompatiblePeerActionSlot::Update => {
+                                            let peer_target = peer_target.clone();
+                                            let rel_tag = rel_tag.clone();
+                                            row_actions = row_actions.child(
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "srv-incompat-upd-wrap-{}",
                                                         peer.node_id
                                                     )))
-                                                    .primary()
-                                                    .min_w(px(88.0))
-                                                    .loading(is_rel_updating)
-                                                    .disabled(is_busy || !latest_release_compatible)
-                                                    .label(if is_rel_updating {
-                                                        t(loc, TextKey::UpdateStatusUpdating)
-                                                    } else {
-                                                        t(loc, TextKey::UpdateNodeAction)
-                                                    })
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        this.trigger_upgrade_node(
-                                                            peer_target.clone(),
-                                                            tmate_protocol::UpdateSource::GithubRelease,
-                                                            None,
-                                                            rel_tag.clone(),
-                                                            cx,
-                                                        );
-                                                    })),
-                                                ),
-                                        )
-                                    })
-                                    .child(
-                                        Button::new(SharedString::from(format!(
-                                            "srv-incompat-overflow-{}",
-                                            peer.node_id
-                                        )))
-                                        .ghost()
-                                        .small()
-                                        .icon(IconName::Ellipsis)
-                                        .tooltip(t(loc, TextKey::MoreActionsTooltip))
-                                        .on_click(cx.listener(
-                                            move |this, ev: &gpui::ClickEvent, _, cx| {
-                                                this.row_overflow_menu =
-                                                    Some(crate::RowOverflowMenu {
-                                                        target:
-                                                            crate::RowOverflowTarget::ServerActions {
-                                                                server_id: peer_menu_target.clone(),
-                                                                removable: true,
-                                                                incompatible_node_id: Some(
-                                                                    peer_menu_nid.clone(),
-                                                                ),
-                                                                allow_restart: true,
-                                                                env_action: None,
-                                                                can_rename: false,
+                                                    .when_some(
+                                                        incompat_release_tooltip.clone(),
+                                                        |w, tip| {
+                                                            w.tooltip(move |window, cx| {
+                                                                gpui_kit::component::tooltip::Tooltip::new(
+                                                                    tip.clone(),
+                                                                )
+                                                                .build(window, cx)
+                                                            })
+                                                        },
+                                                    )
+                                                    .child(
+                                                        row_action_button(SharedString::from(
+                                                            format!(
+                                                                "srv-incompat-upd-{}",
+                                                                peer.node_id
+                                                            ),
+                                                        ))
+                                                        .primary()
+                                                        .min_w(px(88.0))
+                                                        .loading(is_rel_updating)
+                                                        .disabled(
+                                                            is_busy || !latest_release_compatible,
+                                                        )
+                                                        .label(if is_rel_updating {
+                                                            t(loc, TextKey::UpdateStatusUpdating)
+                                                        } else {
+                                                            t(loc, TextKey::UpdateNodeAction)
+                                                        })
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.trigger_upgrade_node(
+                                                                    peer_target.clone(),
+                                                                    tmate_protocol::UpdateSource::GithubRelease,
+                                                                    None,
+                                                                    rel_tag.clone(),
+                                                                    cx,
+                                                                );
                                                             },
-                                                        position: ev.position(),
-                                                        align_right: true,
-                                                        confirming: false,
-                                                    });
-                                                cx.notify();
-                                            },
-                                        )),
-                                    ),
-                            ),
+                                                        )),
+                                                    ),
+                                            );
+                                        }
+                                        IncompatiblePeerActionSlot::RestartDaemon => {
+                                            let peer_restart_target = peer_target.clone();
+                                            row_actions = row_actions.child(
+                                                row_action_button(SharedString::from(format!(
+                                                    "srv-incompat-restart-{}",
+                                                    peer.node_id
+                                                )))
+                                                .outline()
+                                                .loading(is_restarting)
+                                                .disabled(is_busy)
+                                                .label(if is_restarting {
+                                                    t(loc, TextKey::RestartStatusRestarting)
+                                                } else {
+                                                    t(loc, TextKey::ProtocolMismatchRestartDaemon)
+                                                })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.restart_server_daemon(
+                                                        peer_restart_target.clone(),
+                                                        cx,
+                                                    );
+                                                })),
+                                            );
+                                        }
+                                        IncompatiblePeerActionSlot::Overflow => {
+                                            let peer_menu_target = peer_menu_target.clone();
+                                            let peer_menu_nid = peer_menu_nid.clone();
+                                            row_actions = row_actions.child(
+                                                Button::new(SharedString::from(format!(
+                                                    "srv-incompat-overflow-{}",
+                                                    peer.node_id
+                                                )))
+                                                .ghost()
+                                                .small()
+                                                .icon(IconName::Ellipsis)
+                                                .tooltip(t(loc, TextKey::MoreActionsTooltip))
+                                                .on_click(cx.listener(
+                                                    move |this, ev: &gpui::ClickEvent, _, cx| {
+                                                        this.row_overflow_menu =
+                                                            Some(crate::RowOverflowMenu {
+                                                                target:
+                                                                    crate::RowOverflowTarget::ServerActions {
+                                                                        server_id: peer_menu_target.clone(),
+                                                                        removable: true,
+                                                                        incompatible_node_id: Some(
+                                                                            peer_menu_nid.clone(),
+                                                                        ),
+                                                                        allow_restart: true,
+                                                                        env_action: None,
+                                                                        can_rename: false,
+                                                                    },
+                                                                position: ev.position(),
+                                                                align_right: true,
+                                                                confirming: false,
+                                                            });
+                                                        cx.notify();
+                                                    },
+                                                )),
+                                            );
+                                        }
+                                    }
+                                }
+                                row_actions
+                            }),
                     );
                     child_idx += 1;
                 }
@@ -1704,23 +1715,182 @@ pub(crate) fn format_no_compatible_release_tooltip(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UpdateCheckFailureKind {
+    RateLimited,
+    Network,
+    Other,
+}
+
+pub(crate) fn classify_update_check_failure(err: &str) -> UpdateCheckFailureKind {
+    if is_update_check_rate_limited(err) {
+        return UpdateCheckFailureKind::RateLimited;
+    }
+    let lower = err.to_ascii_lowercase();
+    if [
+        "timed out",
+        "timeout",
+        "dns",
+        "lookup",
+        "connect",
+        "network",
+        "unreachable",
+        "reset by peer",
+        "broken pipe",
+        "tls",
+        "ssl",
+        "certificate",
+        "proxy",
+        "name resolution",
+        "failed to resolve",
+        "no such host",
+        "eof",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+    {
+        UpdateCheckFailureKind::Network
+    } else {
+        UpdateCheckFailureKind::Other
+    }
+}
+
+pub(crate) fn format_update_check_failure_notice(err: &str, loc: tmate_i18n::Locale) -> String {
+    match classify_update_check_failure(err) {
+        UpdateCheckFailureKind::RateLimited => {
+            t(loc, TextKey::UpdatesCheckFailedRateLimitNotice).to_string()
+        }
+        UpdateCheckFailureKind::Network => {
+            t(loc, TextKey::UpdatesCheckFailedNetworkNotice).to_string()
+        }
+        UpdateCheckFailureKind::Other => t(loc, TextKey::UpdatesCheckFailedOtherNotice).to_string(),
+    }
+}
+
+/// Decides whether an update-check outcome should emit a bottom-right notification:
+/// - Success (`kind = None`): resets session failure tracking and stays silent.
+/// - Manual check (`manual = true`): notifies on every failure.
+/// - Background/automatic check (`manual = false`): stays silent.
+pub(crate) fn should_notify_update_check_failure(
+    manual: bool,
+    kind: Option<UpdateCheckFailureKind>,
+    last_notified_kind: &mut Option<UpdateCheckFailureKind>,
+) -> bool {
+    let Some(k) = kind else {
+        *last_notified_kind = None;
+        return false;
+    };
+    if manual {
+        *last_notified_kind = Some(k);
+        true
+    } else {
+        false
+    }
+}
+
 pub(crate) fn format_release_summary(
     checking_updates: bool,
     latest_release_tag: Option<&str>,
-    check_error: Option<&str>,
+    _check_error: Option<&str>,
     loc: tmate_i18n::Locale,
 ) -> String {
     if checking_updates {
         String::new()
     } else if let Some(tag) = latest_release_tag {
         format!("{}: {tag}", t(loc, TextKey::UpdatesLatestReleaseLabel))
-    } else if let Some(err) = check_error {
-        if is_update_check_rate_limited(err) {
-            t(loc, TextKey::UpdatesRateLimitedStatus).to_string()
-        } else {
-            t(loc, TextKey::UpdatesCheckFailedStatus).to_string()
-        }
     } else {
         String::new()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ServersHeaderActionSlot {
+    ReleaseSummary,
+    UpdateAll,
+    CheckUpdates,
+}
+
+/// Ordered right-edge action slots for the Servers page header.
+/// Stable `CheckUpdates` stays anchored on the far right while conditional `ReleaseSummary`
+/// and `UpdateAll` sit to its left so the stable button never shifts under the cursor.
+pub(crate) fn servers_header_action_slots(
+    has_release_summary: bool,
+    has_outdated_node: bool,
+) -> Vec<ServersHeaderActionSlot> {
+    let mut slots = Vec::with_capacity(3);
+    if has_release_summary {
+        slots.push(ServersHeaderActionSlot::ReleaseSummary);
+    }
+    if has_outdated_node {
+        slots.push(ServersHeaderActionSlot::UpdateAll);
+    }
+    slots.push(ServersHeaderActionSlot::CheckUpdates);
+    slots
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IncompatiblePeerActionSlot {
+    Update,
+    RestartDaemon,
+    Overflow,
+}
+
+/// Ordered right-edge action slots for an incompatible peer row.
+/// Stable `RestartDaemon` and `Overflow` stay contiguous on the far right while conditional
+/// `Update` sits to their left.
+pub(crate) fn incompatible_peer_action_slots(show_update: bool) -> Vec<IncompatiblePeerActionSlot> {
+    let mut slots = Vec::with_capacity(3);
+    if show_update {
+        slots.push(IncompatiblePeerActionSlot::Update);
+    }
+    slots.push(IncompatiblePeerActionSlot::RestartDaemon);
+    slots.push(IncompatiblePeerActionSlot::Overflow);
+    slots
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        IncompatiblePeerActionSlot, ServersHeaderActionSlot, incompatible_peer_action_slots,
+        servers_header_action_slots,
+    };
+
+    #[test]
+    fn servers_header_and_incompatible_peer_actions_anchor_stable_buttons_on_right() {
+        assert_eq!(
+            servers_header_action_slots(false, false),
+            vec![ServersHeaderActionSlot::CheckUpdates]
+        );
+        assert_eq!(
+            servers_header_action_slots(true, false),
+            vec![
+                ServersHeaderActionSlot::ReleaseSummary,
+                ServersHeaderActionSlot::CheckUpdates,
+            ]
+        );
+        assert_eq!(
+            servers_header_action_slots(true, true),
+            vec![
+                ServersHeaderActionSlot::ReleaseSummary,
+                ServersHeaderActionSlot::UpdateAll,
+                ServersHeaderActionSlot::CheckUpdates,
+            ]
+        );
+
+        assert_eq!(
+            incompatible_peer_action_slots(false),
+            vec![
+                IncompatiblePeerActionSlot::RestartDaemon,
+                IncompatiblePeerActionSlot::Overflow,
+            ]
+        );
+        assert_eq!(
+            incompatible_peer_action_slots(true),
+            vec![
+                IncompatiblePeerActionSlot::Update,
+                IncompatiblePeerActionSlot::RestartDaemon,
+                IncompatiblePeerActionSlot::Overflow,
+            ]
+        );
     }
 }

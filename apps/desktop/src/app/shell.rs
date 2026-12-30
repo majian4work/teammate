@@ -1,5 +1,24 @@
 use crate::*;
 
+/// Records a notification message at the top of `history`, deduplicating by content across
+/// the entire list so repeated notices never pile up even when other notices occur in between.
+pub(crate) fn record_notification_dedup(
+    history: &mut Vec<(u64, String)>,
+    next_id: &mut u64,
+    msg: String,
+) {
+    if msg.trim().is_empty() {
+        return;
+    }
+    history.retain(|(_, prev)| prev != &msg);
+    let id = *next_id;
+    *next_id = next_id.wrapping_add(1);
+    history.insert(0, (id, msg));
+    if history.len() > 50 {
+        history.truncate(50);
+    }
+}
+
 impl TmateApp {
     pub(crate) fn render_activity_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let loc = self.locale;
@@ -315,23 +334,16 @@ impl TmateApp {
 
     pub(crate) fn sync_status_notice_timer(&mut self, cx: &mut Context<Self>) {
         // Record any newly set `banner_message` into persistent `notification_history` so it
-        // remains in the notification popover until the user explicitly deletes it.
+        // remains in the notification popover until the user explicitly deletes it, deduplicating
+        // by message content across the entire history list.
         if self.banner_message != self.last_recorded_banner {
             self.last_recorded_banner = self.banner_message.clone();
-            if let Some(msg) = self.banner_message.clone()
-                && !msg.trim().is_empty()
-                && self
-                    .notification_history
-                    .first()
-                    .map(|(_, prev)| prev != &msg)
-                    .unwrap_or(true)
-            {
-                let id = self.next_notification_id;
-                self.next_notification_id = self.next_notification_id.wrapping_add(1);
-                self.notification_history.insert(0, (id, msg));
-                if self.notification_history.len() > 50 {
-                    self.notification_history.truncate(50);
-                }
+            if let Some(msg) = self.banner_message.clone() {
+                record_notification_dedup(
+                    &mut self.notification_history,
+                    &mut self.next_notification_id,
+                    msg,
+                );
             }
         }
 

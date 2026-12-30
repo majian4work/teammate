@@ -28,9 +28,9 @@ use tmate_protocol::{
     L0Envelope, L0Request, L0Response, MIN_COMPAT_PROTOCOL_VERSION, MemoryConfigView,
     MeshSyncReport, NodeUpgradeOutcome, PROTOCOL_VERSION, PrSyncReport, RemoteBootstrapOutcome,
     RemoteSshProbeResult, RepoDiffFile, SelfEvolveLaunchView, SelfEvolvePlanView, TerminalChunk,
-    UpdateCheckReport, UpdateSource, WorkspaceFileContent, WorkspaceFileEntry,
-    default_control_capabilities, is_compatible_version, negotiate_l0_version, read_frame,
-    write_frame,
+    TerminalHistoryLine, TerminalHistoryMatch, UpdateCheckReport, UpdateSource,
+    WorkspaceFileContent, WorkspaceFileEntry, default_control_capabilities, is_compatible_version,
+    negotiate_l0_version, read_frame, write_frame,
 };
 use uuid::Uuid;
 
@@ -1048,6 +1048,76 @@ impl TmateClient {
             .await?
         {
             ClientResponse::Terminal(t) => Ok(t),
+            _ => Err(ClientError::UnexpectedResponse),
+        }
+    }
+
+    pub async fn read_terminal_history(
+        &self,
+        pane_id: PaneId,
+        before_seq: Option<u64>,
+        limit: u32,
+        generation: Option<u64>,
+    ) -> Result<(Vec<TerminalHistoryLine>, u64, u64, bool), ClientError> {
+        self.ensure_connected().await?;
+        match self
+            .send(ClientRequest::ReadTerminalHistory {
+                pane_id,
+                before_seq,
+                limit,
+                generation,
+            })
+            .await?
+        {
+            ClientResponse::TerminalHistoryPage {
+                lines,
+                total_history_lines,
+                history_generation,
+                has_more,
+                ..
+            } => Ok((lines, total_history_lines, history_generation, has_more)),
+            _ => Err(ClientError::UnexpectedResponse),
+        }
+    }
+
+    pub async fn search_terminal_history(
+        &self,
+        pane_id: PaneId,
+        query: String,
+        case_sensitive: bool,
+        max_matches: Option<u32>,
+    ) -> Result<(Vec<TerminalHistoryMatch>, u64, u64, bool), ClientError> {
+        self.ensure_connected().await?;
+        match self
+            .send(ClientRequest::SearchTerminalHistory {
+                pane_id,
+                query,
+                case_sensitive,
+                max_matches,
+            })
+            .await?
+        {
+            ClientResponse::TerminalHistorySearchMatches {
+                matches,
+                total_history_lines,
+                history_generation,
+                truncated,
+                ..
+            } => Ok((matches, total_history_lines, history_generation, truncated)),
+            _ => Err(ClientError::UnexpectedResponse),
+        }
+    }
+
+    pub async fn set_terminal_scrollback_lines(
+        &self,
+        lines: u32,
+    ) -> Result<DaemonStatus, ClientError> {
+        self.ensure_connected().await?;
+        match self
+            .send(ClientRequest::SetTerminalScrollbackLines { lines })
+            .await?
+        {
+            ClientResponse::Status(s) => Ok(s),
             _ => Err(ClientError::UnexpectedResponse),
         }
     }

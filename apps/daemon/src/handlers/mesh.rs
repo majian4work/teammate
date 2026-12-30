@@ -1406,6 +1406,8 @@ fn classify_forwarded_request(
     let origin = Some(origin_node_id.to_string());
     match request {
         ClientRequest::ReadTerminal { pane_id, .. }
+        | ClientRequest::ReadTerminalHistory { pane_id, .. }
+        | ClientRequest::SearchTerminalHistory { pane_id, .. }
         | ClientRequest::ResizeTerminal { pane_id, .. } => (
             Action::PtyAttach {
                 claimed_origin_node_id: origin,

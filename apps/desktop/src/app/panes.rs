@@ -1436,6 +1436,11 @@ impl TmateApp {
                     buf.selection = None;
                     buf.selecting = false;
                     buf.selection_anchor = None;
+                    buf.runner_total_history_lines = 0;
+                    buf.history_generation = 0;
+                    buf.virtual_display_offset = 0;
+                    buf.history_pages.clear();
+                    buf.history_pending_before_seq = None;
                 } else {
                     continue;
                 }
@@ -1461,6 +1466,7 @@ impl TmateApp {
                 if !slice.is_empty() {
                     let prev_cwd = buf.grid.cwd().map(str::to_string);
                     let generated = buf.grid.feed(slice);
+                    buf.scrollbar.sync_alt_screen(buf.grid.is_alt_screen());
                     if !is_initial_replay {
                         for bytes in generated {
                             all_answerbacks.push((chunk.pane_id.clone(), bytes));
@@ -1477,6 +1483,9 @@ impl TmateApp {
                 if buf.grid.is_sync_updating() {
                     sync_panes.push(chunk.pane_id.clone());
                 }
+            }
+            if chunk.total_history_lines.is_some() || chunk.history_generation.is_some() {
+                buf.apply_history_metadata(chunk.total_history_lines, chunk.history_generation);
             }
             buf.exited = chunk.exited;
             if chunk.exited {
@@ -1757,6 +1766,126 @@ impl TmateApp {
         }
     }
 
+    pub(crate) fn is_pane_remote(&self, pane_id: &str) -> bool {
+        self.snapshot
+            .sessions
+            .iter()
+            .find(|s| s.id == pane_id)
+            .is_some_and(|s| s.server_id != "local")
+    }
+
+    pub(crate) fn maybe_prefetch_terminal_history(
+        &mut self,
+        pane_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let is_remote = self.is_pane_remote(pane_id);
+        let req = self.terminal_buffers.get_mut(pane_id).and_then(|buf| {
+            let before_seq = buf.desired_prefetch_before_seq(is_remote)?;
+            if buf.history_fetch_in_flight {
+                buf.history_pending_before_seq = Some(before_seq);
+                return None;
+            }
+            buf.history_fetch_in_flight = true;
+            buf.history_pending_before_seq = None;
+            Some((before_seq, buf.history_generation))
+        });
+        if let Some((before_seq, generation)) = req {
+            self.dispatch_terminal_history_fetch(pane_id.to_string(), before_seq, generation, cx);
+        }
+    }
+
+    pub(crate) fn dispatch_terminal_history_fetch(
+        &mut self,
+        pane_id: String,
+        before_seq: u64,
+        expected_generation: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let client = self.client.clone();
+        let rt = self.runtime.clone();
+        let pid = pane_id.clone();
+        cx.spawn(async move |weak, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    rt.block_on(client.read_terminal_history(
+                        pid,
+                        Some(before_seq),
+                        crate::HISTORY_PAGE_SIZE,
+                        (expected_generation > 0).then_some(expected_generation),
+                    ))
+                    .map_err(|e| e.to_string())
+                })
+                .await;
+
+            let _ = weak.update(cx, |this, cx| {
+                let mut next_req: Option<(u64, u64)> = None;
+                if let Some(buf) = this.terminal_buffers.get_mut(&pane_id) {
+                    buf.history_fetch_in_flight = false;
+                    match result {
+                        Ok((lines, total, generation, _has_more)) => {
+                            buf.insert_history_page(&lines, total, generation);
+                            // If a newer scroll arrived while in-flight, coalesce and dispatch it now.
+                            if let Some(pending_before) = buf.history_pending_before_seq.take() {
+                                buf.history_fetch_in_flight = true;
+                                next_req = Some((pending_before, buf.history_generation));
+                            }
+                        }
+                        Err(err) => {
+                            let lower = err.to_ascii_lowercase();
+                            if lower.contains("unsupported")
+                                || lower.contains("unexpected response")
+                                || lower.contains("unknown variant")
+                            {
+                                // Older runner or daemon without `scrollback_paging`: silently
+                                // degrade to local-buffer-only scrolling with zero retries/errors.
+                                buf.history_paging_supported = false;
+                                buf.history_pending_before_seq = None;
+                                buf.history_pages.clear();
+                                let clamped = buf.effective_display_offset();
+                                buf.set_virtual_display_offset(clamped);
+                            }
+                        }
+                    }
+                    cx.notify();
+                }
+                if let Some((next_before, next_gen)) = next_req {
+                    this.dispatch_terminal_history_fetch(pane_id, next_before, next_gen, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn schedule_drag_history_fetch(&mut self, pane_id: &str, cx: &mut Context<Self>) {
+        let debounce_gen = self.terminal_buffers.get_mut(pane_id).map(|buf| {
+            buf.history_drag_debounce_gen = buf.history_drag_debounce_gen.wrapping_add(1);
+            buf.history_drag_debounce_gen
+        });
+        let Some(debounce_gen) = debounce_gen else {
+            return;
+        };
+        let pid = pane_id.to_string();
+        cx.spawn(async move |weak, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(
+                    crate::SCROLLBAR_DRAG_FETCH_DEBOUNCE_MS,
+                ))
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                let is_latest = this
+                    .terminal_buffers
+                    .get(&pid)
+                    .is_some_and(|b| b.history_drag_debounce_gen == debounce_gen);
+                if is_latest {
+                    this.maybe_prefetch_terminal_history(&pid, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
     pub(crate) fn scroll_terminal(
         &mut self,
         pane_id: &str,
@@ -1764,8 +1893,229 @@ impl TmateApp {
         cx: &mut Context<Self>,
     ) {
         if let Some(buf) = self.terminal_buffers.get_mut(pane_id) {
-            buf.grid.scroll_display(delta_lines);
+            buf.scroll_virtual_display(delta_lines);
+            self.notify_terminal_scrollbar_activity(pane_id, cx);
+            self.maybe_prefetch_terminal_history(pane_id, cx);
             cx.notify();
+        }
+    }
+
+    pub(crate) fn notify_terminal_scrollbar_activity(
+        &mut self,
+        pane_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let now = std::time::Instant::now();
+        let reduced = tmate_term::prefers_reduced_motion();
+        let spawn_gen = self.terminal_buffers.get_mut(pane_id).and_then(|buf| {
+            let needs_timer = buf.scrollbar.on_scroll_activity(
+                buf.effective_display_offset(),
+                buf.grid.is_alt_screen(),
+                now,
+                reduced,
+            );
+            needs_timer.then_some(buf.scrollbar.anim_generation)
+        });
+        if let Some(gen_id) = spawn_gen {
+            self.spawn_terminal_scrollbar_driver(pane_id.to_string(), gen_id, cx);
+        }
+    }
+
+    pub(crate) fn spawn_terminal_scrollbar_driver(
+        &mut self,
+        pane_id: String,
+        generation: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let reduced = tmate_term::prefers_reduced_motion();
+        cx.spawn(async move |weak, cx| {
+            loop {
+                let next_wake = weak
+                    .update(cx, |this, cx| {
+                        let buf = this.terminal_buffers.get_mut(&pane_id)?;
+                        if buf.scrollbar.anim_generation != generation {
+                            return None;
+                        }
+                        let tick = buf.scrollbar.tick(
+                            buf.effective_display_offset(),
+                            buf.grid.is_alt_screen(),
+                            std::time::Instant::now(),
+                            reduced,
+                        );
+                        if tick.changed {
+                            cx.notify();
+                        }
+                        tick.next_wake
+                    })
+                    .ok()
+                    .flatten();
+
+                match next_wake {
+                    Some(delay) => cx.background_executor().timer(delay).await,
+                    None => break,
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn handle_scrollbar_mouse_down(
+        &mut self,
+        pane_id: &str,
+        ev: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.focus(&self.term_focus_handle, cx);
+        self.terminal_pane_context_menu = None;
+        cx.stop_propagation();
+
+        let now = std::time::Instant::now();
+        let reduced = tmate_term::prefers_reduced_motion();
+        let mut spawn_gen: Option<u64> = None;
+        let mut did_page = false;
+
+        if let Some(buf) = self.terminal_buffers.get_mut(pane_id) {
+            let Some(metrics) = buf.scrollbar_metrics() else {
+                return;
+            };
+            let layout = buf.layout.get();
+            let click_y =
+                f32::from(ev.position.y - layout.bounds_y) - tmate_term::SCROLLBAR_MARGIN_Y;
+            let page_step = buf.grid.rows().saturating_sub(1).max(1) as i32;
+            match metrics.track_click_action(click_y) {
+                tmate_term::TrackClickAction::HitThumb { grab_offset } => {
+                    if buf.scrollbar.start_drag(grab_offset, now, reduced) {
+                        spawn_gen = Some(buf.scrollbar.anim_generation);
+                    }
+                }
+                tmate_term::TrackClickAction::PageUp => {
+                    buf.scroll_virtual_display(page_step);
+                    did_page = true;
+                    if buf.scrollbar.on_scroll_activity(
+                        buf.effective_display_offset(),
+                        buf.grid.is_alt_screen(),
+                        now,
+                        reduced,
+                    ) {
+                        spawn_gen = Some(buf.scrollbar.anim_generation);
+                    }
+                }
+                tmate_term::TrackClickAction::PageDown => {
+                    buf.scroll_virtual_display(-page_step);
+                    did_page = true;
+                    if buf.scrollbar.on_scroll_activity(
+                        buf.effective_display_offset(),
+                        buf.grid.is_alt_screen(),
+                        now,
+                        reduced,
+                    ) {
+                        spawn_gen = Some(buf.scrollbar.anim_generation);
+                    }
+                }
+            }
+            cx.notify();
+        }
+        if did_page {
+            self.maybe_prefetch_terminal_history(pane_id, cx);
+        }
+        if let Some(gen_id) = spawn_gen {
+            self.spawn_terminal_scrollbar_driver(pane_id.to_string(), gen_id, cx);
+        }
+    }
+
+    pub(crate) fn handle_scrollbar_mouse_move(
+        &mut self,
+        pane_id: &str,
+        ev: &MouseMoveEvent,
+        cx: &mut Context<Self>,
+    ) {
+        let now = std::time::Instant::now();
+        let reduced = tmate_term::prefers_reduced_motion();
+        let mut spawn_gen: Option<u64> = None;
+        let mut changed = false;
+        let mut dragged_offset = false;
+
+        if let Some(buf) = self.terminal_buffers.get_mut(pane_id) {
+            if buf.scrollbar.dragging {
+                if ev.pressed_button != Some(MouseButton::Left) {
+                    if buf.scrollbar.end_drag(
+                        buf.effective_display_offset(),
+                        buf.grid.is_alt_screen(),
+                        now,
+                    ) {
+                        spawn_gen = Some(buf.scrollbar.anim_generation);
+                    }
+                    changed = true;
+                } else if let Some(metrics) = buf.scrollbar_metrics() {
+                    let layout = buf.layout.get();
+                    let track_y = f32::from(ev.position.y - layout.bounds_y)
+                        - tmate_term::SCROLLBAR_MARGIN_Y
+                        - buf.scrollbar.drag_grab_offset;
+                    let target_offset = metrics.offset_for_thumb_top(track_y);
+                    if target_offset != buf.effective_display_offset() {
+                        buf.set_virtual_display_offset(target_offset);
+                        changed = true;
+                        dragged_offset = true;
+                    }
+                }
+            } else {
+                let (hover_changed, needs_timer) = buf.scrollbar.set_hovered(
+                    true,
+                    buf.effective_display_offset(),
+                    buf.grid.is_alt_screen(),
+                    now,
+                    reduced,
+                );
+                if hover_changed {
+                    changed = true;
+                }
+                if needs_timer {
+                    spawn_gen = Some(buf.scrollbar.anim_generation);
+                }
+            }
+        }
+        if dragged_offset {
+            self.schedule_drag_history_fetch(pane_id, cx);
+        }
+        if changed {
+            cx.notify();
+        }
+        if let Some(gen_id) = spawn_gen {
+            self.spawn_terminal_scrollbar_driver(pane_id.to_string(), gen_id, cx);
+        }
+    }
+
+    pub(crate) fn handle_scrollbar_mouse_up(
+        &mut self,
+        pane_id: &str,
+        ev: &MouseUpEvent,
+        cx: &mut Context<Self>,
+    ) {
+        if ev.button != MouseButton::Left {
+            return;
+        }
+        let now = std::time::Instant::now();
+        let mut ended_drag = false;
+        let spawn_gen = self.terminal_buffers.get_mut(pane_id).and_then(|buf| {
+            if buf.scrollbar.dragging {
+                ended_drag = true;
+                let needs_timer = buf.scrollbar.end_drag(
+                    buf.effective_display_offset(),
+                    buf.grid.is_alt_screen(),
+                    now,
+                );
+                cx.notify();
+                needs_timer.then_some(buf.scrollbar.anim_generation)
+            } else {
+                None
+            }
+        });
+        if ended_drag {
+            self.maybe_prefetch_terminal_history(pane_id, cx);
+        }
+        if let Some(gen_id) = spawn_gen {
+            self.spawn_terminal_scrollbar_driver(pane_id.to_string(), gen_id, cx);
         }
     }
 
@@ -1868,6 +2218,35 @@ impl TmateApp {
         cx.notify();
     }
 
+    pub(crate) fn set_terminal_scrollback_lines(&mut self, lines: u32, cx: &mut Context<Self>) {
+        let clamped = tmate_protocol::clamp_scrollback_lines(lines);
+        if self.terminal_scrollback_lines == clamped {
+            return;
+        }
+        self.terminal_scrollback_lines = clamped;
+        let client = self.client.clone();
+        let rt = self.runtime.clone();
+        cx.spawn(async move |weak, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { rt.block_on(client.set_terminal_scrollback_lines(clamped)) })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                if let Ok(status) = res {
+                    let applied = status
+                        .terminal_scrollback_lines
+                        .map(tmate_protocol::clamp_scrollback_lines)
+                        .unwrap_or(clamped);
+                    this.terminal_scrollback_lines = applied;
+                    this.snapshot.status = Some(status);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     pub(crate) fn copy_terminal_selection(
         &mut self,
         pane_id: &str,
@@ -1932,7 +2311,79 @@ impl TmateApp {
             // Default to the newest (bottom-most) match, matching Ghostty/Alacritty UX.
             self.term_search_active_idx = self.term_search_matches.len() - 1;
             let target_line = self.term_search_matches[self.term_search_active_idx].line;
-            buf.grid.scroll_to_line(target_line);
+            buf.scroll_virtual_to_line(target_line);
+        }
+        let should_search_runner = !query.is_empty()
+            && buf.history_paging_supported
+            && !buf.grid.is_alt_screen()
+            && buf.runner_total_history_lines > buf.grid.history_size() as u64;
+        if should_search_runner {
+            let client = self.client.clone();
+            let rt = self.runtime.clone();
+            let pane_id = sid.clone();
+            let q = query.clone();
+            cx.spawn(async move |weak, cx| {
+                let res = cx
+                    .background_executor()
+                    .spawn(async move {
+                        rt.block_on(client.search_terminal_history(pane_id, q, false, None))
+                            .map_err(|e| e.to_string())
+                    })
+                    .await;
+
+                let _ = weak.update(cx, |this, cx| {
+                    if !this.term_search_open
+                        || this.active_terminal_pane_id().as_deref() != Some(sid.as_str())
+                        || this.term_search_input.read(cx).value().as_str() != query
+                    {
+                        return;
+                    }
+                    match res {
+                        Ok((matches, total, generation, _truncated)) => {
+                            let Some(buf) = this.terminal_buffers.get_mut(&sid) else {
+                                return;
+                            };
+                            buf.apply_history_metadata(Some(total), Some(generation));
+                            let mut combined: Vec<SearchMatch> = matches
+                                .into_iter()
+                                .map(|m| SearchMatch {
+                                    line: (m.seq as i32) - (total as i32),
+                                    start_col: m.col_start as usize,
+                                    end_col: m.col_end as usize,
+                                })
+                                .collect();
+                            // Append live viewport (`line >= 0`) matches from local grid.
+                            for local_m in buf.grid.search_text(&query) {
+                                if local_m.line >= 0 {
+                                    combined.push(local_m);
+                                }
+                            }
+                            this.term_search_matches = combined;
+                            if this.term_search_matches.is_empty() {
+                                this.term_search_active_idx = 0;
+                            } else {
+                                this.term_search_active_idx = this.term_search_matches.len() - 1;
+                                let target_line =
+                                    this.term_search_matches[this.term_search_active_idx].line;
+                                buf.scroll_virtual_to_line(target_line);
+                                this.maybe_prefetch_terminal_history(&sid, cx);
+                            }
+                            cx.notify();
+                        }
+                        Err(err) => {
+                            let lower = err.to_ascii_lowercase();
+                            if (lower.contains("unsupported")
+                                || lower.contains("unexpected response")
+                                || lower.contains("unknown variant"))
+                                && let Some(buf) = this.terminal_buffers.get_mut(&sid)
+                            {
+                                buf.history_paging_supported = false;
+                            }
+                        }
+                    }
+                });
+            })
+            .detach();
         }
         cx.notify();
     }
@@ -1945,10 +2396,12 @@ impl TmateApp {
         let next = ((self.term_search_active_idx as isize + delta).rem_euclid(len)) as usize;
         self.term_search_active_idx = next;
         let target_line = self.term_search_matches[next].line;
-        if let Some(sid) = self.active_terminal_pane_id()
-            && let Some(buf) = self.terminal_buffers.get_mut(&sid)
-        {
-            buf.grid.scroll_to_line(target_line);
+        if let Some(sid) = self.active_terminal_pane_id() {
+            if let Some(buf) = self.terminal_buffers.get_mut(&sid) {
+                buf.scroll_virtual_to_line(target_line);
+            }
+            self.notify_terminal_scrollbar_activity(&sid, cx);
+            self.maybe_prefetch_terminal_history(&sid, cx);
         }
         cx.notify();
     }
@@ -1979,9 +2432,16 @@ impl TmateApp {
 
         // Paste: Ctrl+Shift+V or Cmd+V.
         if ((m.control && m.shift) || m.platform) && key.eq_ignore_ascii_case("v") {
+            let mut jumped_to_bottom = false;
             if let Some(buf) = self.terminal_buffers.get_mut(pane_id) {
                 buf.selection = None;
-                buf.grid.scroll_to_bottom();
+                if buf.effective_display_offset() > 0 {
+                    buf.scroll_virtual_to_bottom();
+                    jumped_to_bottom = true;
+                }
+            }
+            if jumped_to_bottom {
+                self.notify_terminal_scrollbar_activity(pane_id, cx);
             }
             self.paste_clipboard_to_terminal(pane_id, cx);
             cx.stop_propagation();
@@ -2025,31 +2485,36 @@ impl TmateApp {
             let scrolled = match key {
                 "pageup" => {
                     if let Some(buf) = self.terminal_buffers.get_mut(pane_id) {
-                        buf.grid.scroll_page_up();
+                        let step = buf.grid.rows().saturating_sub(1).max(1) as i32;
+                        buf.scroll_virtual_display(step);
                     }
                     true
                 }
                 "pagedown" => {
                     if let Some(buf) = self.terminal_buffers.get_mut(pane_id) {
-                        buf.grid.scroll_page_down();
+                        let step = buf.grid.rows().saturating_sub(1).max(1) as i32;
+                        buf.scroll_virtual_display(-step);
                     }
                     true
                 }
                 "home" => {
                     if let Some(buf) = self.terminal_buffers.get_mut(pane_id) {
-                        buf.grid.scroll_to_top();
+                        let max_off = buf.effective_total_history_lines();
+                        buf.set_virtual_display_offset(max_off);
                     }
                     true
                 }
                 "end" => {
                     if let Some(buf) = self.terminal_buffers.get_mut(pane_id) {
-                        buf.grid.scroll_to_bottom();
+                        buf.scroll_virtual_to_bottom();
                     }
                     true
                 }
                 _ => false,
             };
             if scrolled {
+                self.notify_terminal_scrollbar_activity(pane_id, cx);
+                self.maybe_prefetch_terminal_history(pane_id, cx);
                 cx.notify();
                 cx.stop_propagation();
                 window.prevent_default();
@@ -2063,11 +2528,16 @@ impl TmateApp {
             .map(|b| b.grid.app_cursor_keys())
             .unwrap_or(false);
         if let Some(bytes) = tmate_term::encode_keystroke(&ev.keystroke, app_cursor) {
+            let mut jumped_to_bottom = false;
             if let Some(buf) = self.terminal_buffers.get_mut(pane_id) {
                 buf.selection = None;
-                if buf.grid.display_offset() > 0 {
-                    buf.grid.scroll_to_bottom();
+                if buf.effective_display_offset() > 0 {
+                    buf.scroll_virtual_to_bottom();
+                    jumped_to_bottom = true;
                 }
+            }
+            if jumped_to_bottom {
+                self.notify_terminal_scrollbar_activity(pane_id, cx);
             }
             self.send_terminal_bytes(pane_id, bytes, cx);
             cx.stop_propagation();
@@ -2187,6 +2657,14 @@ impl TmateApp {
         ev: &MouseUpEvent,
         cx: &mut Context<Self>,
     ) {
+        if self
+            .terminal_buffers
+            .get(pane_id)
+            .is_some_and(|b| b.scrollbar.dragging)
+        {
+            self.handle_scrollbar_mouse_up(pane_id, ev, cx);
+            return;
+        }
         let Some(buf) = self.terminal_buffers.get_mut(pane_id) else {
             return;
         };
@@ -2232,16 +2710,57 @@ impl TmateApp {
         ev: &MouseMoveEvent,
         cx: &mut Context<Self>,
     ) {
+        if self
+            .terminal_buffers
+            .get(pane_id)
+            .is_some_and(|b| b.scrollbar.dragging)
+        {
+            self.handle_scrollbar_mouse_move(pane_id, ev, cx);
+            return;
+        }
+
+        // Update right-edge hover zone (~12px) for the overlay scrollbar.
+        let mut hover_spawn_gen: Option<u64> = None;
+        let mut hover_changed = false;
+        if let Some(buf) = self.terminal_buffers.get_mut(pane_id) {
+            let layout = buf.layout.get();
+            let near_right_edge = layout.bounds_width > px(0.0)
+                && ev.position.x
+                    >= layout.bounds_x + layout.bounds_width
+                        - px(tmate_term::SCROLLBAR_HOVER_ZONE_PX
+                            + tmate_term::SCROLLBAR_MARGIN_RIGHT);
+            let (changed, needs_timer) = buf.scrollbar.set_hovered(
+                near_right_edge,
+                buf.effective_display_offset(),
+                buf.grid.is_alt_screen(),
+                std::time::Instant::now(),
+                tmate_term::prefers_reduced_motion(),
+            );
+            hover_changed = changed;
+            if needs_timer {
+                hover_spawn_gen = Some(buf.scrollbar.anim_generation);
+            }
+        }
+        if let Some(gen_id) = hover_spawn_gen {
+            self.spawn_terminal_scrollbar_driver(pane_id.to_string(), gen_id, cx);
+        }
+
         let Some(buf) = self.terminal_buffers.get_mut(pane_id) else {
             return;
         };
         let layout = buf.layout.get();
         let Some((row, col)) = layout.point_to_cell(ev.position) else {
+            if hover_changed {
+                cx.notify();
+            }
             return;
         };
 
         let mouse_mode = buf.grid.mouse_mode();
         if mouse_mode.is_active() && !ev.modifiers.shift {
+            if hover_changed {
+                cx.notify();
+            }
             let pressed_btn = ev.pressed_button.and_then(|b| match b {
                 MouseButton::Left => Some(MouseButtonCode::Left),
                 MouseButton::Middle => Some(MouseButtonCode::Middle),
@@ -2268,7 +2787,7 @@ impl TmateApp {
             return;
         }
 
-        let mut changed = false;
+        let mut changed = hover_changed;
         if buf.selecting
             && let Some(anchor) = buf.selection_anchor
         {

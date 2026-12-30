@@ -2012,6 +2012,9 @@ mod tests {
                             started_at: Some(Utc::now()),
                             agent_http_addr: None,
                             agent_token: None,
+                            scrollback_limit: 0,
+                            total_history_lines: 0,
+                            history_generation: 0,
                         })
                     }
                     RunnerRequest::WriteInput { data } => {
@@ -2038,6 +2041,8 @@ mod tests {
                                 detected_agent: srv_state.detected_agent.lock().unwrap().clone(),
                                 detected_agent_checked: true,
                                 last_command_exit_code: exit_code,
+                                total_history_lines: None,
+                                history_generation: None,
                             }
                         } else {
                             let w = wait_ms.unwrap_or(40).min(80);
@@ -2051,6 +2056,8 @@ mod tests {
                                 detected_agent: srv_state.detected_agent.lock().unwrap().clone(),
                                 detected_agent_checked: true,
                                 last_command_exit_code: None,
+                                total_history_lines: None,
+                                history_generation: None,
                             }
                         }
                     }

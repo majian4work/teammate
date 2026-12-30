@@ -312,14 +312,22 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
+/// Local scrollback window retained in Desktop's `TermGrid` (older history is paged on demand
+/// from `tmate-runner` so Desktop memory stays bounded regardless of runner scrollback depth).
+pub const DESKTOP_LOCAL_SCROLLBACK_LINES: usize = 2_000;
+
 impl TermGrid {
     pub fn new(cols: usize, rows: usize) -> Self {
+        Self::new_with_history(cols, rows, DESKTOP_LOCAL_SCROLLBACK_LINES)
+    }
+
+    pub(crate) fn new_with_history(cols: usize, rows: usize, scrolling_history: usize) -> Self {
         let cols = cols.max(10);
-        let rows = rows.max(4);
+        let rows = rows.max(1);
         let sink = EventSink::default();
         let mut term = Term::new(
             Config {
-                scrolling_history: 10_000,
+                scrolling_history,
                 ..Config::default()
             },
             &GridSize { cols, rows },
@@ -522,6 +530,19 @@ impl TermGrid {
 
     pub fn display_offset(&self) -> usize {
         self.term.grid().display_offset()
+    }
+
+    pub fn history_size(&self) -> usize {
+        self.term.grid().history_size()
+    }
+
+    pub fn set_display_offset(&mut self, offset: usize) {
+        let clamped = offset.min(self.term.grid().history_size());
+        let current = self.term.grid().display_offset();
+        let delta = clamped as i32 - current as i32;
+        if delta != 0 {
+            self.scroll_display(delta);
+        }
     }
 
     pub fn mouse_mode(&self) -> MouseReportingMode {
@@ -1301,6 +1322,88 @@ impl TermGrid {
         (rows, cursor)
     }
 
+    /// Snapshot a single grid line (`-(history_size) .. screen_lines`) into a styled [`RenderRow`].
+    pub fn snapshot_grid_line(&self, grid_line: i32) -> RenderRow {
+        let (min_line, max_line) = self.grid_line_bounds();
+        if grid_line < min_line || grid_line > max_line {
+            return RenderRow::default();
+        }
+        let g = self.term.grid();
+        let grid_row = &g[Line(grid_line)];
+        let cols = g.columns();
+        let default_fg = self.resolve(
+            Color::Named(alacritty_terminal::vte::ansi::NamedColor::Foreground),
+            false,
+        );
+        let default_bg = self.resolve(
+            Color::Named(alacritty_terminal::vte::ansi::NamedColor::Background),
+            false,
+        );
+        let mut row = RenderRow::default();
+        let mut cur_col = 0usize;
+        for c in 0..cols {
+            let cell = &grid_row[Column(c)];
+            if cell.flags.contains(CellFlags::WIDE_CHAR_SPACER)
+                || cell.flags.contains(CellFlags::LEADING_WIDE_CHAR_SPACER)
+            {
+                continue;
+            }
+            if c > cur_col {
+                let gap = " ".repeat(c - cur_col);
+                push_render_run(
+                    &mut row,
+                    &gap,
+                    default_fg,
+                    default_bg,
+                    false,
+                    false,
+                    false,
+                    UnderlineKind::None,
+                    false,
+                );
+            }
+            let bold = cell.flags.contains(CellFlags::BOLD);
+            let dim = cell.flags.contains(CellFlags::DIM);
+            let inverse = cell.flags.contains(CellFlags::INVERSE);
+            let (mut fg, mut bg) = (self.resolve(cell.fg, bold), self.resolve(cell.bg, false));
+            if inverse {
+                std::mem::swap(&mut fg, &mut bg);
+            }
+            let italic = cell.flags.contains(CellFlags::ITALIC);
+            let underline = if cell.flags.contains(CellFlags::UNDERCURL) {
+                UnderlineKind::Wavy
+            } else if cell.flags.contains(CellFlags::DOUBLE_UNDERLINE) {
+                UnderlineKind::Double
+            } else if cell.flags.intersects(CellFlags::ALL_UNDERLINES) {
+                UnderlineKind::Single
+            } else {
+                UnderlineKind::None
+            };
+            let strikethrough = cell.flags.contains(CellFlags::STRIKEOUT);
+            let ch = if cell.c == '\0' { ' ' } else { cell.c };
+            let mut ch_buf = [0u8; 4];
+            let ch_str = ch.encode_utf8(&mut ch_buf);
+            push_render_run(
+                &mut row,
+                ch_str,
+                fg,
+                bg,
+                bold,
+                dim,
+                italic,
+                underline,
+                strikethrough,
+            );
+            let width = if cell.flags.contains(CellFlags::WIDE_CHAR) {
+                2
+            } else {
+                1
+            };
+            cur_col = c + width;
+        }
+        row
+    }
+
     /// Plain-text tail (no color), for read-only mini-previews that don't need the full grid.
     /// Trims purely-blank trailing rows first (a freshly-started terminal has its prompt near
     /// the top with lots of blank space below it, not at the physical bottom of the viewport),
@@ -1331,6 +1434,84 @@ impl TermGrid {
             .collect::<Vec<_>>()
             .join("\n")
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_render_run(
+    row: &mut RenderRow,
+    text: &str,
+    fg: Rgb,
+    bg: Rgb,
+    bold: bool,
+    dim: bool,
+    italic: bool,
+    underline: UnderlineKind,
+    strikethrough: bool,
+) {
+    match row.runs.last_mut() {
+        Some(run)
+            if run.fg == fg
+                && run.bg == bg
+                && run.bold == bold
+                && run.dim == dim
+                && run.italic == italic
+                && run.underline == underline
+                && run.strikethrough == strikethrough =>
+        {
+            run.text.push_str(text);
+        }
+        _ => row.runs.push(RenderRun {
+            text: text.to_string(),
+            fg,
+            bg,
+            bold,
+            dim,
+            italic,
+            underline,
+            strikethrough,
+        }),
+    }
+}
+
+/// Parse a batch of ANSI-encoded history lines from `tmate-runner` into styled [`RenderRow`]s
+/// once on page arrival so viewport painting stays O(visible_rows) with zero per-frame parsing.
+pub fn parse_ansi_lines_to_render_rows(lines: &[&str], cols: usize) -> Vec<RenderRow> {
+    let mut scratch = TermGrid::new_with_history(cols.max(10), 1, 0);
+    let mut out = Vec::with_capacity(lines.len());
+    for ansi in lines {
+        scratch.feed(b"\x1b[0m\x1b[1;1H\x1b[2K");
+        if !ansi.is_empty() {
+            scratch.feed(ansi.as_bytes());
+        }
+        out.push(scratch.snapshot_grid_line(0));
+    }
+    out
+}
+
+/// Subtle muted placeholder row shown while a remote history page is loading during fast drag.
+pub fn placeholder_render_row(row_idx: usize) -> RenderRow {
+    let mut row = RenderRow::default();
+    if row_idx.is_multiple_of(3) {
+        row.runs.push(RenderRun {
+            text: "  ···".to_string(),
+            fg: Rgb {
+                r: 0x6b,
+                g: 0x72,
+                b: 0x80,
+            },
+            bg: Rgb {
+                r: 0x11,
+                g: 0x14,
+                b: 0x18,
+            },
+            bold: false,
+            dim: true,
+            italic: false,
+            underline: UnderlineKind::None,
+            strikethrough: false,
+        });
+    }
+    row
 }
 
 fn extract_last_osc7_path(bytes: &[u8]) -> Option<String> {

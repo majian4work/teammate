@@ -81,6 +81,7 @@ async fn main() -> anyhow::Result<()> {
             env: BTreeMap::new(),
             cols: args.cols,
             rows: args.rows,
+            scrollback_lines: None,
         })?)
     } else {
         Arc::new(PtyPaneHost::new_pending(

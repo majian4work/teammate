@@ -301,6 +301,7 @@ impl TmatedEngine {
             ignore_incompatible: incompat.ignore_incompatible,
             instance_id: self.instance_id.clone(),
             current_revision: self.current_revision(),
+            terminal_scrollback_lines: Some(self.terminal_scrollback_lines()),
         })
     }
 
