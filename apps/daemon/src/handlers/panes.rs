@@ -1436,12 +1436,86 @@ mod fu68_pane_causal_tests {
         }
     }
 
+    /// Strip every `#[cfg(test)]`-annotated item (whether a `mod tests { ... }` block,
+    /// single `fn` helper, or `mod tests;` declaration) while preserving all surrounding
+    /// production code and 1-based line numbers.
+    fn strip_cfg_test_items(src: &str) -> Vec<(usize, &str)> {
+        let mut out = Vec::new();
+        let mut skipping = false;
+        let mut saw_open_brace = false;
+        let mut brace_depth: i32 = 0;
+
+        for (idx, line) in src.lines().enumerate() {
+            let trimmed = line.trim();
+            if !skipping {
+                if trimmed == "#[cfg(test)]" || trimmed.starts_with("#[cfg(test)]") {
+                    skipping = true;
+                    saw_open_brace = false;
+                    brace_depth = 0;
+                    // Fall through in case the item starts on the same line.
+                } else {
+                    out.push((idx + 1, line));
+                    continue;
+                }
+            }
+
+            // Update brace depth while ignoring `//` comments, char literals, and string literals.
+            let bytes = line.as_bytes();
+            let mut i = 0;
+            let mut in_str = false;
+            let mut saw_semicolon_at_zero = false;
+            while i < bytes.len() {
+                if !in_str && i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+                    break;
+                }
+                if !in_str && bytes[i] == b'\'' {
+                    // Skip char/byte literals like `'{'`, `'"'`, `'\''`, `'\\'`.
+                    if i + 3 < bytes.len() && bytes[i + 1] == b'\\' && bytes[i + 3] == b'\'' {
+                        i += 4;
+                        continue;
+                    } else if i + 2 < bytes.len() && bytes[i + 2] == b'\'' {
+                        i += 3;
+                        continue;
+                    }
+                }
+                if bytes[i] == b'"' && (i == 0 || bytes[i - 1] != b'\\') {
+                    in_str = !in_str;
+                } else if !in_str {
+                    match bytes[i] {
+                        b'{' => {
+                            saw_open_brace = true;
+                            brace_depth += 1;
+                        }
+                        b'}' => {
+                            brace_depth -= 1;
+                        }
+                        b';' if !saw_open_brace => {
+                            saw_semicolon_at_zero = true;
+                        }
+                        _ => {}
+                    }
+                }
+                i += 1;
+            }
+
+            if (saw_open_brace && brace_depth <= 0) || saw_semicolon_at_zero {
+                skipping = false;
+                saw_open_brace = false;
+                brace_depth = 0;
+            }
+        }
+        out
+    }
+
     #[test]
     fn daemon_never_calls_raw_upsert_pane_outside_helpers() {
         let src_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut files = Vec::new();
         collect_rs_files(&src_dir, &mut files);
-        let mut hits = Vec::new();
+        let mut pane_hits = Vec::new();
+        let mut ws_hits = Vec::new();
+        let mut lib_saw_late_prod_fn = false;
+
         for file in files {
             let text = std::fs::read_to_string(&file).unwrap();
             let rel = file
@@ -1449,23 +1523,47 @@ mod fu68_pane_causal_tests {
                 .unwrap()
                 .to_string_lossy()
                 .replace('\\', "/");
-            // Only scan production code before the first `#[cfg(test)]` block.
-            let prod_code = text.split("#[cfg(test)]").next().unwrap_or(&text);
-            for (idx, line) in prod_code.lines().enumerate() {
+            let prod_lines = strip_cfg_test_items(&text);
+            for (line_no, line) in prod_lines {
+                if rel == "lib.rs" && line.contains("pub async fn run_daemon") {
+                    lib_saw_late_prod_fn = true;
+                }
                 if line.contains(".upsert_pane(") {
-                    hits.push(format!("{rel}:{}", idx + 1));
+                    pane_hits.push(format!("{rel}:{line_no}"));
+                }
+                if line.contains(".upsert_workspace(") {
+                    ws_hits.push(format!("{rel}:{line_no}"));
                 }
             }
         }
+
+        assert!(
+            lib_saw_late_prod_fn,
+            "strip_cfg_test_items must continue scanning production code after early #[cfg(test)] items in lib.rs"
+        );
         assert_eq!(
-            hits.len(),
+            pane_hits.len(),
             2,
             "All production daemon pane writes must go through persist_local_pane or \
-             persist_remote_pane_mirror; found raw .upsert_pane( at: {hits:?}"
+             persist_remote_pane_mirror; found raw .upsert_pane( at: {pane_hits:?}"
         );
         assert!(
-            hits.iter().all(|h| h.starts_with("handlers/panes.rs:")),
-            "Raw .upsert_pane( calls must live only inside handlers/panes.rs helpers, found: {hits:?}"
+            pane_hits
+                .iter()
+                .all(|h| h.starts_with("handlers/panes.rs:")),
+            "Raw .upsert_pane( calls must live only inside handlers/panes.rs helpers, found: {pane_hits:?}"
+        );
+        assert_eq!(
+            ws_hits.len(),
+            2,
+            "All production daemon workspace writes must go through persist_local_workspace or \
+             persist_remote_workspace_mirror; found raw .upsert_workspace( at: {ws_hits:?}"
+        );
+        assert!(
+            ws_hits
+                .iter()
+                .all(|h| h.starts_with("handlers/workspaces.rs:")),
+            "Raw .upsert_workspace( calls must live only inside handlers/workspaces.rs helpers, found: {ws_hits:?}"
         );
     }
 }
