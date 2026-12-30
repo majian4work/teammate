@@ -694,9 +694,7 @@ impl TmatedEngine {
                 {
                     continue;
                 }
-                let same_node = srv.node_id.is_some() && dup.node_id == srv.node_id;
-                let same_addr = srv.mesh_addr.is_some() && dup.mesh_addr == srv.mesh_addr;
-                if same_node || same_addr {
+                if is_duplicate_mesh_sibling(&srv, &dup) {
                     self.mesh.forget_peer(
                         &dup.id,
                         dup.node_id.as_deref(),
@@ -2612,6 +2610,23 @@ impl TmatedEngine {
     }
 }
 
+/// Return `true` if `dup` is a duplicate `MeshPeer` alias pointing to the same physical node as
+/// `removed`.
+///
+/// Matches by identical `node_id`, or by identical `mesh_addr` ONLY when at least one record lacks
+/// a `node_id` (legacy/unpaired ghost). Distinct non-empty `node_id`s sharing a container/NAT
+/// `mesh_addr` (e.g. `172.18.0.2:9876`) are separate nodes and must not cascade-delete each other.
+pub(crate) fn is_duplicate_mesh_sibling(removed: &ServerRecord, dup: &ServerRecord) -> bool {
+    if dup.id == "local" || dup.id == removed.id || dup.source != ServerSource::MeshPeer {
+        return false;
+    }
+    let same_node = removed.node_id.is_some() && dup.node_id == removed.node_id;
+    let same_addr_without_conflicting_node = (removed.node_id.is_none() || dup.node_id.is_none())
+        && removed.mesh_addr.is_some()
+        && dup.mesh_addr == removed.mesh_addr;
+    same_node || same_addr_without_conflicting_node
+}
+
 /// Compute `(online_servers, total_servers, ssh_candidates)` for `DaemonStatus`.
 ///
 /// Only initialized `Local` + `MeshPeer` + `Custom` (`servers.toml`) entries are included in
@@ -2690,5 +2705,33 @@ mod tests {
             "initialized local/mesh_peer/custom only; exclude ssh candidates and uninit custom"
         );
         assert_eq!(candidates, 2, "only uninitialized ssh_config candidates");
+    }
+
+    #[test]
+    fn fu81_duplicate_mesh_sibling_does_not_cascade_across_distinct_node_ids_sharing_addr() {
+        let mut removed = mk_server("10.238.4.56", ServerSource::MeshPeer, ServerStatus::Offline);
+        removed.node_id = Some("node-aaa".into());
+        removed.mesh_addr = Some("172.18.0.2:9876".into());
+
+        // Different node_id on the same Docker bridge IP must NOT cascade.
+        let mut other_container =
+            mk_server("foreign-024", ServerSource::MeshPeer, ServerStatus::Offline);
+        other_container.node_id = Some("node-bbb".into());
+        other_container.mesh_addr = Some("172.18.0.2:9876".into());
+        assert!(!is_duplicate_mesh_sibling(&removed, &other_container));
+
+        // Same node_id (alias like jf-aifw2 alongside dvt02) MUST cascade.
+        let mut same_node_alias =
+            mk_server("alias-same", ServerSource::MeshPeer, ServerStatus::Offline);
+        same_node_alias.node_id = Some("node-aaa".into());
+        same_node_alias.mesh_addr = Some("10.0.0.5:9876".into());
+        assert!(is_duplicate_mesh_sibling(&removed, &same_node_alias));
+
+        // Unpaired ghost without node_id on the same mesh_addr still cascades.
+        let mut unpaired_ghost =
+            mk_server("ghost-addr", ServerSource::MeshPeer, ServerStatus::Offline);
+        unpaired_ghost.node_id = None;
+        unpaired_ghost.mesh_addr = Some("172.18.0.2:9876".into());
+        assert!(is_duplicate_mesh_sibling(&removed, &unpaired_ghost));
     }
 }
