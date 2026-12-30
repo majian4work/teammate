@@ -9,6 +9,7 @@
 pub mod agent_control;
 mod artifacts;
 pub mod boot_guard;
+pub(crate) mod file_watcher;
 mod handlers;
 mod platform;
 mod release;
@@ -483,6 +484,7 @@ pub struct TmatedEngine {
     /// for 10 minutes so retries do not keep hitting the same stalled peer first.
     pub(crate) demoted_delegate_peers:
         Arc<Mutex<std::collections::HashMap<String, std::time::Instant>>>,
+    file_watcher: std::sync::OnceLock<Arc<file_watcher::WorkspaceFileWatcher>>,
     self_weak: std::sync::OnceLock<std::sync::Weak<Self>>,
     shutdown_tx: watch::Sender<bool>,
 }
@@ -605,10 +607,21 @@ impl TmatedEngine {
             cached_release_check: Arc::new(Mutex::new(ReleaseCheckCache::default())),
             preferred_delegate_peers: Arc::new(Mutex::new(std::collections::HashMap::new())),
             demoted_delegate_peers: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            file_watcher: std::sync::OnceLock::new(),
             self_weak: std::sync::OnceLock::new(),
             shutdown_tx,
         });
         let _ = engine.self_weak.set(Arc::downgrade(&engine));
+        let fw_weak = Arc::downgrade(&engine);
+        let _ = engine
+            .file_watcher
+            .set(file_watcher::WorkspaceFileWatcher::new(Arc::new(
+                move |inv| {
+                    if let Some(eng) = fw_weak.upgrade() {
+                        eng.dispatch_workspace_files_invalidation(inv);
+                    }
+                },
+            )));
 
         engine.seed_local_and_discovered_servers(caps)?;
         engine.seed_dynamic_credentials()?;
@@ -2591,6 +2604,44 @@ impl TmatedEngine {
                     )
                     .await
                 }
+                ClientRequest::WatchWorkspaceFiles {
+                    workspace_id,
+                    working_dir,
+                    server_id,
+                    rel_dir,
+                    viewer_id,
+                    viewer_node_id,
+                    lease_secs,
+                } => {
+                    self.handle_watch_workspace_files(
+                        workspace_id,
+                        working_dir,
+                        server_id,
+                        rel_dir,
+                        viewer_id,
+                        viewer_node_id,
+                        lease_secs,
+                        is_forwarded,
+                    )
+                    .await
+                }
+                ClientRequest::UnwatchWorkspaceFiles {
+                    workspace_id,
+                    server_id,
+                    rel_dir,
+                    viewer_id,
+                    viewer_node_id,
+                } => {
+                    self.handle_unwatch_workspace_files(
+                        workspace_id,
+                        server_id,
+                        rel_dir,
+                        viewer_id,
+                        viewer_node_id,
+                        is_forwarded,
+                    )
+                    .await
+                }
                 ClientRequest::ReadWorkspaceFile {
                     working_dir,
                     server_id,
@@ -3108,6 +3159,7 @@ struct L1SubscriberGuard {
     sub_id: u64,
     counter: Arc<std::sync::atomic::AtomicUsize>,
     visible_map: Arc<Mutex<std::collections::HashMap<u64, std::collections::HashSet<String>>>>,
+    file_watcher: Option<Arc<file_watcher::WorkspaceFileWatcher>>,
 }
 
 impl Drop for L1SubscriberGuard {
@@ -3116,7 +3168,12 @@ impl Drop for L1SubscriberGuard {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&self.sub_id);
-        self.counter.fetch_sub(1, Ordering::SeqCst);
+        let prev = self.counter.fetch_sub(1, Ordering::SeqCst);
+        if prev == 1
+            && let Some(fw) = &self.file_watcher
+        {
+            fw.unwatch_all_local();
+        }
     }
 }
 
@@ -3148,6 +3205,7 @@ async fn serve_l1_subscription_stream<S>(
         sub_id,
         counter: Arc::clone(&engine.active_l1_subscribers),
         visible_map: Arc::clone(&engine.l1_subscriber_visible),
+        file_watcher: engine.file_watcher.get().cloned(),
     };
 
     let mut dirty_notified: std::collections::HashSet<String> = std::collections::HashSet::new();

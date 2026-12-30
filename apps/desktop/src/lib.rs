@@ -59,6 +59,14 @@ pub enum ActiveView {
     SelfImproveDebug,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ActiveFileWatch {
+    pub workspace_id: String,
+    pub working_dir: String,
+    pub server_id: Option<String>,
+    pub rel_dir: String,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RightInspectorTab {
     Files,
@@ -972,6 +980,9 @@ pub struct TmateApp {
     pub(crate) last_synced_visible_panes: Vec<String>,
     pub(crate) sub_vis_tx: tokio::sync::watch::Sender<Vec<String>>,
     pub(crate) sub_stop_tx: tokio::sync::watch::Sender<bool>,
+    pub(crate) file_watch_viewer_id: String,
+    pub(crate) active_file_watch: Option<ActiveFileWatch>,
+    pub(crate) _file_watch_lease_task: Option<Task<()>>,
     pub(crate) current_files_dir: String,
     pub(crate) files_filter_input: Entity<InputState>,
     pub(crate) pending_clear_files_filter: bool,
@@ -1730,6 +1741,15 @@ impl TmateApp {
                 .detach();
         });
 
+        let window_activation_sub = cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active()
+                && this.active_view == ActiveView::Sessions
+                && this.right_panel_open
+            {
+                this.refresh_workspace_inspector(cx);
+            }
+        });
+
         let mut app = Self {
             client,
             runtime,
@@ -1798,6 +1818,16 @@ impl TmateApp {
             last_synced_visible_panes: Vec::new(),
             sub_vis_tx,
             sub_stop_tx,
+            file_watch_viewer_id: format!(
+                "desktop-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0)
+            ),
+            active_file_watch: None,
+            _file_watch_lease_task: None,
             current_files_dir: String::new(),
             files_filter_input,
             pending_clear_files_filter: false,
@@ -1896,6 +1926,7 @@ impl TmateApp {
                 shortcuts_search_sub,
                 quick_switcher_sub,
                 window_bounds_sub,
+                window_activation_sub,
             ],
             _sub_task: sub_task,
             _snapshot_task: None,
@@ -2005,6 +2036,7 @@ impl Render for TmateApp {
             });
         }
         self.sync_visible_panes_if_changed(cx);
+        self.sync_workspace_file_watch_if_changed(cx);
         let main_body = match self.active_view {
             ActiveView::Sessions => self.render_panes_view(cx).into_any_element(),
             ActiveView::TeamChat => self.render_team_chat_view(cx).into_any_element(),
@@ -2707,6 +2739,25 @@ pub(crate) fn format_pr_ci_label(ci: tmate_domain::CiStatus, loc: Locale) -> &'s
         tmate_domain::CiStatus::Failing => t(loc, TextKey::PrCiFailing),
         tmate_domain::CiStatus::Pending => t(loc, TextKey::PrCiPending),
         tmate_domain::CiStatus::Unknown => t(loc, TextKey::PrCiUnknown),
+    }
+}
+
+impl Drop for TmateApp {
+    fn drop(&mut self) {
+        if let Some(prev) = self.active_file_watch.take() {
+            let client = Arc::clone(&self.client);
+            let viewer_id = self.file_watch_viewer_id.clone();
+            self.runtime.spawn(async move {
+                let _ = client
+                    .unwatch_workspace_files(
+                        prev.workspace_id,
+                        prev.server_id,
+                        prev.rel_dir,
+                        viewer_id,
+                    )
+                    .await;
+            });
+        }
     }
 }
 
@@ -4873,5 +4924,119 @@ mod tests {
         );
         assert!(pending_split_root.is_none());
         assert!(pending_split_wait.is_none());
+    }
+
+    #[test]
+    fn workspace_file_watch_desired_state_switches_with_dir_tab_panel_and_view() {
+        use crate::{ActiveFileWatch, ActiveView, RightInspectorTab};
+        let p1 = PaneRecord {
+            id: "pane-1".into(),
+            workspace_id: "ws-1".into(),
+            workspace_name: "demo".into(),
+            workspace_num: 1,
+            tab_num: 1,
+            pane_num: 1,
+            server_id: "majian-mobl".into(),
+            working_dir: "C:/src/demo".into(),
+            status: PaneStatus::Running,
+            ..Default::default()
+        };
+
+        // Hidden right panel -> never subscribed.
+        assert!(
+            TmateApp::compute_desired_file_watch(
+                ActiveView::Sessions,
+                false,
+                RightInspectorTab::Files,
+                Some(&p1),
+                "C:/src/demo".into(),
+                "src",
+            )
+            .is_none()
+        );
+
+        // Changes tab -> never subscribed (FU54: Changes refreshes on tab switch / focus regain).
+        assert!(
+            TmateApp::compute_desired_file_watch(
+                ActiveView::Sessions,
+                true,
+                RightInspectorTab::Changes,
+                Some(&p1),
+                "C:/src/demo".into(),
+                "src",
+            )
+            .is_none()
+        );
+
+        // Non-workspace view -> never subscribed.
+        assert!(
+            TmateApp::compute_desired_file_watch(
+                ActiveView::Servers,
+                true,
+                RightInspectorTab::Files,
+                Some(&p1),
+                "C:/src/demo".into(),
+                "src",
+            )
+            .is_none()
+        );
+
+        // Visible Files tab -> subscribed with normalized rel_dir.
+        let desired = TmateApp::compute_desired_file_watch(
+            ActiveView::Sessions,
+            true,
+            RightInspectorTab::Files,
+            Some(&p1),
+            "C:/src/demo".into(),
+            "/src/ui/",
+        )
+        .expect("visible Files tab must subscribe");
+        assert_eq!(
+            desired,
+            ActiveFileWatch {
+                workspace_id: "ws-1".into(),
+                working_dir: "C:/src/demo".into(),
+                server_id: Some("majian-mobl".into()),
+                rel_dir: "src/ui".into(),
+            }
+        );
+
+        // Switching dir produces a new ActiveFileWatch target.
+        let next = TmateApp::compute_desired_file_watch(
+            ActiveView::Sessions,
+            true,
+            RightInspectorTab::Files,
+            Some(&p1),
+            "C:/src/demo".into(),
+            "crates",
+        )
+        .expect("dir switch must update watch");
+        assert_ne!(desired, next);
+        assert_eq!(next.rel_dir, "crates");
+
+        // Invalidation matching checks workspace_id and normalized rel_dir.
+        assert!(TmateApp::matches_files_changed_invalidation(
+            Some(&desired),
+            "ws-1",
+            "src/ui",
+        ));
+        assert!(TmateApp::matches_files_changed_invalidation(
+            Some(&desired),
+            "ws-1",
+            "/src/ui/",
+        ));
+        assert!(!TmateApp::matches_files_changed_invalidation(
+            Some(&desired),
+            "ws-1",
+            "crates",
+        ));
+        assert!(!TmateApp::matches_files_changed_invalidation(
+            Some(&desired),
+            "ws-other",
+            "src/ui",
+        ));
+        assert!(!TmateApp::matches_files_changed_invalidation(
+            None, "ws-1", "src/ui",
+        ));
     }
 }

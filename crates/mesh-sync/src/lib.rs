@@ -1883,6 +1883,7 @@ impl MeshSyncEngine {
             | MeshFrame::ForwardResponse { .. }
             | MeshFrame::ApplyWorkspaceDelta { .. }
             | MeshFrame::ApplyWorkspaceDeltaAck { .. }
+            | MeshFrame::WorkspaceFilesChanged { .. }
             | MeshFrame::SyncUserSettings { .. }
             | MeshFrame::SyncDynamicVars { .. }
             | MeshFrame::ControlUpgrade { .. }
