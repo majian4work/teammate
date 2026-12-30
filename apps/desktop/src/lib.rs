@@ -4937,17 +4937,15 @@ mod tests {
             &mut selected,
             p2.clone(),
             None,
+            false,
         );
-        if group_changed {
+        assert_eq!(group_changed, Some(false));
+        if group_changed == Some(true) {
             inspector_dir.clear();
             inspector_files.clear();
             inspector_diffs.clear();
         }
 
-        assert!(
-            !group_changed,
-            "splitting within the same workspace must not report a workspace group change"
-        );
         assert_eq!(selected.as_deref(), Some("pane-2"));
         assert_eq!(
             TmateApp::active_pane_group_id_for(&sessions, selected.as_deref()),
@@ -4963,17 +4961,50 @@ mod tests {
         assert!(buffers.contains_key("pane-2"));
         assert_eq!(sessions.len(), 2);
 
-        // Subsequent push/refresh with the same pane id replaces in place without duplicating.
-        let mut p2_running = p2;
-        p2_running.status = PaneStatus::Running;
-        TmateApp::upsert_pane_in_sessions(&mut sessions, p2_running);
+        // Insert-only invariant: a fresher record already in sessions (Running + updated cwd)
+        // must NOT be overwritten by an older creation-time record.
+        if let Some(existing) = sessions.iter_mut().find(|s| s.id == "pane-2") {
+            existing.status = PaneStatus::Running;
+            existing.working_dir = "/srv/project".into();
+        }
+        TmateApp::insert_pane_if_absent_in_sessions(&mut sessions, p2);
         assert_eq!(sessions.len(), 2);
-        assert_eq!(
-            sessions.iter().find(|s| s.id == "pane-2").map(|s| s.status),
-            Some(PaneStatus::Running)
-        );
+        let kept = sessions.iter().find(|s| s.id == "pane-2").unwrap();
+        assert_eq!(kept.status, PaneStatus::Running);
+        assert_eq!(kept.working_dir, "/srv/project");
 
-        // Selecting a pane in a different workspace still reports group_changed == true.
+        // Exited-pane case after fresh snapshot: if the newly created pane is absent from the
+        // applied snapshot (already exited), skip both insert and select so no ghost tab appears.
+        let p_exited = PaneRecord {
+            id: "pane-exited".into(),
+            workspace_id: "ws-1".into(),
+            workspace_name: "teammate".into(),
+            workspace_num: 1,
+            tab_num: 2,
+            pane_num: 1,
+            server_id: "local".into(),
+            status: PaneStatus::Starting,
+            ..Default::default()
+        };
+        let exited_result = TmateApp::apply_created_pane_in_state(
+            &mut sessions,
+            &mut open_tabs,
+            &mut buffers,
+            &mut selected,
+            p_exited,
+            None,
+            true,
+        );
+        assert_eq!(
+            exited_result, None,
+            "absent pane in fresh snapshot must be skipped"
+        );
+        assert_eq!(selected.as_deref(), Some("pane-2"));
+        assert!(!sessions.iter().any(|s| s.id == "pane-exited"));
+        assert!(!open_tabs.iter().any(|id| id == "pane-exited"));
+        assert!(!buffers.contains_key("pane-exited"));
+
+        // Selecting a pane in a different workspace still reports Some(true).
         let p3_other_ws = PaneRecord {
             id: "pane-3".into(),
             workspace_id: "ws-2".into(),
@@ -4992,8 +5023,9 @@ mod tests {
             &mut selected,
             p3_other_ws,
             None,
+            false,
         );
-        assert!(cross_ws_changed);
+        assert_eq!(cross_ws_changed, Some(true));
         assert_eq!(
             TmateApp::active_pane_group_id_for(&sessions, selected.as_deref()),
             Some("ws-2".to_string())

@@ -26,16 +26,20 @@ impl TmateApp {
         Self::active_pane_in(sessions, selected_pane_id).map(|s| s.workspace_key().to_string())
     }
 
-    pub(crate) fn upsert_pane_in_sessions(sessions: &mut Vec<PaneRecord>, pane: PaneRecord) {
-        if let Some(existing) = sessions.iter_mut().find(|s| s.id == pane.id) {
-            *existing = pane;
-        } else {
+    /// Insert `pane` into `sessions` only if no entry with the same `id` is already present.
+    /// Never overwrites an existing entry, because an L1 push or fresh snapshot may already
+    /// carry a newer record (`Running`, updated `working_dir`, etc.).
+    pub(crate) fn insert_pane_if_absent_in_sessions(
+        sessions: &mut Vec<PaneRecord>,
+        pane: PaneRecord,
+    ) {
+        if !sessions.iter().any(|s| s.id == pane.id) {
             sessions.push(pane);
         }
     }
 
-    pub(crate) fn upsert_pane_in_snapshot(&mut self, pane: PaneRecord) {
-        Self::upsert_pane_in_sessions(&mut self.snapshot.sessions, pane);
+    pub(crate) fn insert_pane_if_absent_in_snapshot(&mut self, pane: PaneRecord) {
+        Self::insert_pane_if_absent_in_sessions(&mut self.snapshot.sessions, pane);
     }
 
     /// Pure state transition for selecting a pane: ensures it is in `open_terminal_tabs` and
@@ -64,9 +68,15 @@ impl TmateApp {
         prev_group != next_group
     }
 
-    /// Upsert a newly created/split `PaneRecord` into `sessions` BEFORE selecting it so
-    /// `active_pane()` / `active_pane_group_id()` never dip through `None` before the next
-    /// snapshot refresh or `pane.created` push arrives.
+    /// Apply a newly created/split `PaneRecord` and select it without a transient `None` frame.
+    ///
+    /// - When `applied_fresh_snapshot` is `true`, `sessions` already reflects a fresh snapshot
+    ///   fetched *after* creation: if `pane` is absent from `sessions` (or already exited), skip
+    ///   both insert and select (`None`) so an exited pane is never resurrected as a ghost tab.
+    /// - When `applied_fresh_snapshot` is `false`, insert `pane` only if absent (never overwriting
+    ///   a fresher push), then select it.
+    ///
+    /// Returns `Some(group_changed)` when selected, or `None` when skipped.
     pub(crate) fn apply_created_pane_in_state(
         sessions: &mut Vec<PaneRecord>,
         open_terminal_tabs: &mut Vec<String>,
@@ -74,17 +84,27 @@ impl TmateApp {
         selected_pane_id: &mut Option<String>,
         pane: PaneRecord,
         size: Option<(u16, u16)>,
-    ) -> bool {
+        applied_fresh_snapshot: bool,
+    ) -> Option<bool> {
         let new_id = pane.id.clone();
-        Self::upsert_pane_in_sessions(sessions, pane);
-        Self::select_pane_in_state(
+        if applied_fresh_snapshot {
+            let live_in_snap = sessions.iter().any(|s| {
+                s.id == new_id && !matches!(s.status, PaneStatus::Completed | PaneStatus::Failed)
+            });
+            if !live_in_snap {
+                return None;
+            }
+        } else {
+            Self::insert_pane_if_absent_in_sessions(sessions, pane);
+        }
+        Some(Self::select_pane_in_state(
             sessions,
             open_terminal_tabs,
             terminal_buffers,
             selected_pane_id,
             new_id,
             size,
-        )
+        ))
     }
 
     /// Prefer the live OSC 0/2 terminal title (e.g. current command or shell prompt title)
@@ -588,7 +608,7 @@ impl TmateApp {
                 .await;
             let _ = weak.update(cx, |this, cx| match res {
                 Ok(new_pane) => {
-                    this.select_created_pane(new_pane, None, cx);
+                    this.select_created_pane(new_pane, None, false, cx);
                     this.refresh_async(cx);
                 }
                 Err(e) => {
@@ -1491,18 +1511,21 @@ impl TmateApp {
         &mut self,
         pane: PaneRecord,
         size: Option<(u16, u16)>,
+        applied_fresh_snapshot: bool,
         cx: &mut Context<Self>,
     ) {
         let sid = pane.id.clone();
-        let group_changed = Self::apply_created_pane_in_state(
+        if let Some(group_changed) = Self::apply_created_pane_in_state(
             &mut self.snapshot.sessions,
             &mut self.open_terminal_tabs,
             &mut self.terminal_buffers,
             &mut self.selected_pane_id,
             pane,
             size,
-        );
-        self.finish_select_pane(sid, group_changed, cx);
+            applied_fresh_snapshot,
+        ) {
+            self.finish_select_pane(sid, group_changed, cx);
+        }
     }
 
     fn finish_select_pane(&mut self, sid: String, group_changed: bool, cx: &mut Context<Self>) {
@@ -2535,11 +2558,14 @@ impl TmateApp {
             let _ = weak.update(cx, |this, cx| {
                 match res {
                     Ok((sess, maybe_snap)) => {
-                        if let Some(snap) = maybe_snap {
+                        let applied_snap = if let Some(snap) = maybe_snap {
                             this.sync_tabs_with_snapshot(&snap);
                             this.snapshot = snap;
-                        }
-                        this.select_created_pane(sess, viewport_size, cx);
+                            true
+                        } else {
+                            false
+                        };
+                        this.select_created_pane(sess, viewport_size, applied_snap, cx);
                     }
                     Err(e) => {
                         this.banner_message = Some(format!("Failed to start workspace: {e}"));
@@ -2618,11 +2644,14 @@ impl TmateApp {
                 match res {
                     Ok((sess, maybe_snap)) => {
                         this.banner_message = None;
-                        if let Some(snap) = maybe_snap {
+                        let applied_snap = if let Some(snap) = maybe_snap {
                             this.sync_tabs_with_snapshot(&snap);
                             this.snapshot = snap;
-                        }
-                        this.select_created_pane(sess, viewport_size, cx);
+                            true
+                        } else {
+                            false
+                        };
+                        this.select_created_pane(sess, viewport_size, applied_snap, cx);
                     }
                     Err(e) => {
                         this.banner_message = Some(format!("Failed to start terminal: {e}"));
