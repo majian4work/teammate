@@ -2,7 +2,7 @@
 //! - Dedicated left Teams sidebar (team list, member workspaces with live status & jump-to-pane, `+` create team)
 //! - Team header with clickable `@alias` member pills, inline `+ Add Workspace` picker, and Delete Team
 //! - Scrollable message stream with live Dispatch Cards (`Queued` / `Running` / `Done` / `Failed` / `Cancelled`)
-//! - Collapsible ANSI-cleaned output excerpts, `Open Pane`, `Cancel`, and `Interrupt & Send`
+//! - Collapsible ANSI-cleaned output excerpts, `Open Pane`, and `Cancel`
 //! - Composer bar with live inline `@` autocomplete popover + clickable `@all` / `@member` quick-mention chips
 
 use crate::gpui::prelude::FluentBuilder as _;
@@ -22,6 +22,22 @@ use tmate_domain::{
     TeamMessageAuthor, new_id,
 };
 use tmate_i18n::{TextKey, t};
+
+/// Stop driving 80ms breathing animation ticks once a Running dispatch has been quiet
+/// for more than 10 minutes so zombie/stale Running cards consume 0 idle CPU.
+pub(crate) const DISPATCH_RUNNING_ANIM_QUIET_CAP_MS: i64 = 10 * 60 * 1000;
+
+pub(crate) fn dispatch_is_actively_animating(dispatch: &Dispatch, now_ms: i64) -> bool {
+    if dispatch.status != DispatchStatus::Running {
+        return false;
+    }
+    let last_ms = dispatch
+        .last_activity_ms
+        .or(dispatch.acked_at_ms)
+        .or(dispatch.sent_at_ms)
+        .unwrap_or(dispatch.started_at_ms);
+    now_ms.saturating_sub(last_ms) <= DISPATCH_RUNNING_ANIM_QUIET_CAP_MS
+}
 
 /// Compact text-free sidebar status dot for a workspace's active/recent dispatches.
 pub(crate) struct SidebarDispatchDot {
@@ -1118,9 +1134,10 @@ impl TmateApp {
     }
 
     pub(crate) fn has_running_dispatch_for_pane(&self, pane_id: &str) -> bool {
+        let now_ms = chrono::Utc::now().timestamp_millis();
         self.dispatches
             .iter()
-            .any(|d| d.resolved_pane_id == pane_id && d.status == DispatchStatus::Running)
+            .any(|d| d.resolved_pane_id == pane_id && dispatch_is_actively_animating(d, now_ms))
     }
 
     /// Calm breathing opacity (period 2.4s >= 2s) for a target pane currently executing a dispatch.
@@ -1189,17 +1206,19 @@ impl TmateApp {
         None
     }
 
-    /// Demand-driven animation ticker: runs ONLY while at least one dispatch is Running or
-    /// within the <= 300ms delivery fade-in window; exits immediately when idle (0 idle CPU).
+    /// Demand-driven animation ticker: runs ONLY while at least one dispatch is actively Running
+    /// (quiet <= 10 minutes) or within the <= 300ms delivery fade-in window; exits immediately
+    /// when idle (0 idle CPU, even if a zombie Running dispatch is left quiet > 10 minutes).
     pub(crate) fn ensure_dispatch_anim_loop(&mut self, cx: &mut Context<Self>) {
         if self.dispatch_anim_running {
             return;
         }
+        let now_ms = chrono::Utc::now().timestamp_millis();
         let has_running = !self.reduced_motion
             && self
                 .dispatches
                 .iter()
-                .any(|d| d.status == DispatchStatus::Running);
+                .any(|d| dispatch_is_actively_animating(d, now_ms));
         let has_flash = !self.dispatch_acked_flash.is_empty();
         if !has_running && !has_flash {
             return;
@@ -1210,6 +1229,7 @@ impl TmateApp {
                 let sleep_ms = this
                     .update(cx, |this, cx| {
                         let now = std::time::Instant::now();
+                        let now_ms = chrono::Utc::now().timestamp_millis();
                         this.dispatch_acked_flash.retain(|_, ts| {
                             now.saturating_duration_since(*ts)
                                 < std::time::Duration::from_millis(320)
@@ -1219,7 +1239,7 @@ impl TmateApp {
                             && this
                                 .dispatches
                                 .iter()
-                                .any(|d| d.status == DispatchStatus::Running);
+                                .any(|d| dispatch_is_actively_animating(d, now_ms));
                         if !flash_active && !running_active {
                             this.dispatch_anim_running = false;
                             cx.notify();
@@ -3465,5 +3485,35 @@ mod tests {
         assert_eq!(atomic_mention_backspace_range("@", 1, &known), None);
         // Email address should not be treated as a mention.
         assert_eq!(atomic_mention_backspace_range("foo@bar ", 8, &known), None);
+    }
+
+    #[::core::prelude::v1::test]
+    fn running_dispatch_animation_stops_after_10_minutes_quiet() {
+        use super::{
+            DISPATCH_RUNNING_ANIM_QUIET_CAP_MS, Dispatch, DispatchStatus,
+            dispatch_is_actively_animating,
+        };
+        let now_ms = 1_700_000_000_000i64;
+        let mut d = Dispatch {
+            id: "dsp-anim-1".into(),
+            status: DispatchStatus::Running,
+            started_at_ms: now_ms - 60_000,
+            last_activity_ms: Some(now_ms - 5 * 60 * 1000),
+            ..Default::default()
+        };
+        assert!(dispatch_is_actively_animating(&d, now_ms));
+
+        // Exactly at 10m boundary: still animating.
+        d.last_activity_ms = Some(now_ms - DISPATCH_RUNNING_ANIM_QUIET_CAP_MS);
+        assert!(dispatch_is_actively_animating(&d, now_ms));
+
+        // Past 10m quiet: stop 80ms tick (0 idle CPU for zombie/stale Running cards).
+        d.last_activity_ms = Some(now_ms - DISPATCH_RUNNING_ANIM_QUIET_CAP_MS - 1);
+        assert!(!dispatch_is_actively_animating(&d, now_ms));
+
+        // Non-Running statuses never animate.
+        d.status = DispatchStatus::Done;
+        d.last_activity_ms = Some(now_ms);
+        assert!(!dispatch_is_actively_animating(&d, now_ms));
     }
 }

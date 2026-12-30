@@ -430,7 +430,6 @@ pub enum TextKey {
     TeamDispatchCancelled,
     TeamOpenPane,
     TeamCancelDispatch,
-    TeamInterruptAndSend,
     TeamShowOutput,
     TeamHideOutput,
     ThisDeviceBadge,
@@ -1751,9 +1750,6 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
 
         (Locale::En, TextKey::TeamCancelDispatch) => "Cancel",
         (Locale::ZhCn, TextKey::TeamCancelDispatch) => "取消",
-
-        (Locale::En, TextKey::TeamInterruptAndSend) => "Interrupt & Send",
-        (Locale::ZhCn, TextKey::TeamInterruptAndSend) => "中断并发送",
 
         (Locale::En, TextKey::TeamShowOutput) => "Show output",
         (Locale::ZhCn, TextKey::TeamShowOutput) => "展开输出",

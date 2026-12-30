@@ -2118,6 +2118,12 @@ impl Store {
         Ok(raw.filter(|s| !s.is_empty()))
     }
 
+    pub fn delete_dispatch(&self, dispatch_id: &str) -> Result<(), StorageError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute("DELETE FROM dispatches WHERE id = ?1", params![dispatch_id])?;
+        Ok(())
+    }
+
     pub fn list_dispatches(
         &self,
         origin_pane_id: Option<&str>,

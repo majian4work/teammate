@@ -628,6 +628,7 @@ impl TmatedEngine {
         engine.seed_dynamic_credentials()?;
         engine.reattach_existing_runners().await;
         engine.ensure_pane_output_pumps();
+        engine.recover_inflight_dispatches();
 
         Ok(engine)
     }
@@ -2978,6 +2979,7 @@ impl TmatedEngine {
                     origin,
                     deadline_s,
                     parent_dispatch_id,
+                    dispatch_id,
                 } => {
                     self.handle_create_dispatch(
                         crate::dispatch::CreateDispatchParams {
@@ -2987,6 +2989,7 @@ impl TmatedEngine {
                             origin,
                             deadline_s,
                             parent_dispatch_id,
+                            dispatch_id,
                         },
                         forwarded_peer_node_id,
                     )
