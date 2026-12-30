@@ -871,47 +871,190 @@ async fn l3_mesh_bidirectional_sync_and_unknown_field_relay() {
         "bidirectional L3 Mesh pane/workspace sync between new and old daemons did not converge"
     );
 
-    // Verify unknown L3 fields inside a SyncEvent payload_json:
-    // (1) N-1 deserializing the domain record tolerates unknown fields without error;
-    // (2) Relaying the SyncEvent inside MeshFrame::SyncEvents preserves the raw unknown field verbatim.
-    let ws_list = node_new.client().list_workspaces().await.unwrap();
-    let sample_ws = ws_list.first().expect("at least one workspace");
-    let mut ws_val = serde_json::to_value(sample_ws).unwrap();
+    // Real cross-process NEW -> OLD -> THIRD unknown-field relay test:
+    // Inject unknown future L3 fields into NEW's causal_events ("server", "workspace", "pane"),
+    // sync NEW -> OLD, stop NEW so THIRD cannot connect to NEW directly, then pair THIRD with
+    // OLD and verify both OLD's SQLite storage and THIRD's relayed state preserve every unknown
+    // field (including through OLD's `sanitize_causal_event_for_wire` on "server" events).
+    let new_store =
+        tmate_storage::Store::open(node_new.data_dir.join("tmated.db")).expect("open new store");
+    let new_node_id = new_store
+        .get_server("local")
+        .unwrap()
+        .and_then(|s| s.node_id)
+        .expect("new local node_id");
+    let new_local_srv = new_store.get_server("local").unwrap().unwrap();
+    let new_ws = new_store
+        .list_workspaces()
+        .unwrap()
+        .into_iter()
+        .find(|w| w.id == new_pane.workspace_id)
+        .expect("new workspace in new store");
+    let new_pane_rec = new_store
+        .get_pane(&new_pane.id)
+        .unwrap()
+        .expect("new pane in new store");
+
+    let mut srv_val = serde_json::to_value(&new_local_srv).unwrap();
+    srv_val
+        .as_object_mut()
+        .unwrap()
+        .insert("future_server_v2".into(), serde_json::json!({"tier": 3}));
+    srv_val["capabilities"]
+        .as_object_mut()
+        .unwrap()
+        .insert("future_cap_v2".into(), serde_json::json!(true));
+    let srv_with_extra: tmate_domain::ServerRecord =
+        serde_json::from_value(srv_val.clone()).unwrap();
+    new_store
+        .upsert_server(&srv_with_extra)
+        .expect("persist server with unknown fields on new node");
+    new_store
+        .append_local_causal_event(
+            &new_node_id,
+            "server",
+            "local",
+            &serde_json::to_string(&srv_val).unwrap(),
+        )
+        .expect("append server causal event with unknown fields");
+
+    let mut ws_val = serde_json::to_value(&new_ws).unwrap();
     ws_val
         .as_object_mut()
         .unwrap()
-        .insert("future_l3_field".into(), serde_json::json!({"nested": 42}));
-    let payload_json = serde_json::to_string(&ws_val).unwrap();
-    let parsed_ws: tmate_domain::WorkspaceRecord = serde_json::from_str(&payload_json)
-        .expect("N-1 WorkspaceRecord must tolerate unknown L3 fields");
-    assert_eq!(parsed_ws.id, sample_ws.id);
+        .insert("future_ws_v2".into(), serde_json::json!("from-new-ws"));
+    let ws_with_extra: tmate_domain::WorkspaceRecord =
+        serde_json::from_value(ws_val.clone()).unwrap();
+    new_store
+        .upsert_workspace(&ws_with_extra)
+        .expect("persist workspace with unknown fields on new node");
+    new_store
+        .append_local_causal_event(
+            &new_node_id,
+            "workspace",
+            &new_ws.id,
+            &serde_json::to_string(&ws_val).unwrap(),
+        )
+        .expect("append workspace causal event with unknown fields");
 
-    let frame = tmate_protocol::MeshFrame::SyncBatch {
-        events: vec![tmate_domain::CausalEvent {
-            origin_node_id: "node-new".into(),
-            origin_seq: 1,
-            hlc: tmate_domain::HlcTimestamp::now("node-new"),
-            entity_type: "workspace".into(),
-            entity_id: sample_ws.id.clone(),
-            payload_json,
-            extra: Default::default(),
-        }],
-    };
-    let wire = serde_json::to_string(&frame).unwrap();
-    let relayed: tmate_protocol::MeshFrame =
-        serde_json::from_str(&wire).expect("MeshFrame::SyncBatch roundtrip");
-    match relayed {
-        tmate_protocol::MeshFrame::SyncBatch { events } => {
-            let relayed_val: serde_json::Value =
-                serde_json::from_str(&events[0].payload_json).unwrap();
-            assert_eq!(
-                relayed_val.get("future_l3_field"),
-                Some(&serde_json::json!({"nested": 42})),
-                "unknown L3 field must survive N-1 CausalEvent relay without loss"
-            );
+    let mut pane_val = serde_json::to_value(&new_pane_rec).unwrap();
+    pane_val
+        .as_object_mut()
+        .unwrap()
+        .insert("future_pane_v2".into(), serde_json::json!(2026));
+    let pane_with_extra: tmate_domain::PaneRecord =
+        serde_json::from_value(pane_val.clone()).unwrap();
+    new_store
+        .upsert_pane(&pane_with_extra)
+        .expect("persist pane with unknown fields on new node");
+    new_store
+        .append_local_causal_event(
+            &new_node_id,
+            "pane",
+            &new_pane_rec.id,
+            &serde_json::to_string(&pane_val).unwrap(),
+        )
+        .expect("append pane causal event with unknown fields");
+    drop(new_store);
+
+    // 1. Wait for OLD to receive & persist all three unknown-field events from NEW.
+    let old_store =
+        tmate_storage::Store::open(node_old.data_dir.join("tmated.db")).expect("open old store");
+    let new_slug = node_new.node_name.clone();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut old_has_extras = false;
+    while Instant::now() < deadline {
+        let _ = node_new.client().sync_mesh_now().await;
+        let _ = node_old.client().sync_mesh_now().await;
+        let srv_ok = old_store
+            .get_server(&new_slug)
+            .ok()
+            .flatten()
+            .is_some_and(|s| {
+                s.extra.get("future_server_v2") == Some(&serde_json::json!({"tier": 3}))
+                    && s.capabilities.extra.get("future_cap_v2") == Some(&serde_json::json!(true))
+            });
+        let ws_ok = old_store
+            .get_workspace(&new_ws.id)
+            .ok()
+            .flatten()
+            .is_some_and(|w| {
+                w.extra.get("future_ws_v2") == Some(&serde_json::json!("from-new-ws"))
+            });
+        let pane_ok = old_store
+            .get_pane(&new_pane_rec.id)
+            .ok()
+            .flatten()
+            .is_some_and(|p| p.extra.get("future_pane_v2") == Some(&serde_json::json!(2026)));
+        if srv_ok && ws_ok && pane_ok {
+            old_has_extras = true;
+            break;
         }
-        other => panic!("unexpected relayed MeshFrame: {other:?}"),
+        tokio::time::sleep(Duration::from_millis(250)).await;
     }
+    assert!(
+        old_has_extras,
+        "OLD daemon did not persist unknown L3 fields from NEW (server/workspace/pane): servers={:?}, ws={:?}, pane={:?}",
+        old_store.list_servers().ok(),
+        old_store.get_workspace(&new_ws.id).ok(),
+        old_store.get_pane(&new_pane_rec.id).ok(),
+    );
+    drop(old_store);
+
+    // 2. Stop NEW so THIRD can ONLY receive NEW's records via OLD's causal relay.
+    node_new.stop_daemon_only();
+
+    let mut node_third = IsolatedNode::new("l3m-third", &new_dir);
+    node_third.spawn_daemon();
+    node_third.wait_ready(Duration::from_secs(15)).await;
+    let (tok_third, addr_old) = node_old
+        .client()
+        .create_join_token()
+        .await
+        .expect("old node create_join_token");
+    node_third
+        .client()
+        .join_peer(addr_old, tok_third)
+        .await
+        .expect("third node join_peer -> old node");
+
+    let third_store = tmate_storage::Store::open(node_third.data_dir.join("tmated.db"))
+        .expect("open third store");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut third_has_extras = false;
+    while Instant::now() < deadline {
+        let _ = node_old.client().sync_mesh_now().await;
+        let _ = node_third.client().sync_mesh_now().await;
+        let srv_ok = third_store
+            .get_server(&new_slug)
+            .ok()
+            .flatten()
+            .is_some_and(|s| {
+                s.extra.get("future_server_v2") == Some(&serde_json::json!({"tier": 3}))
+                    && s.capabilities.extra.get("future_cap_v2") == Some(&serde_json::json!(true))
+            });
+        let ws_ok = third_store
+            .get_workspace(&new_ws.id)
+            .ok()
+            .flatten()
+            .is_some_and(|w| {
+                w.extra.get("future_ws_v2") == Some(&serde_json::json!("from-new-ws"))
+            });
+        let pane_ok = third_store
+            .get_pane(&new_pane_rec.id)
+            .ok()
+            .flatten()
+            .is_some_and(|p| p.extra.get("future_pane_v2") == Some(&serde_json::json!(2026)));
+        if srv_ok && ws_ok && pane_ok {
+            third_has_extras = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    assert!(
+        third_has_extras,
+        "unknown L3 fields did not survive NEW -> OLD (sanitizer+storage+relay) -> THIRD"
+    );
 
     println!(
         "[compat_matrix] l3_mesh_bidirectional_sync_and_unknown_field_relay: {:.2}s",

@@ -6,13 +6,13 @@
 #   window (both >= 12 months old AND >= 2 minor releases behind current HEAD).
 # - Pre-v0.4.0 releases (Epoch 0) are Foreign and intentionally excluded.
 #
-# NOTE: Replace `epoch1-pre-v0.4.0` (`f4c73b2`) with the `v0.4.0` tag as soon as
+# NOTE: Replace `epoch1-pre-v0.4.0` (`a3cfff7`) with the `v0.4.0` tag as soon as
 # `v0.4.0` is tagged and its GitHub Release assets are published.
 
 [[baseline]]
 id = "epoch1-pre-v0.4.0"
-git_ref = "f4c73b2"
+git_ref = "a3cfff7"
 release_tag = ""
 epoch = 1
 added_date = "2026-12-30"
-notes = "Pre-v0.4.0 Epoch 1 main baseline; replace with v0.4.0 tag after release."
+notes = "Pre-v0.4.0 Epoch 1 baseline (with L3 serde(flatten) extra); replace with v0.4.0 tag after release."
