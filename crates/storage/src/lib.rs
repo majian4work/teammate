@@ -1807,6 +1807,9 @@ impl Store {
         server_id: &str,
         node_id: Option<&str>,
     ) -> Result<Option<HlcTimestamp>, StorageError> {
+        let Some(cand_nid) = node_id.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(None);
+        };
         let conn = self.conn.lock().expect("store mutex poisoned");
         let mut stmt = conn.prepare(
             "SELECT origin_node_id, hlc_wall_ms, hlc_logical, payload_json
@@ -1828,7 +1831,16 @@ impl Store {
             else {
                 continue;
             };
-            if tomb.matches(server_id, node_id) {
+            if tomb
+                .node_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_none()
+            {
+                continue;
+            }
+            if tomb.matches(server_id, Some(cand_nid)) {
                 let hlc = HlcTimestamp {
                     wall_ms,
                     logical: logical.max(0) as u32,

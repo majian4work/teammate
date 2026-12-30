@@ -313,11 +313,12 @@ pub struct ServerTombstone {
 }
 
 impl ServerTombstone {
-    /// Return `true` when this tombstone targets the candidate `(server_id, node_id)`.
+    /// Return `true` when this tombstone targets the candidate `(_server_id, node_id)`.
     ///
-    /// Matches by identical `node_id`, or by normalized `server_id` only when at least one side
-    /// lacks a `node_id` (never blocks a distinct newer `node_id` that later reuses the slug).
-    pub fn matches(&self, server_id: &str, node_id: Option<&str>) -> bool {
+    /// Tombstones apply strictly by `node_id`: both sides must carry a non-empty, matching
+    /// `node_id`. A nameless/legacy tombstone without `node_id` never matches a paired peer
+    /// that happens to share the same slug.
+    pub fn matches(&self, _server_id: &str, node_id: Option<&str>) -> bool {
         let tomb_nid = self
             .node_id
             .as_deref()
@@ -326,11 +327,7 @@ impl ServerTombstone {
         let cand_nid = node_id.map(str::trim).filter(|s| !s.is_empty());
         match (tomb_nid, cand_nid) {
             (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
-            _ => {
-                let a = normalize_server_id(&self.server_id);
-                let b = normalize_server_id(server_id);
-                !a.is_empty() && a == b
-            }
+            _ => false,
         }
     }
 }

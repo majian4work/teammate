@@ -2759,10 +2759,15 @@ impl MeshSyncEngine {
                     "server_tombstone" => {
                         if let Ok(tomb) = serde_json::from_str::<tmate_domain::ServerTombstone>(
                             &stored_ev.payload_json,
-                        ) && tomb.server_id != "local"
-                            && tomb.node_id.as_deref() != Some(self.local_node_id.as_str())
+                        ) && let Some(tomb_nid) = tomb
+                            .node_id
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            && tomb.server_id != "local"
+                            && !tomb_nid.eq_ignore_ascii_case(&self.local_node_id)
                         {
-                            self.forget_peer(&tomb.server_id, tomb.node_id.as_deref(), None);
+                            self.forget_peer(&tomb.server_id, Some(tomb_nid), None);
                             if let Ok(all) = self.store.list_servers() {
                                 for existing in all {
                                     if existing.id == "local"
@@ -6363,6 +6368,69 @@ mod tests {
         assert!(
             aifw.node_id.is_none(),
             "gossip address match must NEVER bind an SSH config record to a Mesh identity"
+        );
+    }
+
+    #[test]
+    fn fu87_tombstone_without_node_id_does_not_affect_paired_peer_with_same_name() {
+        let store = Store::open_in_memory().unwrap();
+        let id_local = NodeIdentity::generate_ephemeral().unwrap();
+        let id_peer = NodeIdentity::generate_ephemeral().unwrap();
+        let id_other = NodeIdentity::generate_ephemeral().unwrap();
+        let engine =
+            MeshSyncEngine::new(id_local, "local".into(), "0.4.0".into(), store.clone()).unwrap();
+
+        // A real paired peer named `devbox`.
+        let paired = ServerRecord {
+            id: "devbox".into(),
+            node_id: Some(id_peer.node_id.clone()),
+            server_slug: Some("devbox".into()),
+            server_slug_claimed: true,
+            display_name: "devbox".into(),
+            source: ServerSource::MeshPeer,
+            status: ServerStatus::Online,
+            mesh_addr: Some("10.0.0.50:9876".into()),
+            ..Default::default()
+        };
+        store.upsert_server(&paired).unwrap();
+
+        // A legacy/malformed tombstone with `node_id: None` for the same slug `devbox`.
+        let nameless_tomb = tmate_domain::ServerTombstone {
+            server_id: "devbox".into(),
+            node_id: None,
+        };
+        assert!(
+            !nameless_tomb.matches("devbox", Some(&id_peer.node_id)),
+            "(None, Some) must never match a paired peer"
+        );
+        let tomb_ev = CausalEvent {
+            origin_node_id: id_other.node_id.clone(),
+            origin_seq: 1,
+            hlc: tmate_domain::HlcTimestamp {
+                wall_ms: 9_999,
+                logical: 0,
+                node_id: id_other.node_id.clone(),
+            },
+            entity_type: "server_tombstone".into(),
+            entity_id: "devbox".into(),
+            payload_json: serde_json::to_string(&nameless_tomb).unwrap(),
+        };
+        engine.apply_causal_batch(&[tomb_ev]).unwrap();
+
+        // The real paired peer must still exist, must not be forgotten, and must not be
+        // blocked by `latest_server_tombstone_hlc`.
+        let still_here = store.get_server("devbox").unwrap();
+        assert!(
+            still_here.is_some(),
+            "tombstone without node_id must not remove paired peer sharing the same slug"
+        );
+        assert!(!engine.is_peer_forgotten(&paired));
+        assert!(
+            store
+                .latest_server_tombstone_hlc("devbox", Some(&id_peer.node_id))
+                .unwrap()
+                .is_none(),
+            "tombstone without node_id must never block a paired peer"
         );
     }
 }

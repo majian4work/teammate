@@ -687,20 +687,26 @@ impl TmatedEngine {
             Ok(counts) => counts,
             Err(e) => return err_resp("storage", e),
         };
-        // Emit a durable `server_tombstone` causal event so peer replays and gossip cannot
-        // resurrect the removed server record across restarts or other Mesh nodes.
-        let emit_server_tombstone = |sid: &str, nid: Option<&str>| {
+        // Emit a durable `server_tombstone` causal event ONLY when the removed record has a
+        // Mesh `node_id`. Records without a `node_id` (unbound ssh_config candidates, unjoined
+        // custom entries, unpaired ghosts) stay local-only so they can never block or forget a
+        // real paired peer that happens to share the same slug.
+        let mut emitted_tombstone = false;
+        let mut emit_server_tombstone = |sid: &str, nid: Option<&str>| {
+            let Some(nid) = nid.map(str::trim).filter(|s| !s.is_empty()) else {
+                return;
+            };
             let tomb = tmate_domain::ServerTombstone {
                 server_id: sid.to_string(),
-                node_id: nid.map(str::to_string),
+                node_id: Some(nid.to_string()),
             };
-            if let Ok(json) = serde_json::to_string(&tomb) {
-                let _ = self.store.append_local_causal_event(
-                    &self.node_id,
-                    "server_tombstone",
-                    sid,
-                    &json,
-                );
+            if let Ok(json) = serde_json::to_string(&tomb)
+                && self
+                    .store
+                    .append_local_causal_event(&self.node_id, "server_tombstone", sid, &json)
+                    .is_ok()
+            {
+                emitted_tombstone = true;
             }
         };
         emit_server_tombstone(&server_id, srv.node_id.as_deref());
@@ -731,10 +737,12 @@ impl TmatedEngine {
         if srv.ssh.is_some() && srv.source != ServerSource::Custom {
             let _ = self.sync_ssh_config_servers();
         }
-        let mesh = self.mesh.clone();
-        tokio::spawn(async move {
-            let _ = mesh.sync_all_peers_force().await;
-        });
+        if emitted_tombstone {
+            let mesh = self.mesh.clone();
+            tokio::spawn(async move {
+                let _ = mesh.sync_all_peers_force().await;
+            });
+        }
         let server_label = self.display_server_slug(&server_id);
         let summary = format!(
             "Removed server {server_label} (cleaned {ws_deleted} workspaces, {panes_deleted} panes; {remote_note})"
