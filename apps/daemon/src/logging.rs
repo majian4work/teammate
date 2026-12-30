@@ -228,7 +228,8 @@ pub fn daemon_log_path(data_dir: &Path) -> PathBuf {
 }
 
 /// Open `<data_dir>/tmated.log` in append mode for detached child `stdout` / `stderr`.
-/// Never falls back to `Stdio::null()` so early startup/panic diagnostics are preserved.
+/// Falls back to `Stdio::null()` on open failure so detached children never inherit
+/// parent pipe handles on Windows.
 pub fn open_daemon_log_stdio(data_dir: &Path) -> (Stdio, Stdio) {
     let _ = std::fs::create_dir_all(data_dir);
     let path = daemon_log_path(data_dir);
@@ -237,7 +238,9 @@ pub fn open_daemon_log_stdio(data_dir: &Path) -> (Stdio, Stdio) {
     {
         return (Stdio::from(file), Stdio::from(dup));
     }
-    (Stdio::inherit(), Stdio::inherit())
+    // Never fall back to `Stdio::inherit()`: on Windows that re-duplicates the parent's own
+    // stdio handles as inheritable into detached helpers/daemons.
+    (Stdio::null(), Stdio::null())
 }
 
 /// Initialize rotating file logging to `<data_dir>/tmated.log` (5 MiB × 3 backups) and install

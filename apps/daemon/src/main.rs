@@ -141,6 +141,11 @@ fn reexec_restored_daemon(restored_bin: &Path, data_dir: &Path) -> anyhow::Resul
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    // Clear `HANDLE_FLAG_INHERIT` on `tmated`'s own stdio handles at startup so detached
+    // children (`tmate-runner`, self-restart/upgrade/rollback helpers) never inherit pipe
+    // write handles if `tmated` itself was spawned with piped stdio (e.g. CI or sandbox trial).
+    tmate_protocol::platform::clear_windows_std_handle_inheritance();
+
     let args = Args::parse();
 
     if args.build_info {

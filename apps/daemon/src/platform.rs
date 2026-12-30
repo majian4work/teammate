@@ -574,6 +574,7 @@ pub(crate) fn spawn_detached_runner_pending(
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
+        tmate_protocol::platform::clear_windows_std_handle_inheritance();
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
         const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;

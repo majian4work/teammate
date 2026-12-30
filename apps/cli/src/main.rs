@@ -2187,6 +2187,19 @@ async fn run_evolve_sandbox_trial(
     }
 
     let sb_ipc = default_client_ipc_endpoint(&sb_data, true);
+    let trial_log_path = sb_data.join("sandbox-trial.log");
+    let (trial_stdout, trial_stderr) = match std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .open(&trial_log_path)
+    {
+        Ok(file) => match file.try_clone() {
+            Ok(dup) => (Stdio::from(file), Stdio::from(dup)),
+            Err(_) => (Stdio::from(file), Stdio::null()),
+        },
+        Err(_) => (Stdio::null(), Stdio::null()),
+    };
     let mut child = std::process::Command::new(&candidate_daemon)
         .arg("--sandbox")
         .arg("--data-dir")
@@ -2197,8 +2210,9 @@ async fn run_evolve_sandbox_trial(
         .arg(&sb_ipc)
         .arg("--mesh-listen")
         .arg("127.0.0.1:0")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stdin(Stdio::null())
+        .stdout(trial_stdout)
+        .stderr(trial_stderr)
         .spawn()
         .with_context(|| format!("spawning sandbox candidate {}", candidate_daemon.display()))?;
 
@@ -2253,13 +2267,12 @@ async fn run_evolve_sandbox_trial(
                 )
             });
             let _ = child.kill();
-            let out = child.wait_with_output().ok();
-            let stderr = out
-                .as_ref()
-                .map(|o| String::from_utf8_lossy(&o.stderr).trim().to_string())
+            let _ = child.wait();
+            let stderr = std::fs::read_to_string(&trial_log_path)
+                .map(|s| s.trim().to_string())
                 .unwrap_or_default();
             anyhow::bail!(
-                "sandbox trial FAILED ({err}); captured stderr for Self-Evolve feedback:\n{stderr}"
+                "sandbox trial FAILED ({err}); captured output for Self-Evolve feedback:\n{stderr}"
             );
         }
     }

@@ -7,6 +7,7 @@ pub mod l0;
 pub use l0::*;
 pub mod l2;
 pub use l2::*;
+pub mod platform;
 pub mod ssh_contract;
 
 /// L1 Full Control Plane re-exports (management RPCs governed by `PROTOCOL_VERSION`).
