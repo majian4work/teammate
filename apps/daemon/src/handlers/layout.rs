@@ -6,6 +6,12 @@ use tmate_protocol::{ClientRequest, ClientResponse};
 
 use crate::{TmatedEngine, err_resp};
 
+#[derive(Debug, Clone)]
+pub(crate) struct SplitPlacement {
+    pub(crate) target_pane_id: String,
+    pub(crate) direction: SplitDirection,
+}
+
 impl TmatedEngine {
     /// Collect live (`Running` / `Starting`) pane IDs in `(workspace_id, tab_num)`,
     /// deterministically ordered by `(pane_num, id)`.
@@ -100,6 +106,70 @@ impl TmatedEngine {
         Some(ws)
     }
 
+    /// Insert `new_pane_id` at `target_pane_id`'s leaf position with `direction` on the
+    /// Workspace's owner daemon, persisting a single layout revision without an intermediate
+    /// default-`Row` reconcile.
+    pub(crate) fn apply_split_layout_on_owner(
+        &self,
+        workspace_id: &str,
+        tab_num: u32,
+        target_pane_id: &str,
+        new_pane_id: &str,
+        direction: SplitDirection,
+    ) -> Option<WorkspaceRecord> {
+        if workspace_id.trim().is_empty() || tab_num == 0 {
+            return None;
+        }
+        let Ok(Some(mut ws)) = self.store.get_workspace(workspace_id) else {
+            return None;
+        };
+        if !self.is_local_server_id(&ws.primary_server_id) {
+            return None;
+        }
+        let live_ids = self.live_pane_ids_in_tab(&ws.id, tab_num);
+        let live_without_new: Vec<String> = live_ids
+            .iter()
+            .filter(|id| id.as_str() != new_pane_id)
+            .cloned()
+            .collect();
+        let mut root = LayoutNode::reconcile_with_panes(
+            ws.tab_layouts.get(&tab_num).map(|l| l.root.clone()),
+            &live_without_new,
+        )
+        .unwrap_or_else(|| LayoutNode::Leaf {
+            pane_id: target_pane_id.to_string(),
+        });
+        if !root.split_leaf(target_pane_id, new_pane_id.to_string(), direction) {
+            root = LayoutNode::Split {
+                direction,
+                ratio_milli: tmate_domain::DEFAULT_SPLIT_RATIO_MILLI,
+                first: Box::new(root),
+                second: Box::new(LayoutNode::Leaf {
+                    pane_id: new_pane_id.to_string(),
+                }),
+            };
+        }
+        if let Some(reconciled) = LayoutNode::reconcile_with_panes(Some(root), &live_ids) {
+            let next_rev = ws
+                .tab_layouts
+                .get(&tab_num)
+                .map(|l| l.revision.saturating_add(1))
+                .unwrap_or(1);
+            let now = Utc::now();
+            ws.tab_layouts.insert(
+                tab_num,
+                TabLayout {
+                    root: reconciled,
+                    revision: next_rev,
+                    updated_at: now,
+                },
+            );
+            ws.updated_at = now;
+            self.persist_workspace_layout_change(&ws, "split_pane");
+        }
+        Some(ws)
+    }
+
     pub(crate) async fn handle_split_pane(
         &self,
         target_pane_id: String,
@@ -139,79 +209,27 @@ impl TmatedEngine {
         }
 
         let new_runtime = runtime.unwrap_or(target.runtime);
-        let create_resp = self
-            .handle_create_pane(
-                target.server_id.clone(),
-                target.working_dir.clone(),
-                Some(target.workspace_name.clone()),
-                title,
-                new_runtime,
-                target.use_devcontainer,
-                Vec::new(),
-                None,
-                extra_args,
-                Some(target.workspace_id.clone()),
-                Some(target.tab_num),
-                None,
-                None,
-                true,
-            )
-            .await;
-
-        let new_pane = match create_resp {
-            ClientResponse::Pane(p) => p,
-            other => return other,
-        };
-
-        // Insert `new_pane.id` into `target_pane_id`'s leaf position with `direction`
-        // so the split orientation matches the user's request (`Row` or `Column`).
-        if let Ok(Some(mut ws)) = self.store.get_workspace(&target.workspace_id)
-            && self.is_local_server_id(&ws.primary_server_id)
-        {
-            let live_ids = self.live_pane_ids_in_tab(&ws.id, target.tab_num);
-            let live_without_new: Vec<String> = live_ids
-                .iter()
-                .filter(|id| id.as_str() != new_pane.id.as_str())
-                .cloned()
-                .collect();
-            let mut root = LayoutNode::reconcile_with_panes(
-                ws.tab_layouts.get(&target.tab_num).map(|l| l.root.clone()),
-                &live_without_new,
-            )
-            .unwrap_or_else(|| LayoutNode::Leaf {
-                pane_id: target_pane_id.clone(),
-            });
-            if !root.split_leaf(&target_pane_id, new_pane.id.clone(), direction) {
-                root = LayoutNode::Split {
-                    direction,
-                    ratio_milli: tmate_domain::DEFAULT_SPLIT_RATIO_MILLI,
-                    first: Box::new(root),
-                    second: Box::new(LayoutNode::Leaf {
-                        pane_id: new_pane.id.clone(),
-                    }),
-                };
-            }
-            if let Some(reconciled) = LayoutNode::reconcile_with_panes(Some(root), &live_ids) {
-                let next_rev = ws
-                    .tab_layouts
-                    .get(&target.tab_num)
-                    .map(|l| l.revision.saturating_add(1))
-                    .unwrap_or(1);
-                let now = Utc::now();
-                ws.tab_layouts.insert(
-                    target.tab_num,
-                    TabLayout {
-                        root: reconciled,
-                        revision: next_rev,
-                        updated_at: now,
-                    },
-                );
-                ws.updated_at = now;
-                self.persist_workspace_layout_change(&ws, "split_pane");
-            }
-        }
-
-        ClientResponse::Pane(new_pane)
+        self.handle_create_pane_with_placement(
+            target.server_id.clone(),
+            target.working_dir.clone(),
+            Some(target.workspace_name.clone()),
+            title,
+            new_runtime,
+            target.use_devcontainer,
+            Vec::new(),
+            None,
+            extra_args,
+            Some(target.workspace_id.clone()),
+            Some(target.tab_num),
+            None,
+            None,
+            true,
+            Some(SplitPlacement {
+                target_pane_id,
+                direction,
+            }),
+        )
+        .await
     }
 
     pub(crate) async fn handle_update_tab_layout(
@@ -328,7 +346,7 @@ mod tests {
             mesh_listen_addr: "127.0.0.1:0".to_string(),
             sandbox_mode: true,
             node_name: Some("layout-test".to_string()),
-            runner_binary: None,
+            runner_binary: crate::find_sibling_runner_binary(),
             repo_root_hint: None,
         };
         let engine = TmatedEngine::initialize(cfg).await.expect("engine");
@@ -470,5 +488,124 @@ mod tests {
             conflict,
             ClientResponse::Error { code, .. } if code == "layout_revision_conflict"
         ));
+    }
+
+    #[tokio::test]
+    async fn split_column_persists_single_layout_revision_without_intermediate_row() {
+        let (dir, engine) = test_engine().await;
+        let work_dir = dir.path().to_string_lossy().into_owned();
+        engine
+            .store
+            .upsert_workspace(&WorkspaceRecord {
+                id: "ws-col".into(),
+                workspace_num: 1,
+                name: "demo".into(),
+                primary_server_id: "local".into(),
+                root_path: work_dir.clone(),
+                ownership: WorkspaceOwnership::Active,
+                ..Default::default()
+            })
+            .unwrap();
+        engine
+            .store
+            .upsert_pane(&PaneRecord {
+                id: "pane-base".into(),
+                workspace_id: "ws-col".into(),
+                workspace_num: 1,
+                tab_num: 1,
+                pane_num: 1,
+                workspace_name: "demo".into(),
+                server_id: "local".into(),
+                title: "pane-base".into(),
+                working_dir: work_dir,
+                runtime: RuntimeKind::LoginShell,
+                status: PaneStatus::Running,
+                ..Default::default()
+            })
+            .unwrap();
+
+        let mut rx = engine.events_tx.subscribe();
+        let resp = engine
+            .handle_split_pane(
+                "pane-base".into(),
+                SplitDirection::Column,
+                None,
+                None,
+                Vec::new(),
+                false,
+            )
+            .await;
+        let new_pane = match resp {
+            ClientResponse::Pane(p) => p,
+            other => panic!("expected Pane from handle_split_pane, got {other:?}"),
+        };
+
+        let mut layout_events = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            if ev.event_type == "workspace.layout_updated" {
+                layout_events.push(ev);
+            }
+        }
+        assert_eq!(
+            layout_events.len(),
+            1,
+            "Column split must emit exactly one workspace.layout_updated event, got {layout_events:?}"
+        );
+        assert_eq!(
+            layout_events[0]
+                .payload
+                .get("reason")
+                .and_then(|v| v.as_str()),
+            Some("split_pane")
+        );
+
+        let ws = engine.store.get_workspace("ws-col").unwrap().unwrap();
+        let layout = ws.tab_layouts.get(&1).expect("tab 1 layout");
+        assert_eq!(
+            layout.revision, 1,
+            "Column split on single-pane tab must persist revision 1 (no intermediate Row revision)"
+        );
+        assert_eq!(
+            layout.root,
+            LayoutNode::Split {
+                direction: SplitDirection::Column,
+                ratio_milli: tmate_domain::DEFAULT_SPLIT_RATIO_MILLI,
+                first: Box::new(LayoutNode::Leaf {
+                    pane_id: "pane-base".into(),
+                }),
+                second: Box::new(LayoutNode::Leaf {
+                    pane_id: new_pane.id.clone(),
+                }),
+            }
+        );
+
+        // Ensure no intermediate Row layout was ever written to causal history
+        // (workspace auto-name sync may append an additional workspace causal event,
+        // but every causal snapshot must already carry the final Column split).
+        let causal = engine
+            .store
+            .events_missing_for(&tmate_domain::VersionVector::default())
+            .unwrap();
+        let ws_causal: Vec<WorkspaceRecord> = causal
+            .into_iter()
+            .filter(|e| e.entity_type == "workspace" && e.entity_id == "ws-col")
+            .filter_map(|e| serde_json::from_str(&e.payload_json).ok())
+            .collect();
+        assert!(!ws_causal.is_empty());
+        for rec in &ws_causal {
+            assert!(
+                matches!(
+                    rec.tab_layouts.get(&1).map(|l| &l.root),
+                    Some(LayoutNode::Split {
+                        direction: SplitDirection::Column,
+                        ..
+                    })
+                ),
+                "no causal event may contain an intermediate Row layout: {:?}",
+                rec.tab_layouts.get(&1)
+            );
+        }
+
+        let _ = engine.handle_stop_pane(new_pane.id, false).await;
     }
 }
