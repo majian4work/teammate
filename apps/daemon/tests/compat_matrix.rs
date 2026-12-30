@@ -370,6 +370,11 @@ async fn l0_hello_opstatus_restart_bidirectional() {
         let mut node = IsolatedNode::new(&format!("l0r-{label}"), bin_dir);
         node.spawn_daemon();
         let h1 = node.wait_ready(Duration::from_secs(15)).await;
+        assert_eq!(
+            h1.epoch,
+            tmate_protocol::l0::EPOCH,
+            "L0 ControlHelloAck must advertise Epoch 1 for `{label}` daemon"
+        );
         assert_eq!(h1.negotiated_l0, Some(tmate_protocol::l0::L0_VERSION));
         assert!(h1.l0_supported[0] <= h1.l0_supported[1]);
 
@@ -390,6 +395,7 @@ async fn l0_hello_opstatus_restart_bidirectional() {
             .expect("L0 ControlRestart must succeed");
         let h2 = node.wait_new_pid(h1.pid, Duration::from_secs(20)).await;
         assert_ne!(h2.pid, h1.pid);
+        assert_eq!(h2.epoch, tmate_protocol::l0::EPOCH);
         assert_eq!(h2.negotiated_l0, Some(tmate_protocol::l0::L0_VERSION));
     }
 
