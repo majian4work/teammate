@@ -127,9 +127,14 @@ jobs:
       - name: Test entire workspace
         run: cargo test --workspace
 
+  # Non-blocking: GitHub's shared macos-15 runner pool frequently queues for
+  # 15+ minutes and gets cancelled; keep as advisory so macOS capacity blips
+  # do not block Linux/Windows CI.
   macos-full:
     name: macOS Full Workspace (incl. Native Desktop)
     runs-on: macos-15
+    continue-on-error: true
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
