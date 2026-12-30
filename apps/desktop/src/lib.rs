@@ -4880,4 +4880,112 @@ mod tests {
             violations.join("\n")
         );
     }
+
+    #[test]
+    fn split_pane_upserts_before_select_preserving_group_and_inspector_state() {
+        let p1 = PaneRecord {
+            id: "pane-1".into(),
+            workspace_id: "ws-1".into(),
+            workspace_name: "teammate".into(),
+            workspace_num: 1,
+            tab_num: 1,
+            pane_num: 1,
+            server_id: "local".into(),
+            status: PaneStatus::Running,
+            ..Default::default()
+        };
+        let p2 = PaneRecord {
+            id: "pane-2".into(),
+            workspace_id: "ws-1".into(),
+            workspace_name: "teammate".into(),
+            workspace_num: 1,
+            tab_num: 1,
+            pane_num: 2,
+            server_id: "local".into(),
+            status: PaneStatus::Starting,
+            ..Default::default()
+        };
+
+        let mut sessions = vec![p1];
+        let mut open_tabs = vec!["pane-1".to_string()];
+        let mut buffers = std::collections::BTreeMap::new();
+        let mut selected = Some("pane-1".to_string());
+        let mut inspector_dir = "apps/desktop/src".to_string();
+        let mut inspector_files = vec!["lib.rs".to_string()];
+        let mut inspector_diffs = vec!["apps/desktop/src/app/panes.rs".to_string()];
+
+        assert_eq!(
+            TmateApp::active_pane_group_id_for(&sessions, selected.as_deref()),
+            Some("ws-1".to_string())
+        );
+
+        let group_changed = TmateApp::apply_created_pane_in_state(
+            &mut sessions,
+            &mut open_tabs,
+            &mut buffers,
+            &mut selected,
+            p2.clone(),
+            None,
+        );
+        if group_changed {
+            inspector_dir.clear();
+            inspector_files.clear();
+            inspector_diffs.clear();
+        }
+
+        assert!(
+            !group_changed,
+            "splitting within the same workspace must not report a workspace group change"
+        );
+        assert_eq!(selected.as_deref(), Some("pane-2"));
+        assert_eq!(
+            TmateApp::active_pane_group_id_for(&sessions, selected.as_deref()),
+            Some("ws-1".to_string()),
+            "active_pane_group_id must stay unchanged immediately after split"
+        );
+        assert_eq!(inspector_dir, "apps/desktop/src");
+        assert_eq!(inspector_files, vec!["lib.rs".to_string()]);
+        assert_eq!(
+            inspector_diffs,
+            vec!["apps/desktop/src/app/panes.rs".to_string()]
+        );
+        assert!(buffers.contains_key("pane-2"));
+        assert_eq!(sessions.len(), 2);
+
+        // Subsequent push/refresh with the same pane id replaces in place without duplicating.
+        let mut p2_running = p2;
+        p2_running.status = PaneStatus::Running;
+        TmateApp::upsert_pane_in_sessions(&mut sessions, p2_running);
+        assert_eq!(sessions.len(), 2);
+        assert_eq!(
+            sessions.iter().find(|s| s.id == "pane-2").map(|s| s.status),
+            Some(PaneStatus::Running)
+        );
+
+        // Selecting a pane in a different workspace still reports group_changed == true.
+        let p3_other_ws = PaneRecord {
+            id: "pane-3".into(),
+            workspace_id: "ws-2".into(),
+            workspace_name: "other".into(),
+            workspace_num: 2,
+            tab_num: 1,
+            pane_num: 1,
+            server_id: "local".into(),
+            status: PaneStatus::Running,
+            ..Default::default()
+        };
+        let cross_ws_changed = TmateApp::apply_created_pane_in_state(
+            &mut sessions,
+            &mut open_tabs,
+            &mut buffers,
+            &mut selected,
+            p3_other_ws,
+            None,
+        );
+        assert!(cross_ws_changed);
+        assert_eq!(
+            TmateApp::active_pane_group_id_for(&sessions, selected.as_deref()),
+            Some("ws-2".to_string())
+        );
+    }
 }

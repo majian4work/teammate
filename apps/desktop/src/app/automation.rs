@@ -138,11 +138,13 @@ impl TmateApp {
                             launched.plan.branch
                         ));
                         this.last_evolve_plan = Some(launched.plan);
-                        this.self_evolve_pane_id = Some(launched.pane.id.clone());
                         if let Some(snap) = maybe_snap {
                             this.sync_tabs_with_snapshot(&snap);
                             this.snapshot = snap;
                         }
+                        let pane_id = launched.pane.id.clone();
+                        this.upsert_pane_in_snapshot(launched.pane);
+                        this.self_evolve_pane_id = Some(pane_id);
                         if this.active_view == ActiveView::SelfImproveDebug
                             && this.self_improve_tab == SelfImproveSubTab::SelfImprove
                         {
@@ -284,17 +286,19 @@ impl TmateApp {
                             launched.plan.branch
                         ));
                         this.last_evolve_plan = Some(launched.plan);
-                        this.self_evolve_pane_id = Some(launched.pane.id.clone());
-                        this.terminal_buffers
-                            .entry(launched.pane.id.clone())
-                            .or_insert_with(PaneTerminalBuffer::new);
-                        this.active_view = ActiveView::SelfImproveDebug;
-                        this.self_improve_tab = SelfImproveSubTab::SelfImprove;
-                        this.active_modal = None;
+                        let pane_id = launched.pane.id.clone();
                         if let Some(snap) = maybe_snap {
                             this.sync_tabs_with_snapshot(&snap);
                             this.snapshot = snap;
                         }
+                        this.upsert_pane_in_snapshot(launched.pane);
+                        this.self_evolve_pane_id = Some(pane_id.clone());
+                        this.terminal_buffers
+                            .entry(pane_id)
+                            .or_insert_with(PaneTerminalBuffer::new);
+                        this.active_view = ActiveView::SelfImproveDebug;
+                        this.self_improve_tab = SelfImproveSubTab::SelfImprove;
+                        this.active_modal = None;
                     }
                     Err(e) => {
                         this.banner_message = Some(format!("Self-Evolve launch failed: {e}"));

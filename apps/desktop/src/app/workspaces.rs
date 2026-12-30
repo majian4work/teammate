@@ -115,7 +115,7 @@ impl TmateApp {
     }
 
     pub(crate) fn active_pane_group_id(&self) -> Option<String> {
-        self.active_pane().map(|s| s.workspace_key().to_string())
+        Self::active_pane_group_id_for(&self.snapshot.sessions, self.selected_pane_id.as_deref())
     }
 
     pub(crate) fn pane_group_display_name(&self, first_tab: &PaneRecord) -> String {
