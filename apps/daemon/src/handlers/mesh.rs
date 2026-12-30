@@ -35,44 +35,50 @@ impl TmatedEngine {
         }
     }
 
+    fn peer_identity(
+        &self,
+        authenticated_peer_node_id: Option<&str>,
+    ) -> tmate_domain::authz::PeerIdentity {
+        let (paired, business_allowed) = match authenticated_peer_node_id {
+            Some(auth_id) => (
+                self.mesh.is_paired_peer_node(auth_id),
+                self.mesh.is_peer_business_allowed(auth_id),
+            ),
+            None => (false, false),
+        };
+        tmate_domain::authz::PeerIdentity::from_mtls(
+            authenticated_peer_node_id,
+            paired,
+            business_allowed,
+        )
+    }
+
+    fn deny_to_mesh_frame(reason: tmate_domain::authz::DenyReason) -> MeshFrame {
+        match reason {
+            tmate_domain::authz::DenyReason::ControlOnly { .. } => MeshFrame::Unsupported {
+                message: reason.to_string(),
+            },
+            other => MeshFrame::Reject {
+                reason: other.to_string(),
+            },
+        }
+    }
+
     pub async fn handle_mesh_frame(
         &self,
         frame: MeshFrame,
         authenticated_peer_node_id: Option<&str>,
     ) -> MeshFrame {
-        // F7: Enforce pairing & per-identity `control_only` across ALL connections (new or pooled).
-        if let Some(auth_id) = authenticated_peer_node_id
-            && !frame.is_l0_control_frame()
-        {
-            if !self.mesh.is_paired_peer_node(auth_id) {
-                return MeshFrame::Reject {
-                    reason: format!("unpaired mTLS peer '{auth_id}' rejected"),
-                };
-            }
-            if !self.mesh.is_peer_business_allowed(auth_id) {
-                return MeshFrame::Unsupported {
-                    message: "peer is in L0 control-only mode or has not completed a compatible Hello handshake; upgrade or reconnect required".into(),
-                };
-            }
-        }
+        use tmate_domain::authz::{Action, Decision, ResourceRef, authorize};
+        let peer = self.peer_identity(authenticated_peer_node_id);
         match frame {
             MeshFrame::ForwardRequest {
                 origin_node_id,
                 request,
             } => {
-                if let Some(auth_id) = authenticated_peer_node_id {
-                    if auth_id != origin_node_id {
-                        return MeshFrame::Reject {
-                            reason: format!(
-                                "mTLS peer '{auth_id}' cannot spoof origin_node_id '{origin_node_id}'"
-                            ),
-                        };
-                    }
-                    if !self.mesh.is_paired_peer_node(auth_id) {
-                        return MeshFrame::Reject {
-                            reason: format!("unpaired mTLS peer '{auth_id}' rejected"),
-                        };
-                    }
+                let (action, resource) = classify_forwarded_request(&origin_node_id, &request);
+                if let Decision::Deny(reason) = authorize(&peer, action, &resource) {
+                    return Self::deny_to_mesh_frame(reason);
                 }
                 let env = ClientEnvelope {
                     protocol_version: PROTOCOL_VERSION,
@@ -91,12 +97,12 @@ impl TmatedEngine {
                 delta_json,
                 read_only_slot,
             } => {
-                if let Some(auth_id) = authenticated_peer_node_id
-                    && !self.mesh.is_paired_peer_node(auth_id)
-                {
-                    return MeshFrame::Reject {
-                        reason: format!("unpaired mTLS peer '{auth_id}' rejected for delta push"),
-                    };
+                if let Decision::Deny(reason) = authorize(
+                    &peer,
+                    Action::SyncPush("ApplyWorkspaceDelta"),
+                    &ResourceRef::local_node(),
+                ) {
+                    return Self::deny_to_mesh_frame(reason);
                 }
                 self.handle_apply_incoming_delta(
                     workspace_name,
@@ -106,6 +112,13 @@ impl TmatedEngine {
                 )
             }
             MeshFrame::SyncUserSettings { doc } => {
+                if let Decision::Deny(reason) = authorize(
+                    &peer,
+                    Action::SyncPush("SyncUserSettings"),
+                    &ResourceRef::local_node(),
+                ) {
+                    return Self::deny_to_mesh_frame(reason);
+                }
                 let merged = self.handle_incoming_sync_user_settings(*doc);
                 MeshFrame::SyncUserSettings {
                     doc: Box::new(merged),
@@ -118,6 +131,16 @@ impl TmatedEngine {
                 vars,
                 generation,
             } => {
+                // SECURITY INVARIANT: CredentialRelay never crosses a user boundary.
+                if let Decision::Deny(reason) = authorize(
+                    &peer,
+                    Action::CredentialRelay {
+                        claimed_origin_node_id: Some(source_node_id.clone()),
+                    },
+                    &ResourceRef::local_node(),
+                ) {
+                    return Self::deny_to_mesh_frame(reason);
+                }
                 match self.handle_incoming_sync_dynamic_vars(
                     authenticated_peer_node_id,
                     kind,
@@ -141,22 +164,18 @@ impl TmatedEngine {
             } => {
                 // C5 security: L0 control upgrade over Mesh is strictly limited to
                 // cryptographically verified mTLS + paired peers.
-                let Some(auth_id) = authenticated_peer_node_id else {
+                if let Decision::Deny(reason) = authorize(
+                    &peer,
+                    Action::ControlPlane("ControlUpgrade"),
+                    &ResourceRef::local_node(),
+                ) {
                     return MeshFrame::ControlUpgradeAck {
                         accepted: false,
                         strategy: L0_STRATEGY_REJECTED.to_string(),
-                        message: "unauthenticated peer cannot trigger ControlUpgrade".to_string(),
-                    };
-                };
-                if !self.mesh.is_paired_peer_node(auth_id) {
-                    return MeshFrame::ControlUpgradeAck {
-                        accepted: false,
-                        strategy: L0_STRATEGY_REJECTED.to_string(),
-                        message: format!(
-                            "unpaired mTLS peer '{auth_id}' rejected for ControlUpgrade"
-                        ),
+                        message: reason.to_string(),
                     };
                 }
+                let auth_id = authenticated_peer_node_id.unwrap_or("unknown");
                 let ver = target_version
                     .as_deref()
                     .filter(|s| !s.trim().is_empty())
@@ -194,28 +213,21 @@ impl TmatedEngine {
             MeshFrame::ControlRestart { request_id } => {
                 // R3 security: L0 remote restart over Mesh is strictly limited to
                 // cryptographically verified mTLS + paired peers (allowed in control_only).
-                let Some(auth_id) = authenticated_peer_node_id else {
+                if let Decision::Deny(reason) = authorize(
+                    &peer,
+                    Action::ControlPlane("ControlRestart"),
+                    &ResourceRef::local_node(),
+                ) {
                     return MeshFrame::ControlRestartAck {
                         request_id,
                         accepted: false,
                         strategy: L0_STRATEGY_REJECTED.to_string(),
                         pid: None,
                         app_version: None,
-                        message: "unauthenticated peer cannot trigger ControlRestart".to_string(),
-                    };
-                };
-                if !self.mesh.is_paired_peer_node(auth_id) {
-                    return MeshFrame::ControlRestartAck {
-                        request_id,
-                        accepted: false,
-                        strategy: L0_STRATEGY_REJECTED.to_string(),
-                        pid: None,
-                        app_version: None,
-                        message: format!(
-                            "unpaired mTLS peer '{auth_id}' rejected for ControlRestart"
-                        ),
+                        message: reason.to_string(),
                     };
                 }
+                let auth_id = authenticated_peer_node_id.unwrap_or("unknown");
                 match self.resolve_self_daemon_binary() {
                     Ok(bin) => {
                         let msg = format!(
@@ -244,7 +256,11 @@ impl TmatedEngine {
                 }
             }
             MeshFrame::ControlUpgradeStatus { request_id } => {
-                let Some(auth_id) = authenticated_peer_node_id else {
+                if let Decision::Deny(reason) = authorize(
+                    &peer,
+                    Action::ControlPlane("ControlUpgradeStatus"),
+                    &ResourceRef::local_node(),
+                ) {
                     return MeshFrame::ControlUpgradeStatusAck {
                         request_id,
                         accepted: false,
@@ -254,25 +270,7 @@ impl TmatedEngine {
                         rolled_back: false,
                         previous_version: None,
                         target_version: None,
-                        message: "unauthenticated peer cannot query ControlUpgradeStatus"
-                            .to_string(),
-                        started_at: None,
-                        completed_at: None,
-                    };
-                };
-                if !self.mesh.is_paired_peer_node(auth_id) {
-                    return MeshFrame::ControlUpgradeStatusAck {
-                        request_id,
-                        accepted: false,
-                        has_record: false,
-                        phase: String::new(),
-                        result: String::new(),
-                        rolled_back: false,
-                        previous_version: None,
-                        target_version: None,
-                        message: format!(
-                            "unpaired mTLS peer '{auth_id}' rejected for ControlUpgradeStatus"
-                        ),
+                        message: reason.to_string(),
                         started_at: None,
                         completed_at: None,
                     };
@@ -307,24 +305,19 @@ impl TmatedEngine {
                 }
             }
             MeshFrame::ControlRollback { request_id } => {
-                let Some(auth_id) = authenticated_peer_node_id else {
+                if let Decision::Deny(reason) = authorize(
+                    &peer,
+                    Action::ControlPlane("ControlRollback"),
+                    &ResourceRef::local_node(),
+                ) {
                     return MeshFrame::ControlRollbackAck {
                         request_id,
                         accepted: false,
                         restored_binaries: Vec::new(),
-                        message: "unauthenticated peer cannot trigger ControlRollback".to_string(),
-                    };
-                };
-                if !self.mesh.is_paired_peer_node(auth_id) {
-                    return MeshFrame::ControlRollbackAck {
-                        request_id,
-                        accepted: false,
-                        restored_binaries: Vec::new(),
-                        message: format!(
-                            "unpaired mTLS peer '{auth_id}' rejected for ControlRollback"
-                        ),
+                        message: reason.to_string(),
                     };
                 }
+                let auth_id = authenticated_peer_node_id.unwrap_or("unknown");
                 match self.perform_local_rollback() {
                     Ok((restored, msg)) => {
                         self.record_audit(auth_id, "daemon.control_rollback", "local", &msg);
@@ -347,7 +340,11 @@ impl TmatedEngine {
                 request_id,
                 tail_lines,
             } => {
-                let Some(auth_id) = authenticated_peer_node_id else {
+                if let Decision::Deny(reason) = authorize(
+                    &peer,
+                    Action::ControlPlane("ControlDiagnostics"),
+                    &ResourceRef::local_node(),
+                ) {
                     return MeshFrame::ControlDiagnosticsAck {
                         request_id,
                         accepted: false,
@@ -356,21 +353,7 @@ impl TmatedEngine {
                         uptime_secs: 0,
                         last_upgrade_result: None,
                         log_tail: Vec::new(),
-                        message: "unauthenticated peer cannot query ControlDiagnostics".to_string(),
-                    };
-                };
-                if !self.mesh.is_paired_peer_node(auth_id) {
-                    return MeshFrame::ControlDiagnosticsAck {
-                        request_id,
-                        accepted: false,
-                        app_version: String::new(),
-                        pid: 0,
-                        uptime_secs: 0,
-                        last_upgrade_result: None,
-                        log_tail: Vec::new(),
-                        message: format!(
-                            "unpaired mTLS peer '{auth_id}' rejected for ControlDiagnostics"
-                        ),
+                        message: reason.to_string(),
                     };
                 }
                 let (uptime_secs, last_upgrade_result, log_tail) =
@@ -393,15 +376,12 @@ impl TmatedEngine {
                 total_size,
                 data,
             } => {
-                let Some(auth_id) = authenticated_peer_node_id else {
-                    return MeshFrame::Reject {
-                        reason: "unauthenticated peer rejected for binary stage".to_string(),
-                    };
-                };
-                if !self.mesh.is_paired_peer_node(auth_id) {
-                    return MeshFrame::Reject {
-                        reason: format!("unpaired mTLS peer '{auth_id}' rejected for binary stage"),
-                    };
+                if let Decision::Deny(reason) = authorize(
+                    &peer,
+                    Action::ControlPlane("StageBinaryChunk"),
+                    &ResourceRef::local_node(),
+                ) {
+                    return Self::deny_to_mesh_frame(reason);
                 }
                 self.handle_stage_binary_chunk(transfer_id, binary_name, offset, total_size, data)
             }
@@ -410,18 +390,12 @@ impl TmatedEngine {
                 files,
                 restart_daemon,
             } => {
-                let Some(auth_id) = authenticated_peer_node_id else {
-                    return MeshFrame::Reject {
-                        reason: "unauthenticated peer rejected for binary upgrade commit"
-                            .to_string(),
-                    };
-                };
-                if !self.mesh.is_paired_peer_node(auth_id) {
-                    return MeshFrame::Reject {
-                        reason: format!(
-                            "unpaired mTLS peer '{auth_id}' rejected for binary upgrade commit"
-                        ),
-                    };
+                if let Decision::Deny(reason) = authorize(
+                    &peer,
+                    Action::ControlPlane("CommitBinaryUpgrade"),
+                    &ResourceRef::local_node(),
+                ) {
+                    return Self::deny_to_mesh_frame(reason);
                 }
                 self.handle_commit_binary_upgrade(transfer_id, files, restart_daemon)
             }
@@ -431,22 +405,16 @@ impl TmatedEngine {
                 os,
                 arch,
             } => {
-                let Some(auth_id) = authenticated_peer_node_id else {
+                if let Decision::Deny(reason) = authorize(
+                    &peer,
+                    Action::ControlPlane("ListArtifacts"),
+                    &ResourceRef::local_node(),
+                ) {
                     return MeshFrame::ListArtifactsAck {
                         request_id,
                         accepted: false,
                         manifests: Vec::new(),
-                        error: Some("unauthenticated peer rejected for ListArtifacts".to_string()),
-                    };
-                };
-                if !self.mesh.is_paired_peer_node(auth_id) {
-                    return MeshFrame::ListArtifactsAck {
-                        request_id,
-                        accepted: false,
-                        manifests: Vec::new(),
-                        error: Some(format!(
-                            "unpaired mTLS peer '{auth_id}' rejected for ListArtifacts"
-                        )),
+                        error: Some(reason.to_string()),
                     };
                 }
                 let data_dir = self.config.data_dir.clone();
@@ -475,7 +443,11 @@ impl TmatedEngine {
                 offset,
                 max_len,
             } => {
-                let Some(auth_id) = authenticated_peer_node_id else {
+                if let Decision::Deny(reason) = authorize(
+                    &peer,
+                    Action::ControlPlane("FetchArtifactChunk"),
+                    &ResourceRef::local_node(),
+                ) {
                     return MeshFrame::FetchArtifactChunkAck {
                         request_id,
                         manifest_id,
@@ -485,24 +457,7 @@ impl TmatedEngine {
                         sha256: String::new(),
                         data: Vec::new(),
                         eof: true,
-                        error: Some(
-                            "unauthenticated peer rejected for FetchArtifactChunk".to_string(),
-                        ),
-                    };
-                };
-                if !self.mesh.is_paired_peer_node(auth_id) {
-                    return MeshFrame::FetchArtifactChunkAck {
-                        request_id,
-                        manifest_id,
-                        file_name,
-                        offset,
-                        total_size: 0,
-                        sha256: String::new(),
-                        data: Vec::new(),
-                        eof: true,
-                        error: Some(format!(
-                            "unpaired mTLS peer '{auth_id}' rejected for FetchArtifactChunk"
-                        )),
+                        error: Some(reason.to_string()),
                     };
                 }
                 let data_dir = self.config.data_dir.clone();
@@ -550,24 +505,17 @@ impl TmatedEngine {
                 files,
                 target_version,
             } => {
-                let Some(auth_id) = authenticated_peer_node_id else {
+                if let Decision::Deny(reason) = authorize(
+                    &peer,
+                    Action::ControlPlane("StageUpgrade"),
+                    &ResourceRef::local_node(),
+                ) {
                     return MeshFrame::StageUpgradeAck {
                         request_id,
                         transfer_id,
                         staged: false,
                         verified_files: Vec::new(),
-                        error: Some("unauthenticated peer rejected for StageUpgrade".to_string()),
-                    };
-                };
-                if !self.mesh.is_paired_peer_node(auth_id) {
-                    return MeshFrame::StageUpgradeAck {
-                        request_id,
-                        transfer_id,
-                        staged: false,
-                        verified_files: Vec::new(),
-                        error: Some(format!(
-                            "unpaired mTLS peer '{auth_id}' rejected for StageUpgrade"
-                        )),
+                        error: Some(reason.to_string()),
                     };
                 }
                 self.handle_stage_upgrade(request_id, transfer_id, files, target_version)
@@ -577,7 +525,11 @@ impl TmatedEngine {
                 transfer_id,
                 restart_daemon,
             } => {
-                let Some(auth_id) = authenticated_peer_node_id else {
+                if let Decision::Deny(reason) = authorize(
+                    &peer,
+                    Action::ControlPlane("ActivateUpgrade"),
+                    &ResourceRef::local_node(),
+                ) {
                     return MeshFrame::ActivateUpgradeAck {
                         request_id,
                         transfer_id,
@@ -586,23 +538,7 @@ impl TmatedEngine {
                         new_version: None,
                         restarting: false,
                         rolled_back: false,
-                        error: Some(
-                            "unauthenticated peer rejected for ActivateUpgrade".to_string(),
-                        ),
-                    };
-                };
-                if !self.mesh.is_paired_peer_node(auth_id) {
-                    return MeshFrame::ActivateUpgradeAck {
-                        request_id,
-                        transfer_id,
-                        activated: false,
-                        installed_dir: String::new(),
-                        new_version: None,
-                        restarting: false,
-                        rolled_back: false,
-                        error: Some(format!(
-                            "unpaired mTLS peer '{auth_id}' rejected for ActivateUpgrade"
-                        )),
+                        error: Some(reason.to_string()),
                     };
                 }
                 self.handle_activate_upgrade(request_id, transfer_id, restart_daemon)
@@ -1087,5 +1023,232 @@ impl TmatedEngine {
             patches_applied,
             workspace,
         }
+    }
+}
+
+/// Classify a forwarded L1 `ClientRequest` arriving inside `MeshFrame::ForwardRequest`
+/// into an `(Action, ResourceRef)` pair keyed by stable IDs for the authz chokepoint.
+fn classify_forwarded_request(
+    origin_node_id: &str,
+    request: &ClientRequest,
+) -> (
+    tmate_domain::authz::Action,
+    tmate_domain::authz::ResourceRef,
+) {
+    use tmate_domain::authz::{Action, ResourceRef};
+    let origin = Some(origin_node_id.to_string());
+    match request {
+        ClientRequest::ReadTerminal { pane_id, .. }
+        | ClientRequest::ResizeTerminal { pane_id, .. } => (
+            Action::PtyAttach {
+                claimed_origin_node_id: origin,
+            },
+            ResourceRef::Pane {
+                pane_id: pane_id.clone(),
+            },
+        ),
+        ClientRequest::WriteTerminal { pane_id, .. } => (
+            Action::PtyInput {
+                claimed_origin_node_id: origin,
+            },
+            ResourceRef::Pane {
+                pane_id: pane_id.clone(),
+            },
+        ),
+        ClientRequest::SendTeamMessage { team_id, .. }
+        | ClientRequest::UpdateTeam { team_id, .. }
+        | ClientRequest::DeleteTeam { team_id }
+        | ClientRequest::AddTeamMember { team_id, .. }
+        | ClientRequest::RemoveTeamMember { team_id, .. } => (
+            Action::TeamChatSend {
+                claimed_origin_node_id: origin,
+            },
+            ResourceRef::Team {
+                team_id: team_id.clone(),
+            },
+        ),
+        ClientRequest::CreateTeam { .. } | ClientRequest::CancelTeamDispatch { .. } => (
+            Action::TeamChatSend {
+                claimed_origin_node_id: origin,
+            },
+            ResourceRef::local_node(),
+        ),
+        ClientRequest::RequestDynamicCredentialUse { .. }
+        | ClientRequest::ToggleDynamicCredential { .. } => (
+            Action::CredentialRelay {
+                claimed_origin_node_id: origin,
+            },
+            ResourceRef::local_node(),
+        ),
+        ClientRequest::RenameWorkspace { workspace_id, .. }
+        | ClientRequest::UpdateTabLayout { workspace_id, .. }
+        | ClientRequest::SetWorkspaceAutoCheckpoint { workspace_id, .. }
+        | ClientRequest::DeleteSelfEvolveWorktree { workspace_id } => (
+            Action::ForwardRequest {
+                kind: "WorkspaceOp",
+                claimed_origin_node_id: origin,
+            },
+            ResourceRef::Workspace {
+                workspace_id: workspace_id.clone(),
+            },
+        ),
+        ClientRequest::ListWorkspaceFiles { .. }
+        | ClientRequest::ReadWorkspaceFile { .. }
+        | ClientRequest::GetWorkspaceDiff { .. } => (
+            Action::ForwardRequest {
+                kind: "WorkspaceOp",
+                claimed_origin_node_id: origin,
+            },
+            ResourceRef::local_node(),
+        ),
+        ClientRequest::StopPane { pane_id }
+        | ClientRequest::SplitPane {
+            target_pane_id: pane_id,
+            ..
+        }
+        | ClientRequest::EnqueuePaneContext { pane_id, .. }
+        | ClientRequest::MarkPaneRead { pane_id } => (
+            Action::ForwardRequest {
+                kind: "PaneOp",
+                claimed_origin_node_id: origin,
+            },
+            ResourceRef::Pane {
+                pane_id: pane_id.clone(),
+            },
+        ),
+        _ => (
+            Action::ForwardRequest {
+                kind: "ClientRequest",
+                claimed_origin_node_id: origin,
+            },
+            ResourceRef::local_node(),
+        ),
+    }
+}
+
+#[cfg(test)]
+mod authz_guard_tests {
+    /// Extract the body of a `fn <fn_name>(` definition up to its matching closing brace
+    /// and check that every `MeshFrame::` match arm calls `authorize(`.
+    fn find_unprotected_mesh_arms(source: &str, fn_name: &str) -> Vec<String> {
+        let marker = format!("fn {fn_name}(");
+        let Some(fn_start) = source.find(&marker) else {
+            return vec![format!("function `{fn_name}` not found")];
+        };
+        let rest = &source[fn_start..];
+        let Some(match_pos) = rest.find("match frame {") else {
+            return vec![format!("`match frame {{` not found inside `{fn_name}`")];
+        };
+        let after_match = &rest[match_pos + "match frame {".len()..];
+        // Collect lines inside `match frame { ... }` tracking brace depth.
+        let mut depth: i32 = 1;
+        let mut match_body = String::new();
+        for ch in after_match.chars() {
+            match ch {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            match_body.push(ch);
+        }
+
+        // Split top-level arms at brace depth 0 where a line starts with `MeshFrame::`.
+        let mut arms: Vec<(String, String)> = Vec::new();
+        let mut cur_arm: Option<(String, String)> = None;
+        let mut arm_depth: i32 = 0;
+        for line in match_body.lines() {
+            let trimmed = line.trim();
+            if arm_depth == 0
+                && (trimmed.starts_with("MeshFrame::") || trimmed.starts_with("other =>"))
+            {
+                if let Some(prev) = cur_arm.take() {
+                    arms.push(prev);
+                }
+                cur_arm = Some((trimmed.to_string(), String::new()));
+            }
+            if let Some((_, ref mut body)) = cur_arm {
+                body.push_str(line);
+                body.push('\n');
+            }
+            for ch in line.chars() {
+                match ch {
+                    '{' => arm_depth += 1,
+                    '}' => arm_depth -= 1,
+                    _ => {}
+                }
+            }
+        }
+        if let Some(last) = cur_arm {
+            arms.push(last);
+        }
+
+        let mut missing = Vec::new();
+        let mut checked = 0usize;
+        for (header, body) in arms {
+            // Skip delegation to `handle_incoming_authenticated_with_applied`, non-inbound reply
+            // arms (`HelloAck | Welcome | ...`), and `MeshFrame::Unknown`.
+            if header.starts_with("other =>")
+                || header.starts_with("MeshFrame::HelloAck")
+                || header.starts_with("MeshFrame::Unknown")
+            {
+                continue;
+            }
+            checked += 1;
+            let has_call = body.lines().any(|line| {
+                let code = line.split("//").next().unwrap_or("");
+                code.contains("authorize(")
+            });
+            if !has_call {
+                missing.push(header);
+            }
+        }
+        if checked == 0 {
+            missing.push(format!("no inbound MeshFrame arms parsed in `{fn_name}`"));
+        }
+        missing
+    }
+
+    #[test]
+    fn inbound_mesh_handlers_route_through_authz_chokepoint() {
+        let daemon_mesh_src = include_str!("mesh.rs");
+        let daemon_missing = find_unprotected_mesh_arms(daemon_mesh_src, "handle_mesh_frame");
+        assert!(
+            daemon_missing.is_empty(),
+            "apps/daemon/src/handlers/mesh.rs::handle_mesh_frame has inbound MeshFrame arm(s) bypassing authz::authorize: {daemon_missing:?}"
+        );
+
+        let mesh_sync_src = include_str!("../../../../crates/mesh-sync/src/lib.rs");
+        let sync_missing =
+            find_unprotected_mesh_arms(mesh_sync_src, "handle_incoming_authenticated_inner");
+        assert!(
+            sync_missing.is_empty(),
+            "crates/mesh-sync/src/lib.rs::handle_incoming_authenticated_inner has inbound MeshFrame arm(s) bypassing authz::authorize: {sync_missing:?}"
+        );
+    }
+
+    #[test]
+    fn static_guard_catches_unprotected_inbound_mesh_arm() {
+        let bad_src = r#"
+            pub async fn handle_mesh_frame(&self, frame: MeshFrame) -> MeshFrame {
+                match frame {
+                    MeshFrame::ForwardRequest { .. } => {
+                        authorize(&peer, action, &resource);
+                        MeshFrame::Heartbeat { node_id: String::new(), timestamp: Utc::now() }
+                    }
+                    MeshFrame::ApplyWorkspaceDelta { .. } => {
+                        // OOPS: forgot authorize()!
+                        MeshFrame::Reject { reason: String::new() }
+                    }
+                }
+            }
+        "#;
+        let missing = find_unprotected_mesh_arms(bad_src, "handle_mesh_frame");
+        assert_eq!(missing.len(), 1);
+        assert!(missing[0].contains("ApplyWorkspaceDelta"));
     }
 }

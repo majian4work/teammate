@@ -336,18 +336,16 @@ pub fn authorize(peer: &PeerIdentity, action: Action, resource: &ResourceRef) ->
             });
         }
 
-        if !action.is_l0_control() {
-            if !peer.paired {
-                return Decision::Deny(DenyReason::Unpaired {
-                    peer_id: auth_id.to_string(),
-                    action: label,
-                });
-            }
-            if !peer.business_allowed {
-                return Decision::Deny(DenyReason::ControlOnly {
-                    peer_id: auth_id.to_string(),
-                });
-            }
+        if !peer.paired {
+            return Decision::Deny(DenyReason::Unpaired {
+                peer_id: auth_id.to_string(),
+                action: label,
+            });
+        }
+        if !action.is_l0_control() && !peer.business_allowed {
+            return Decision::Deny(DenyReason::ControlOnly {
+                peer_id: auth_id.to_string(),
+            });
         }
     }
 
