@@ -1081,6 +1081,7 @@ impl TmateApp {
                 let mut dirty_panes: Vec<(String, bool)> = Vec::new();
                 let mut bootstrap_progress_updates: Vec<(String, Option<BootstrapProgressUi>)> =
                     Vec::new();
+                let mut files_changed_events: Vec<(String, String)> = Vec::new();
                 let mut latest_banner: Option<String> = None;
                 let mut need_snapshot_refresh = false;
                 let mut need_resync_catchup = false;
@@ -1122,6 +1123,20 @@ impl TmateApp {
                                         }),
                                     ));
                                 }
+                            } else if ev.event_type == "workspace.files_changed" {
+                                let ws_id = ev
+                                    .payload
+                                    .get("workspace_id")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or(&ev.entity_id)
+                                    .to_string();
+                                let rel_dir = ev
+                                    .payload
+                                    .get("rel_dir")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .to_string();
+                                files_changed_events.push((ws_id, rel_dir));
                             } else {
                                 if ev.event_type == "server.bootstrap" {
                                     bootstrap_progress_updates.push((ev.entity_id, None));
@@ -1221,10 +1236,26 @@ impl TmateApp {
                         for pid in vis {
                             this.request_pane_catchup(pid, cx);
                         }
+                        if reconnected_from_drop {
+                            this.resubscribe_active_file_watch();
+                        }
                     } else {
                         for pid in visible_catchup_ids {
                             this.request_pane_catchup(pid, cx);
                         }
+                    }
+                    if !files_changed_events.is_empty()
+                        && this.right_panel_open
+                        && this.right_tab == RightInspectorTab::Files
+                        && files_changed_events.iter().any(|(ws_id, rel_dir)| {
+                            Self::matches_files_changed_invalidation(
+                                this.active_file_watch.as_ref(),
+                                ws_id,
+                                rel_dir,
+                            )
+                        })
+                    {
+                        this.refresh_workspace_inspector(cx);
                     }
                     if changed {
                         this.sync_status_notice_timer(cx);

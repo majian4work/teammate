@@ -384,6 +384,7 @@ impl TmateApp {
                     if this.active_working_dir() == expected_dir
                         && this.active_server_id() == expected_srv
                         && this.current_files_dir == expected_sub
+                        && this.workspace_files != files
                     {
                         this.workspace_files = files;
                         cx.notify();
@@ -405,6 +406,7 @@ impl TmateApp {
                 let _ = weak.update(cx, |this, cx| {
                     if this.active_working_dir() == expected_dir
                         && this.active_server_id() == expected_srv
+                        && this.workspace_diffs != diffs
                     {
                         this.workspace_diffs = diffs;
                         cx.notify();
@@ -413,6 +415,147 @@ impl TmateApp {
             }
         })
         .detach();
+    }
+
+    pub(crate) fn compute_desired_file_watch(
+        active_view: ActiveView,
+        right_panel_open: bool,
+        right_tab: RightInspectorTab,
+        active_pane: Option<&PaneRecord>,
+        working_dir: String,
+        current_files_dir: &str,
+    ) -> Option<crate::ActiveFileWatch> {
+        if active_view != ActiveView::Sessions
+            || !right_panel_open
+            || right_tab != RightInspectorTab::Files
+        {
+            return None;
+        }
+        let pane = active_pane?;
+        let workspace_id = pane.workspace_key().trim();
+        if workspace_id.is_empty() || working_dir.trim().is_empty() {
+            return None;
+        }
+        let rel_dir = current_files_dir
+            .trim()
+            .replace('\\', "/")
+            .trim_matches('/')
+            .to_string();
+        Some(crate::ActiveFileWatch {
+            workspace_id: workspace_id.to_string(),
+            working_dir,
+            server_id: Some(pane.server_id.clone()),
+            rel_dir,
+        })
+    }
+
+    pub(crate) fn matches_files_changed_invalidation(
+        active: Option<&crate::ActiveFileWatch>,
+        workspace_id: &str,
+        rel_dir: &str,
+    ) -> bool {
+        let Some(cur) = active else {
+            return false;
+        };
+        let norm_rel = rel_dir.trim().replace('\\', "/");
+        let norm_rel = norm_rel.trim_matches('/');
+        cur.workspace_id == workspace_id && cur.rel_dir == norm_rel
+    }
+
+    pub(crate) fn sync_workspace_file_watch_if_changed(&mut self, cx: &mut Context<Self>) {
+        if self.local_protocol_mismatch.is_some() {
+            return;
+        }
+        let working_dir = self.active_working_dir();
+        let desired = Self::compute_desired_file_watch(
+            self.active_view,
+            self.right_panel_open,
+            self.right_tab,
+            self.active_pane(),
+            working_dir,
+            &self.current_files_dir,
+        );
+        if desired == self.active_file_watch {
+            return;
+        }
+        if let Some(prev) = self.active_file_watch.take() {
+            let client = Arc::clone(&self.client);
+            let viewer_id = self.file_watch_viewer_id.clone();
+            self.runtime.spawn(async move {
+                let _ = client
+                    .unwatch_workspace_files(
+                        prev.workspace_id,
+                        prev.server_id,
+                        prev.rel_dir,
+                        viewer_id,
+                    )
+                    .await;
+            });
+        }
+        self._file_watch_lease_task = None;
+
+        if let Some(next) = desired {
+            self.active_file_watch = Some(next.clone());
+            self.send_watch_workspace_files(&next);
+            let client = Arc::clone(&self.client);
+            let rt = Arc::clone(&self.runtime);
+            let viewer_id = self.file_watch_viewer_id.clone();
+            let target = next;
+            self._file_watch_lease_task = Some(cx.spawn(async move |weak, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_secs(30))
+                        .await;
+                    let still_active = weak
+                        .update(cx, |this, _| {
+                            this.active_file_watch.as_ref() == Some(&target)
+                        })
+                        .unwrap_or(false);
+                    if !still_active {
+                        break;
+                    }
+                    let c = Arc::clone(&client);
+                    let t = target.clone();
+                    let vid = viewer_id.clone();
+                    rt.spawn(async move {
+                        let _ = c
+                            .watch_workspace_files(
+                                t.workspace_id,
+                                t.working_dir,
+                                t.server_id,
+                                t.rel_dir,
+                                vid,
+                                Some(60),
+                            )
+                            .await;
+                    });
+                }
+            }));
+        }
+    }
+
+    pub(crate) fn resubscribe_active_file_watch(&self) {
+        if let Some(cur) = &self.active_file_watch {
+            self.send_watch_workspace_files(cur);
+        }
+    }
+
+    fn send_watch_workspace_files(&self, target: &crate::ActiveFileWatch) {
+        let client = Arc::clone(&self.client);
+        let viewer_id = self.file_watch_viewer_id.clone();
+        let t = target.clone();
+        self.runtime.spawn(async move {
+            let _ = client
+                .watch_workspace_files(
+                    t.workspace_id,
+                    t.working_dir,
+                    t.server_id,
+                    t.rel_dir,
+                    viewer_id,
+                    Some(60),
+                )
+                .await;
+        });
     }
 
     pub(crate) fn enter_workspace_dir(&mut self, rel_dir: String, cx: &mut Context<Self>) {
