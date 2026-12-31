@@ -2562,10 +2562,32 @@ impl TmateApp {
     }
 
     pub(crate) fn active_terminal_pane_id(&self) -> Option<String> {
-        if self.active_view == ActiveView::SelfImproveDebug {
-            self.self_evolve_pane_id.clone()
-        } else {
-            self.selected_pane_id.clone()
+        Self::terminal_view_pane(
+            self.active_view,
+            self.self_improve_tab,
+            self.selected_pane_id.as_deref(),
+            self.self_evolve_pane_id.as_deref(),
+        )
+        .map(str::to_string)
+    }
+
+    /// Pure rule: only a visible terminal view (Workspaces, or the Self-Improve sub-tab) has an
+    /// active terminal pane. Team Chat, Settings, Debug, etc. have none, so a search bound to a
+    /// now-hidden pane goes stale: replies are dropped and `Esc` is left to the current page.
+    pub(crate) fn terminal_view_pane<'a>(
+        view: ActiveView,
+        self_improve_tab: crate::SelfImproveSubTab,
+        selected: Option<&'a str>,
+        self_evolve: Option<&'a str>,
+    ) -> Option<&'a str> {
+        match view {
+            ActiveView::Sessions => selected,
+            ActiveView::SelfImproveDebug
+                if self_improve_tab == crate::SelfImproveSubTab::SelfImprove =>
+            {
+                self_evolve
+            }
+            _ => None,
         }
     }
 

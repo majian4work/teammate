@@ -2100,6 +2100,53 @@ mod tests {
         }
     }
 
+    /// Regression guard: leaving the terminal view (Team Chat, Settings, Debug, ...) must stale the
+    /// hidden search, so its replies no longer scroll the old pane and `Esc` reaches that page.
+    #[test]
+    fn terminal_search_goes_stale_when_leaving_terminal_views() {
+        use crate::{ActiveView, SelfImproveSubTab, TmateApp};
+        let pane =
+            |view, tab| TmateApp::terminal_view_pane(view, tab, Some("pane-a"), Some("pane-se"));
+        let si = SelfImproveSubTab::SelfImprove;
+        assert_eq!(pane(ActiveView::Sessions, si), Some("pane-a"));
+        assert_eq!(pane(ActiveView::SelfImproveDebug, si), Some("pane-se"));
+        assert_eq!(
+            pane(ActiveView::SelfImproveDebug, SelfImproveSubTab::Debug),
+            None
+        );
+        for view in [
+            ActiveView::TeamChat,
+            ActiveView::Bots,
+            ActiveView::Servers,
+            ActiveView::Settings,
+        ] {
+            let active = pane(view, si);
+            assert_eq!(active, None, "{view:?}");
+            assert_eq!(
+                TmateApp::terminal_search_target(Some("pane-a"), active),
+                None
+            );
+            assert!(TmateApp::terminal_search_binding_stale(
+                Some("pane-a"),
+                active,
+                true
+            ));
+        }
+
+        // Replies, `Esc`, and the render backstop all go through the view-aware pane rule.
+        let panes = include_str!("../app/panes.rs");
+        let active_fn = &panes[panes.find("fn active_terminal_pane_id(").unwrap()..];
+        assert!(
+            active_fn[..active_fn.find("\n    }\n").unwrap()].contains("Self::terminal_view_pane(")
+        );
+        assert!(panes.contains("this.terminal_search_pane(),"));
+        let lib = include_str!("../lib.rs");
+        assert!(lib.contains("} else if this.terminal_search_pane().is_some() {"));
+        assert!(lib.contains(
+            "self.reconcile_terminal_search();\n        self.sync_visible_panes_if_changed(cx);"
+        ));
+    }
+
     /// Every path that changes the selected/active pane or removes panes must funnel through
     /// `reconcile_terminal_search`, so the binding and matches never outlive their pane.
     #[test]
