@@ -3388,7 +3388,14 @@ impl TmateApp {
     ) {
         let cols = cols.clamp(1, u16::MAX as usize) as u16;
         let rows = rows.clamp(1, u16::MAX as usize) as u16;
+        let first_viewport = self.last_viewport_size.is_none();
         self.last_viewport_size = Some((cols, rows));
+        if first_viewport {
+            // `render()` skips subscribing visible panes until the viewport is known, and this
+            // deferred paint callback triggers no re-render: without this the first terminal
+            // stays blank until an unrelated event (e.g. a click) repaints the window.
+            self.sync_visible_panes_if_changed(cx);
+        }
         let buf = self
             .terminal_buffers
             .entry(pane_id.to_string())
@@ -3790,5 +3797,43 @@ impl TmateApp {
             });
         })
         .detach();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// The first terminal measurement arrives from a deferred paint callback that triggers no
+    /// re-render, while `render()` only subscribes visible panes once the viewport is known. The
+    /// resize handler must therefore sync visible panes itself (before its negotiated-size early
+    /// return), or the first pane stays blank until an unrelated repaint such as a click.
+    #[test]
+    fn first_terminal_measurement_subscribes_visible_panes_without_a_repaint() {
+        let src = include_str!("panes.rs");
+        let start = src
+            .find("pub(crate) fn handle_terminal_resize(")
+            .expect("handle_terminal_resize must exist");
+        let body = &src[start..];
+        let body = &body[..body
+            .find("\n    }\n")
+            .expect("end of handle_terminal_resize")];
+        let sync = body
+            .find("self.sync_visible_panes_if_changed(cx);")
+            .expect("first measurement must sync visible panes");
+        let early_return = body
+            .find("if buf.negotiated_cols == cols && buf.negotiated_rows == rows {")
+            .expect("negotiated-size early return");
+        assert!(
+            sync < early_return,
+            "sync must not be skipped by the early return"
+        );
+        assert!(body.contains("let first_viewport = self.last_viewport_size.is_none();"));
+
+        let vis = src
+            .find("pub(crate) fn sync_visible_panes_if_changed(")
+            .expect("sync_visible_panes_if_changed must exist");
+        assert!(
+            src[vis..].contains("if self.last_viewport_size.is_some() {"),
+            "visible panes stay gated on a known viewport"
+        );
     }
 }
