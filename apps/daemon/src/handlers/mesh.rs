@@ -680,7 +680,9 @@ impl TmatedEngine {
             events_pulled: sum.events_pulled,
             events_pushed: sum.events_pushed,
         };
-        if report.events_pulled > 0 {
+        // Deferred reports may be unblocked by pane/team mirrors that arrive outside the
+        // causal log (authoritative peer snapshots), so retry them on every sync cycle.
+        if report.events_pulled > 0 || self.has_deferred_team_reports() {
             self.reconcile_team_report_events();
         }
         if report.events_pulled > 0

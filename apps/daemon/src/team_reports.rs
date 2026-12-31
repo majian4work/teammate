@@ -8,14 +8,15 @@
 //! that owner hands it to the agent, through supported hook context or an explicit
 //! `TakeTeamReports` waiter, and then marks it delivered.
 
+use std::collections::BTreeMap;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
 
 use chrono::Utc;
 use tmate_domain::{
-    DispatchOrigin, MAX_DISPATCH_PAYLOAD_BYTES, PaneId, PaneRecord, Team, TeamId, TeamMessage,
-    TeamMessageAuthor, TeamPostIntent, TeamReportDelivery, new_id,
+    CausalEvent, DispatchOrigin, MAX_DISPATCH_PAYLOAD_BYTES, PaneId, PaneRecord, Team, TeamId,
+    TeamMessage, TeamMessageAuthor, TeamPostIntent, TeamReportDelivery, new_id,
 };
 use tmate_protocol::ClientResponse;
 use tokio::sync::Notify;
@@ -23,7 +24,7 @@ use tokio::sync::Notify;
 use crate::team::{member_matches_pane, parse_mentions_from_body_strict, resolve_mention_targets};
 use crate::{TmatedEngine, err_resp};
 
-pub(crate) const TEAM_REPORT_ENTITY: &str = "team_report";
+pub(crate) const TEAM_REPORT_ENTITY: &str = tmate_storage::TEAM_REPORT_ENTITY_TYPE;
 /// Upper bound for one `TakeTeamReports` wait.
 const MAX_TAKE_WAIT: Duration = Duration::from_secs(600);
 /// Per-report body cap inside hook context; the full text stays in Team history.
@@ -33,6 +34,13 @@ const TEAM_DECISION_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const DELIVERED_VIA_HOOK_CONTEXT: &str = "hook_context";
 const DELIVERED_VIA_INBOX: &str = "inbox";
 const DELIVERED_RETENTION_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+/// Replicated events waiting for their team/pane mirror or a retry after a storage error.
+const MAX_DEFERRED_EVENTS: usize = 4096;
+const RETRY_BASE: Duration = Duration::from_secs(1);
+const RETRY_MAX: Duration = Duration::from_secs(60);
+/// How long the sender's owner waits for one Mesh pull when a reply's source message has not
+/// replicated yet (e.g. a cross-machine dispatch arrived before its Team message).
+const SOURCE_MESSAGE_SYNC_WAIT: Duration = Duration::from_secs(5);
 
 #[derive(Default)]
 pub(crate) struct TeamReportRuntime {
@@ -40,9 +48,37 @@ pub(crate) struct TeamReportRuntime {
     notify: Notify,
     /// Serializes take/mark-delivered so hook context and waiters never deliver twice.
     take_lock: Mutex<()>,
-    /// Highest `causal_events.rowid` already materialized (0 = full rescan on start).
-    causal_cursor: Mutex<i64>,
+    reconcile: Mutex<ReconcileState>,
+    /// A backoff retry is scheduled after a transient storage error.
+    retry_scheduled: AtomicBool,
+    retry_attempt: AtomicU32,
     sync_kick_in_flight: AtomicBool,
+}
+
+/// Progress of materializing `"team_report"` causal events.
+///
+/// The cursor only covers events that were applied or permanently rejected; events whose
+/// team/pane mirror has not arrived yet, or whose write failed, stay in `deferred` and are
+/// retried on the next Mesh apply / sync cycle (missing data) or by a backoff timer (storage
+/// error) without blocking later events. A restart rescans everything (idempotent merges).
+#[derive(Default)]
+struct ReconcileState {
+    cursor: i64,
+    deferred: BTreeMap<i64, CausalEvent>,
+    /// Deferred set overflowed: the next pass rescans from the start instead.
+    rescan: bool,
+}
+
+/// Outcome of materializing one replicated report event.
+#[derive(Debug, PartialEq, Eq)]
+enum EventOutcome {
+    Applied,
+    /// Malformed, forged or stale: never retried.
+    Rejected,
+    /// Team or recipient pane mirror not present (yet).
+    MissingData,
+    /// Transient storage failure.
+    StorageError,
 }
 
 /// Explicit or verified reply correlation supplied by the sender.
@@ -152,12 +188,15 @@ impl TmatedEngine {
                 .map(|(_, pane)| pane)
                 .collect();
         } else {
-            match self.correlated_report_recipient(
-                &team,
-                sender_pane_id.as_deref(),
-                &mut reply_to_message_id,
-                &mut reply_to_dispatch_id,
-            ) {
+            match self
+                .correlated_report_recipient(
+                    &team,
+                    sender_pane_id.as_deref(),
+                    &mut reply_to_message_id,
+                    &mut reply_to_dispatch_id,
+                )
+                .await
+            {
                 Ok(Some(pane)) => recipients.push(pane),
                 Ok(None) => {}
                 Err(resp) => return *resp,
@@ -193,27 +232,13 @@ impl TmatedEngine {
             reply_to_dispatch_id,
             extra: Default::default(),
         };
-        if let Err(e) = self.store.upsert_team_message(&msg) {
+        let deliveries: Vec<TeamReportDelivery> = recipients
+            .iter()
+            .map(|pane| self.delivery_for(&msg, pane))
+            .collect();
+        // Message, deliveries and their replication events commit together or not at all.
+        if let Err(e) = self.commit_team_report(Some(&msg), &deliveries, false) {
             return err_resp("send_team_message", e);
-        }
-        self.replicate_team_message(&msg);
-
-        for pane in &recipients {
-            let delivery = TeamReportDelivery {
-                message_id: msg.id.clone(),
-                team_id: team_id.clone(),
-                recipient_pane_id: pane.id.clone(),
-                recipient_server_id: self.resolve_owner_node_id(&pane.server_id),
-                author: msg.author.clone(),
-                body: msg.body.clone(),
-                reply_to_message_id: msg.reply_to_message_id.clone(),
-                reply_to_dispatch_id: msg.reply_to_dispatch_id.clone(),
-                created_at_ms: now,
-                delivered_at_ms: None,
-                delivered_via: None,
-                extra: Default::default(),
-            };
-            self.record_team_report(&delivery);
         }
 
         if intent == TeamPostIntent::Decision {
@@ -221,6 +246,23 @@ impl TmatedEngine {
         }
 
         ClientResponse::TeamMessage(Box::new(msg))
+    }
+
+    fn delivery_for(&self, msg: &TeamMessage, pane: &PaneRecord) -> TeamReportDelivery {
+        TeamReportDelivery {
+            message_id: msg.id.clone(),
+            team_id: msg.team_id.clone(),
+            recipient_pane_id: pane.id.clone(),
+            recipient_server_id: self.resolve_owner_node_id(&pane.server_id),
+            author: msg.author.clone(),
+            body: msg.body.clone(),
+            reply_to_message_id: msg.reply_to_message_id.clone(),
+            reply_to_dispatch_id: msg.reply_to_dispatch_id.clone(),
+            created_at_ms: msg.created_at_ms,
+            delivered_at_ms: None,
+            delivered_via: None,
+            extra: Default::default(),
+        }
     }
 
     /// Ask the user through the existing Needs You approval card, then return the answer to
@@ -247,71 +289,94 @@ impl TmatedEngine {
                     TEAM_DECISION_TIMEOUT,
                 )
                 .await;
-            engine.record_team_decision_answer(&team_id, &question_id, asker_pane, answer);
+            // The answer message keeps one ID across retries so a late success never duplicates.
+            let answer_id = new_id("tmsg");
+            let mut delay = RETRY_BASE;
+            for attempt in 1..=20u32 {
+                match engine.record_team_decision_answer(
+                    &team_id,
+                    &question_id,
+                    &answer_id,
+                    asker_pane.clone(),
+                    &answer,
+                ) {
+                    Ok(()) => return,
+                    Err(e) => tracing::warn!(
+                        error = %e,
+                        question = %question_id,
+                        attempt,
+                        "recording team decision answer failed; retrying"
+                    ),
+                }
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(RETRY_MAX);
+            }
+            tracing::error!(question = %question_id, "gave up recording team decision answer");
         });
     }
 
+    /// Persist the user's answer to a decision request as a System report to the asking pane.
+    /// Returns an error (and writes nothing) when storage fails so the caller can retry.
     pub(crate) fn record_team_decision_answer(
         &self,
         team_id: &str,
         question_id: &str,
+        answer_id: &str,
         asker_pane: Option<String>,
-        answer: Result<bool, String>,
-    ) {
-        let verdict = match &answer {
+        answer: &Result<bool, String>,
+    ) -> Result<(), String> {
+        let verdict = match answer {
             Ok(true) => "APPROVED by the user".to_string(),
             Ok(false) => "REJECTED by the user".to_string(),
             Err(e) => format!("NOT ANSWERED ({e}); do not assume approval"),
         };
         let body = format!("Decision request {question_id}: {verdict}.");
-        let Some(team) = self.store.get_team(team_id).ok().flatten() else {
-            return;
+        let team = match self.store.get_team(team_id) {
+            Ok(Some(team)) => team,
+            Ok(None) => return Ok(()),
+            Err(e) => return Err(e.to_string()),
         };
-        let recipient = asker_pane
-            .and_then(|pid| self.store.get_pane(&pid).ok().flatten())
-            .filter(|p| find_member_for_pane(&team, p));
-        let now = Utc::now().timestamp_millis();
+        if self
+            .store
+            .get_team_message(answer_id)
+            .map_err(|e| e.to_string())?
+            .is_some()
+        {
+            return Ok(());
+        }
+        let recipient = match asker_pane {
+            Some(pid) => self.store.get_pane(&pid).map_err(|e| e.to_string())?,
+            None => None,
+        }
+        .filter(|p| find_member_for_pane(&team, p));
         let msg = TeamMessage {
-            id: new_id("tmsg"),
+            id: answer_id.to_string(),
             team_id: team_id.to_string(),
             author: TeamMessageAuthor::System,
-            body: body.clone(),
+            body,
             mentions: Vec::new(),
             dispatches: Vec::new(),
             reply_to_message_id: Some(question_id.to_string()),
             hop_depth: 0,
-            created_at_ms: now,
+            created_at_ms: Utc::now().timestamp_millis(),
             intent: Some(TeamPostIntent::Report),
             report_recipients: recipient.iter().map(|p| p.id.clone()).collect(),
             reply_to_dispatch_id: None,
             extra: Default::default(),
         };
-        if self.store.upsert_team_message(&msg).is_err() {
-            return;
-        }
-        self.replicate_team_message(&msg);
-        if let Some(pane) = recipient {
-            self.record_team_report(&TeamReportDelivery {
-                message_id: msg.id.clone(),
-                team_id: team_id.to_string(),
-                recipient_pane_id: pane.id.clone(),
-                recipient_server_id: self.resolve_owner_node_id(&pane.server_id),
-                author: TeamMessageAuthor::System,
-                body,
-                reply_to_message_id: Some(question_id.to_string()),
-                reply_to_dispatch_id: None,
-                created_at_ms: now,
-                delivered_at_ms: None,
-                delivered_via: None,
-                extra: Default::default(),
-            });
-        }
+        let deliveries: Vec<TeamReportDelivery> = recipient
+            .iter()
+            .map(|pane| self.delivery_for(&msg, pane))
+            .collect();
+        self.commit_team_report(Some(&msg), &deliveries, false)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
     }
 
     /// Resolve the single recipient of an unaddressed report from explicit reply IDs or the
     /// dispatch the sender pane is currently processing. Never guesses a lead or the most
     /// recent sender: without verifiable correlation the report stays chat-only.
-    fn correlated_report_recipient(
+    async fn correlated_report_recipient(
         &self,
         team: &Team,
         sender_pane_id: Option<&str>,
@@ -350,10 +415,8 @@ impl TmatedEngine {
                     message_id,
                 } if team_id == &team.id => {
                     reply_to_message_id.get_or_insert_with(|| message_id.clone());
-                    self.store
-                        .get_team_message(message_id)
-                        .ok()
-                        .flatten()
+                    self.team_message_after_sync(message_id)
+                        .await
                         .and_then(|m| member_author_pane(&m.author))
                 }
                 DispatchOrigin::Mcp { caller_pane_id } => Some(caller_pane_id.clone()),
@@ -364,10 +427,8 @@ impl TmatedEngine {
 
         if let Some(message_id) = reply_to_message_id.as_deref() {
             let Some(parent) = self
-                .store
-                .get_team_message(message_id)
-                .ok()
-                .flatten()
+                .team_message_after_sync(message_id)
+                .await
                 .filter(|m| m.team_id == team.id)
             else {
                 return Err(Box::new(error(
@@ -381,31 +442,43 @@ impl TmatedEngine {
         Ok(None)
     }
 
-    /// Persist and replicate one delivery created on this node, then wake local waiters or
-    /// nudge Mesh sync toward a remote owner.
-    fn record_team_report(&self, delivery: &TeamReportDelivery) {
-        match self.store.merge_team_report(delivery, false) {
-            Ok(Some(stored)) => {
-                self.append_team_report_event(&stored);
-                self.announce_team_report(&stored);
-                if stored.recipient_server_id != self.node_id {
-                    self.kick_mesh_sync();
-                }
-            }
-            Ok(None) => {}
-            Err(e) => tracing::warn!(error = %e, key = %delivery.key(), "persist team report"),
+    /// A Team message from another owner may still be in flight (e.g. a cross-machine
+    /// dispatch is forwarded immediately, its source message replicates on the next Mesh
+    /// pull). Pull once before concluding the message is unknown.
+    async fn team_message_after_sync(&self, message_id: &str) -> Option<TeamMessage> {
+        if let Ok(Some(m)) = self.store.get_team_message(message_id) {
+            return Some(m);
         }
+        let _ = tokio::time::timeout(SOURCE_MESSAGE_SYNC_WAIT, self.sync_mesh_background()).await;
+        self.store.get_team_message(message_id).ok().flatten()
     }
 
-    fn append_team_report_event(&self, delivery: &TeamReportDelivery) {
-        if let Ok(json) = serde_json::to_string(delivery) {
-            let _ = self.store.append_local_causal_event(
-                &self.node_id,
-                TEAM_REPORT_ENTITY,
-                &delivery.key(),
-                &json,
-            );
+    /// Atomically persist a local report change with its replication events, then notify.
+    /// Nothing is announced unless the whole change is durable.
+    fn commit_team_report(
+        &self,
+        message: Option<&TeamMessage>,
+        deliveries: &[TeamReportDelivery],
+        accept_delivered: bool,
+    ) -> Result<Vec<TeamReportDelivery>, tmate_storage::StorageError> {
+        let stored = self.store.commit_local_team_report(
+            &self.node_id,
+            message,
+            deliveries,
+            accept_delivered,
+        )?;
+        if let Some(msg) = message {
+            self.emit_team_message_created(msg);
         }
+        let mut remote = false;
+        for d in &stored {
+            self.announce_team_report(d);
+            remote |= d.recipient_server_id != self.node_id;
+        }
+        if remote {
+            self.kick_mesh_sync();
+        }
+        Ok(stored)
     }
 
     fn announce_team_report(&self, delivery: &TeamReportDelivery) {
@@ -476,22 +549,26 @@ impl TmatedEngine {
             .take_lock
             .lock()
             .expect("team report take lock");
-        let pending: Vec<TeamReportDelivery> = self
-            .store
-            .list_team_reports()
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|d| d.recipient_pane_id == pane_id && d.is_pending())
-            .collect();
+        let pending: Vec<TeamReportDelivery> = match self.store.list_team_reports() {
+            Ok(all) => all
+                .into_iter()
+                .filter(|d| d.recipient_pane_id == pane_id && d.is_pending())
+                .collect(),
+            Err(e) => {
+                tracing::warn!(error = %e, pane = %pane_id, "list team reports for take");
+                return Vec::new();
+            }
+        };
         let now = Utc::now().timestamp_millis();
         let mut taken = Vec::with_capacity(pending.len());
+        // One transaction per report: a failed write leaves that report pending (never handed
+        // out without a durable, replicable delivered state) and does not block the others.
         for mut d in pending {
             d.delivered_at_ms = Some(now);
             d.delivered_via = Some(via.to_string());
-            if let Ok(Some(stored)) = self.store.merge_team_report(&d, true) {
-                self.append_team_report_event(&stored);
-                self.announce_team_report(&stored);
-                taken.push(stored);
+            match self.commit_team_report(None, std::slice::from_ref(&d), true) {
+                Ok(stored) => taken.extend(stored),
+                Err(e) => tracing::warn!(error = %e, key = %d.key(), "mark team report delivered"),
             }
         }
         taken
@@ -561,102 +638,228 @@ impl TmatedEngine {
         }
     }
 
-    /// Materialize replicated `"team_report"` causal events received from peers.
+    /// Materialize `"team_report"` causal events (replicated from peers, and this node's own
+    /// events as a safety net for records written by an earlier build).
     ///
     /// Pending records are accepted only from the node that authored them, and the
-    /// delivered transition only from the recipient pane's owner. Runs on start (full scan,
-    /// which also picks up events stored while this node ran a pre-report build) and after
-    /// every inbound Mesh apply.
+    /// delivered transition only from the recipient pane's owner. Runs on start (full scan),
+    /// after every inbound Mesh apply, after Mesh pulls, and while deferred events wait.
     pub(crate) fn reconcile_team_report_events(&self) {
-        let mut cursor = self
+        let mut state = self
             .team_reports
-            .causal_cursor
+            .reconcile
             .lock()
-            .expect("team report cursor lock");
-        let Ok(events) = self
+            .expect("team report reconcile lock");
+        if std::mem::take(&mut state.rescan) {
+            state.cursor = 0;
+            state.deferred.clear();
+        }
+        let fresh = match self
             .store
-            .list_causal_events_of_type_after(TEAM_REPORT_ENTITY, *cursor)
-        else {
-            return;
+            .list_causal_events_of_type_after(TEAM_REPORT_ENTITY, state.cursor)
+        {
+            Ok(events) => events,
+            Err(e) => {
+                drop(state);
+                tracing::warn!(error = %e, "list team report events");
+                self.schedule_team_report_retry();
+                return;
+            }
         };
-        for (rowid, ev) in events {
-            *cursor = (*cursor).max(rowid);
-            if ev.origin_node_id == self.node_id {
-                continue;
+        let mut work: Vec<(i64, CausalEvent)> =
+            std::mem::take(&mut state.deferred).into_iter().collect();
+        for (rowid, ev) in fresh {
+            state.cursor = state.cursor.max(rowid);
+            work.push((rowid, ev));
+        }
+        let horizon = Utc::now().timestamp_millis() - DELIVERED_RETENTION_MS;
+        let mut storage_failed = false;
+        for (rowid, ev) in work {
+            match self.apply_team_report_event(&ev, horizon) {
+                EventOutcome::Applied | EventOutcome::Rejected => {}
+                outcome @ (EventOutcome::MissingData | EventOutcome::StorageError) => {
+                    storage_failed |= outcome == EventOutcome::StorageError;
+                    let too_old = ev.hlc.wall_ms < horizon;
+                    if outcome == EventOutcome::MissingData && too_old {
+                        continue;
+                    }
+                    if state.deferred.len() >= MAX_DEFERRED_EVENTS {
+                        state.rescan = true;
+                    } else {
+                        state.deferred.insert(rowid, ev);
+                    }
+                }
             }
-            let Ok(delivery) = serde_json::from_str::<TeamReportDelivery>(&ev.payload_json) else {
-                continue;
-            };
-            if delivery.key() != ev.entity_id {
-                continue;
+        }
+        drop(state);
+        if storage_failed {
+            self.schedule_team_report_retry();
+        } else {
+            self.team_reports.retry_attempt.store(0, Ordering::SeqCst);
+        }
+    }
+
+    /// Whether replicated events are waiting for missing data or a storage retry.
+    pub(crate) fn has_deferred_team_reports(&self) -> bool {
+        let state = self
+            .team_reports
+            .reconcile
+            .lock()
+            .expect("team report reconcile lock");
+        !state.deferred.is_empty() || state.rescan
+    }
+
+    fn apply_team_report_event(&self, ev: &CausalEvent, horizon_ms: i64) -> EventOutcome {
+        let Ok(delivery) = serde_json::from_str::<TeamReportDelivery>(&ev.payload_json) else {
+            return EventOutcome::Rejected;
+        };
+        if delivery.key() != ev.entity_id {
+            return EventOutcome::Rejected;
+        }
+        let origin = ev.origin_node_id.as_str();
+        let accept_delivered = delivery.delivered_at_ms.is_some();
+        if accept_delivered {
+            if self.resolve_owner_node_id(&delivery.recipient_server_id) != origin {
+                return EventOutcome::Rejected;
             }
-            let accept_delivered = delivery.delivered_at_ms.is_some()
-                && self.resolve_owner_node_id(&delivery.recipient_server_id) == ev.origin_node_id;
-            if delivery.delivered_at_ms.is_some() && !accept_delivered {
-                continue;
+        } else {
+            // Never resurrect a pending copy of a report old enough to have been pruned.
+            if delivery.created_at_ms < horizon_ms {
+                return EventOutcome::Rejected;
             }
-            if !accept_delivered
-                && !self.report_author_matches_origin(&delivery, &ev.origin_node_id)
-            {
-                tracing::warn!(
-                    key = %delivery.key(),
-                    origin = %ev.origin_node_id,
-                    "ignored team report whose author does not match its origin node"
-                );
-                continue;
+            match self.pending_report_origin_check(&delivery, origin) {
+                EventOutcome::Applied => {}
+                other => return other,
             }
-            if let Ok(Some(stored)) = self.store.merge_team_report(&delivery, accept_delivered) {
+        }
+        match self.store.merge_team_report(&delivery, accept_delivered) {
+            Ok(Some(stored)) => {
                 self.announce_team_report(&stored);
+                EventOutcome::Applied
+            }
+            Ok(None) => EventOutcome::Applied,
+            Err(e) => {
+                tracing::warn!(error = %e, key = %delivery.key(), "materialize team report");
+                EventOutcome::StorageError
             }
         }
     }
 
-    fn report_author_matches_origin(&self, d: &TeamReportDelivery, origin: &str) -> bool {
-        let Some(team) = self.store.get_team(&d.team_id).ok().flatten() else {
-            return false;
+    /// A pending report must address a current member pane and come from its author's node.
+    fn pending_report_origin_check(&self, d: &TeamReportDelivery, origin: &str) -> EventOutcome {
+        if let TeamMessageAuthor::Member { server_id, .. } = &d.author
+            && self.resolve_owner_node_id(server_id) != origin
+        {
+            tracing::warn!(
+                key = %d.key(),
+                origin = %origin,
+                "ignored team report whose author does not match its origin node"
+            );
+            return EventOutcome::Rejected;
+        }
+        let team = match self.store.get_team(&d.team_id) {
+            Ok(Some(team)) => team,
+            Ok(None) => return EventOutcome::MissingData,
+            Err(_) => return EventOutcome::StorageError,
         };
-        let recipient_is_member = self
-            .store
-            .get_pane(&d.recipient_pane_id)
-            .ok()
-            .flatten()
-            .is_some_and(|p| find_member_for_pane(&team, &p));
-        let author_ok = match &d.author {
-            TeamMessageAuthor::Member { server_id, .. } => {
-                self.resolve_owner_node_id(server_id) == origin
+        let pane = match self.store.get_pane(&d.recipient_pane_id) {
+            Ok(Some(pane)) => pane,
+            // This owner is authoritative for its own panes: absent means closed.
+            Ok(None) if self.resolve_owner_node_id(&d.recipient_server_id) == self.node_id => {
+                return EventOutcome::Rejected;
             }
-            TeamMessageAuthor::User | TeamMessageAuthor::System => true,
+            Ok(None) => return EventOutcome::MissingData,
+            Err(_) => return EventOutcome::StorageError,
         };
-        recipient_is_member && author_ok
+        if find_member_for_pane(&team, &pane) {
+            EventOutcome::Applied
+        } else {
+            // The team update that adds this member may still be in flight.
+            EventOutcome::MissingData
+        }
+    }
+
+    /// Retry deferred events after a transient storage error with exponential backoff.
+    fn schedule_team_report_retry(&self) {
+        if self
+            .team_reports
+            .retry_scheduled
+            .swap(true, Ordering::SeqCst)
+        {
+            return;
+        }
+        let (Some(engine), Ok(handle)) = (
+            self.self_weak.get().and_then(|w| w.upgrade()),
+            tokio::runtime::Handle::try_current(),
+        ) else {
+            self.team_reports
+                .retry_scheduled
+                .store(false, Ordering::SeqCst);
+            return;
+        };
+        let attempt = self
+            .team_reports
+            .retry_attempt
+            .fetch_add(1, Ordering::SeqCst);
+        let delay = RETRY_BASE
+            .saturating_mul(1u32 << attempt.min(6))
+            .min(RETRY_MAX);
+        handle.spawn(async move {
+            tokio::time::sleep(delay).await;
+            engine
+                .team_reports
+                .retry_scheduled
+                .store(false, Ordering::SeqCst);
+            engine.reconcile_team_report_events();
+        });
     }
 
     /// Startup maintenance: full causal rescan and retention pruning.
+    ///
+    /// Pruning never guesses: if panes cannot be listed nothing is pruned for being "gone",
+    /// and only this node's own panes count as closed when absent (a missing remote mirror is
+    /// not evidence of deletion).
     pub(crate) fn init_team_reports(&self) {
-        *self
-            .team_reports
-            .causal_cursor
-            .lock()
-            .expect("team report cursor lock") = 0;
+        {
+            let mut state = self
+                .team_reports
+                .reconcile
+                .lock()
+                .expect("team report reconcile lock");
+            *state = ReconcileState::default();
+        }
         self.reconcile_team_report_events();
-        let known: std::collections::HashSet<String> = self
-            .store
-            .list_panes()
-            .unwrap_or_default()
-            .into_iter()
-            .map(|p| p.id)
-            .collect();
-        let gone: std::collections::HashSet<String> = self
-            .store
-            .list_team_reports()
-            .unwrap_or_default()
-            .into_iter()
-            .map(|d| d.recipient_pane_id)
-            .filter(|pid| !known.contains(pid))
-            .collect();
-        let _ = self.store.prune_team_reports(
+        let reports = match self.store.list_team_reports() {
+            Ok(reports) => reports,
+            Err(e) => {
+                tracing::warn!(error = %e, "list team reports; skipping prune");
+                return;
+            }
+        };
+        let gone: std::collections::HashSet<String> = match self.store.list_panes() {
+            Ok(panes) => {
+                let known: std::collections::HashSet<String> =
+                    panes.into_iter().map(|p| p.id).collect();
+                reports
+                    .into_iter()
+                    .filter(|d| {
+                        self.resolve_owner_node_id(&d.recipient_server_id) == self.node_id
+                            && !known.contains(&d.recipient_pane_id)
+                    })
+                    .map(|d| d.recipient_pane_id)
+                    .collect()
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "list panes; skipping closed-pane report prune");
+                Default::default()
+            }
+        };
+        if let Err(e) = self.store.prune_team_reports(
             Utc::now().timestamp_millis() - DELIVERED_RETENTION_MS,
             &gone,
-        );
+        ) {
+            tracing::warn!(error = %e, "prune team reports");
+        }
     }
 }
 
@@ -791,7 +994,7 @@ mod tests {
                 label: "peer".into(),
             },
             body: "done".into(),
-            created_at_ms: 1_000,
+            created_at_ms: Utc::now().timestamp_millis(),
             delivered_at_ms: delivered,
             ..Default::default()
         };
@@ -968,5 +1171,380 @@ mod tests {
                 .all(|d| d.recipient_pane_id == lead.id),
             "never guesses a recipient for user-originated work"
         );
+    }
+
+    /// Second connection to the engine's SQLite file for fault injection (triggers / renames).
+    fn sqlite(dir: &tempfile::TempDir) -> rusqlite::Connection {
+        rusqlite::Connection::open(dir.path().join("tmated.db")).expect("open sqlite")
+    }
+
+    const FAIL_REPORT_EVENTS: &str =
+        "CREATE TRIGGER fail_report_events BEFORE INSERT ON causal_events
+         WHEN NEW.entity_type = 'team_report' BEGIN SELECT RAISE(ABORT, 'injected'); END;";
+    const FAIL_REPORT_ROWS: &str = "CREATE TRIGGER fail_report_rows BEFORE INSERT ON meta
+         WHEN NEW.key LIKE 'team_report:%' BEGIN SELECT RAISE(ABORT, 'injected'); END;";
+
+    /// Three local member panes (`alpha` lead, `beta`, `gamma`) in team `team-f`.
+    async fn fault_fixture() -> (
+        tempfile::TempDir,
+        std::sync::Arc<TmatedEngine>,
+        [PaneRecord; 3],
+    ) {
+        let (dir, engine) = engine().await;
+        let panes = [
+            pane("pane-alpha", "local"),
+            pane("pane-beta", "local"),
+            pane("pane-gamma", "local"),
+        ];
+        let mut members = Vec::new();
+        for (p, alias) in panes.iter().zip(["alpha", "beta", "gamma"]) {
+            engine.store.upsert_pane(p).unwrap();
+            members.push(TeamMember {
+                server_id: p.server_id.clone(),
+                workspace_id: p.workspace_id.clone(),
+                pane_id: Some(p.id.clone()),
+                alias: alias.into(),
+                ..Default::default()
+            });
+        }
+        engine
+            .store
+            .upsert_team(&Team {
+                id: "team-f".into(),
+                name: "f".into(),
+                members,
+                ..Default::default()
+            })
+            .unwrap();
+        (dir, engine, panes)
+    }
+
+    fn member_author(engine: &TmatedEngine, p: &PaneRecord) -> TeamMessageAuthor {
+        TeamMessageAuthor::Member {
+            server_id: engine.node_id.clone(),
+            pane_id: p.id.clone(),
+            label: p.id.clone(),
+        }
+    }
+
+    async fn post_report(
+        engine: &TmatedEngine,
+        author: TeamMessageAuthor,
+        body: &str,
+    ) -> ClientResponse {
+        engine
+            .handle_send_team_report(
+                "team-f".into(),
+                body.into(),
+                Some(author),
+                ReportCorrelation::default(),
+                1,
+                TeamPostIntent::Report,
+                None,
+            )
+            .await
+    }
+
+    fn report_events(engine: &TmatedEngine) -> Vec<CausalEvent> {
+        engine
+            .store
+            .list_causal_events_of_type_after(TEAM_REPORT_ENTITY, 0)
+            .unwrap()
+            .into_iter()
+            .map(|(_, ev)| ev)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn failed_report_commit_reports_an_error_and_leaves_no_partial_state() {
+        let (dir, engine, [alpha, beta, gamma]) = fault_fixture().await;
+        let db = sqlite(&dir);
+        db.execute_batch(FAIL_REPORT_EVENTS).unwrap();
+
+        // Two recipients; the replication event of a delivery fails -> nothing is committed.
+        let resp = post_report(&engine, member_author(&engine, &alpha), "@beta @gamma 完成").await;
+        assert!(
+            matches!(resp, ClientResponse::Error { .. }),
+            "a failed write must not report success: {resp:?}"
+        );
+        assert!(engine.store.list_team_reports().unwrap().is_empty());
+        assert!(
+            engine
+                .store
+                .list_team_messages("team-f", 10, None)
+                .unwrap()
+                .is_empty(),
+            "chat history must not show a report whose delivery was not recorded"
+        );
+        assert!(
+            engine
+                .store
+                .list_causal_events_of_type_after("team_message", 0)
+                .unwrap()
+                .is_empty()
+        );
+
+        db.execute_batch("DROP TRIGGER fail_report_events;")
+            .unwrap();
+        let ClientResponse::TeamMessage(msg) =
+            post_report(&engine, member_author(&engine, &alpha), "@beta @gamma 完成").await
+        else {
+            panic!("report rejected after recovery")
+        };
+        assert_eq!(msg.report_recipients.len(), 2);
+        let pending = engine.store.list_team_reports().unwrap();
+        assert_eq!(pending.len(), 2);
+        assert_eq!(
+            report_events(&engine).len(),
+            2,
+            "one replication event per recipient"
+        );
+
+        // Marking delivered is atomic with its confirmation event: a failure keeps the report
+        // pending and does not hand it out; other recipients are unaffected.
+        db.execute_batch(FAIL_REPORT_EVENTS).unwrap();
+        assert!(
+            engine
+                .take_team_reports(&beta.id, DELIVERED_VIA_INBOX)
+                .is_empty()
+        );
+        assert!(
+            engine
+                .store
+                .list_team_reports()
+                .unwrap()
+                .iter()
+                .all(|d| d.is_pending())
+        );
+        db.execute_batch("DROP TRIGGER fail_report_events;")
+            .unwrap();
+        let taken = engine.take_team_reports(&beta.id, DELIVERED_VIA_INBOX);
+        assert_eq!(taken.len(), 1);
+        assert_eq!(taken[0].message_id, msg.id);
+        let delivered_events = report_events(&engine)
+            .into_iter()
+            .filter(|ev| ev.payload_json.contains("delivered_at_ms\":"))
+            .filter(|ev| {
+                serde_json::from_str::<TeamReportDelivery>(&ev.payload_json)
+                    .unwrap()
+                    .delivered_at_ms
+                    .is_some()
+            })
+            .count();
+        assert_eq!(delivered_events, 1, "delivered state must replicate");
+        assert_eq!(
+            engine
+                .take_team_reports(&gamma.id, DELIVERED_VIA_INBOX)
+                .len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn decision_answer_is_retryable_and_idempotent() {
+        let (dir, engine, [alpha, ..]) = fault_fixture().await;
+        let db = sqlite(&dir);
+        db.execute_batch(FAIL_REPORT_ROWS).unwrap();
+        let answer = Ok(true);
+        assert!(
+            engine
+                .record_team_decision_answer(
+                    "team-f",
+                    "tmsg-q",
+                    "tmsg-answer",
+                    Some(alpha.id.clone()),
+                    &answer
+                )
+                .is_err()
+        );
+        assert!(
+            engine
+                .store
+                .get_team_message("tmsg-answer")
+                .unwrap()
+                .is_none()
+        );
+        db.execute_batch("DROP TRIGGER fail_report_rows;").unwrap();
+        for _ in 0..2 {
+            engine
+                .record_team_decision_answer(
+                    "team-f",
+                    "tmsg-q",
+                    "tmsg-answer",
+                    Some(alpha.id.clone()),
+                    &answer,
+                )
+                .unwrap();
+        }
+        let reports = engine.store.list_team_reports().unwrap();
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].recipient_pane_id, alpha.id);
+        assert!(reports[0].body.contains("APPROVED"));
+        assert_eq!(report_events(&engine).len(), 1);
+    }
+
+    fn peer_report(
+        mid: &str,
+        team: &str,
+        recipient: &PaneRecord,
+        node: &str,
+    ) -> TeamReportDelivery {
+        TeamReportDelivery {
+            message_id: mid.into(),
+            team_id: team.into(),
+            recipient_pane_id: recipient.id.clone(),
+            recipient_server_id: node.into(),
+            author: TeamMessageAuthor::Member {
+                server_id: "node-peer".into(),
+                pane_id: "pane-peer".into(),
+                label: "peer".into(),
+            },
+            body: mid.into(),
+            created_at_ms: Utc::now().timestamp_millis(),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn early_or_failed_replicated_reports_are_retried_without_blocking_others() {
+        let (dir, engine, [alpha, beta, _]) = fault_fixture().await;
+        let node = engine.node_id.clone();
+        engine
+            .store
+            .upsert_pane(&pane("pane-peer", "node-peer"))
+            .unwrap();
+        // Batch 1 (out of order): a report for a team that has not replicated yet, followed by
+        // one for a known team. The early one must not block the other.
+        let early = peer_report("tmsg-early", "team-late", &alpha, &node);
+        let ready = peer_report("tmsg-ready", "team-f", &beta, &node);
+        let mut team = engine.store.get_team("team-f").unwrap().unwrap();
+        team.members.push(TeamMember {
+            server_id: "node-peer".into(),
+            workspace_id: "ws-pane-peer".into(),
+            pane_id: Some("pane-peer".into()),
+            alias: "peer".into(),
+            ..Default::default()
+        });
+        engine.store.upsert_team(&team).unwrap();
+        for (seq, d) in [(1, &early), (2, &ready)] {
+            engine
+                .store
+                .apply_remote_causal_event(&remote_event("node-peer", seq, d))
+                .unwrap();
+        }
+        engine.reconcile_team_report_events();
+        let ids: Vec<String> = engine
+            .store
+            .list_team_reports()
+            .unwrap()
+            .into_iter()
+            .map(|d| d.message_id)
+            .collect();
+        assert_eq!(ids, vec!["tmsg-ready".to_string()]);
+        assert!(engine.has_deferred_team_reports());
+
+        // Batch 2: the team arrives later; the deferred report is materialized exactly once.
+        let mut late = team.clone();
+        late.id = "team-late".into();
+        engine.store.upsert_team(&late).unwrap();
+        engine.reconcile_team_report_events();
+        engine.reconcile_team_report_events();
+        assert_eq!(engine.store.list_team_reports().unwrap().len(), 2);
+        assert!(!engine.has_deferred_team_reports());
+
+        // A transient write failure defers the event; the backoff timer retries it without
+        // another Mesh apply or any caller polling.
+        let db = sqlite(&dir);
+        db.execute_batch(FAIL_REPORT_ROWS).unwrap();
+        let flaky = peer_report("tmsg-flaky", "team-f", &alpha, &node);
+        engine
+            .store
+            .apply_remote_causal_event(&remote_event("node-peer", 3, &flaky))
+            .unwrap();
+        // A duplicate of an already materialized event is a no-op.
+        engine
+            .store
+            .apply_remote_causal_event(&remote_event("node-peer", 4, &ready))
+            .unwrap();
+        engine.reconcile_team_report_events();
+        assert_eq!(engine.store.list_team_reports().unwrap().len(), 2);
+        assert!(engine.has_deferred_team_reports());
+        db.execute_batch("DROP TRIGGER fail_report_rows;").unwrap();
+        for _ in 0..40 {
+            if !engine.has_deferred_team_reports() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let all = engine.store.list_team_reports().unwrap();
+        assert_eq!(
+            all.len(),
+            3,
+            "deferred report must be retried automatically"
+        );
+        assert_eq!(
+            all.iter().filter(|d| d.message_id == "tmsg-ready").count(),
+            1,
+            "duplicates never create a second record"
+        );
+        assert_eq!(
+            engine
+                .take_team_reports(&alpha.id, DELIVERED_VIA_INBOX)
+                .len(),
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn restart_restores_own_reports_and_prune_never_guesses() {
+        let (dir, engine, [alpha, beta, _]) = fault_fixture().await;
+        let ClientResponse::TeamMessage(msg) =
+            post_report(&engine, member_author(&engine, &alpha), "@beta 完成").await
+        else {
+            panic!("report rejected")
+        };
+        // Simulate a record lost by an earlier build after its event was written: the
+        // restart rescan includes this node's own events and restores it.
+        let db = sqlite(&dir);
+        db.execute("DELETE FROM meta WHERE key LIKE 'team_report:%'", [])
+            .unwrap();
+        engine.init_team_reports();
+        let restored = engine.store.list_team_reports().unwrap();
+        assert_eq!(restored.len(), 1);
+        assert_eq!(restored[0].message_id, msg.id);
+        assert!(restored[0].is_pending());
+
+        // A pending report for a remote pane whose mirror is missing here is kept: a missing
+        // mirror is not evidence of deletion.
+        let remote_target = pane("pane-remote", "node-peer");
+        let remote_pending = TeamReportDelivery {
+            recipient_pane_id: remote_target.id.clone(),
+            recipient_server_id: "node-peer".into(),
+            ..peer_report("tmsg-remote", "team-f", &remote_target, "node-peer")
+        };
+        engine
+            .store
+            .merge_team_report(&remote_pending, false)
+            .unwrap();
+
+        // If panes cannot be listed, nothing is pruned as "gone".
+        db.execute_batch("ALTER TABLE panes RENAME TO panes_hidden;")
+            .unwrap();
+        engine.init_team_reports();
+        db.execute_batch("ALTER TABLE panes_hidden RENAME TO panes;")
+            .unwrap();
+        assert_eq!(engine.store.list_team_reports().unwrap().len(), 2);
+
+        // A local pane that really closed (owner record gone) is pruned; the remote copy stays.
+        engine.store.delete_pane(&beta.id).unwrap();
+        engine.init_team_reports();
+        let left: Vec<String> = engine
+            .store
+            .list_team_reports()
+            .unwrap()
+            .into_iter()
+            .map(|d| d.message_id)
+            .collect();
+        assert_eq!(left, vec!["tmsg-remote".to_string()]);
     }
 }

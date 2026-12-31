@@ -16,6 +16,8 @@ pub const SCHEMA_VERSION: i64 = 1;
 
 /// `meta` key prefix of the durable Team report inbox (see [`Store::merge_team_report`]).
 const TEAM_REPORT_META_PREFIX: &str = "team_report:";
+/// Causal event `entity_type` that replicates Team report deliveries between owners.
+pub const TEAM_REPORT_ENTITY_TYPE: &str = "team_report";
 
 /// Authoritative Epoch 1 baseline `v1` table/column contract.
 /// Pre-v0.4.0 dev tables retired before the Epoch 1 baseline tag.
@@ -1657,6 +1659,22 @@ impl Store {
         payload_json: &str,
     ) -> Result<CausalEvent, StorageError> {
         let conn = self.conn.lock().expect("store mutex poisoned");
+        Self::append_local_causal_event_locked(
+            &conn,
+            origin_node_id,
+            entity_type,
+            entity_id,
+            payload_json,
+        )
+    }
+
+    fn append_local_causal_event_locked(
+        conn: &Connection,
+        origin_node_id: &str,
+        entity_type: &str,
+        entity_id: &str,
+        payload_json: &str,
+    ) -> Result<CausalEvent, StorageError> {
         let last_seq: i64 = conn.query_row(
             "SELECT COALESCE(MAX(origin_seq), 0) FROM causal_events WHERE origin_node_id = ?1",
             params![origin_node_id],
@@ -1960,8 +1978,16 @@ impl Store {
         delivery: &tmate_domain::TeamReportDelivery,
         accept_delivered: bool,
     ) -> Result<Option<tmate_domain::TeamReportDelivery>, StorageError> {
-        let key = format!("{TEAM_REPORT_META_PREFIX}{}", delivery.key());
         let conn = self.conn.lock().expect("store mutex poisoned");
+        Self::merge_team_report_locked(&conn, delivery, accept_delivered)
+    }
+
+    fn merge_team_report_locked(
+        conn: &Connection,
+        delivery: &tmate_domain::TeamReportDelivery,
+        accept_delivered: bool,
+    ) -> Result<Option<tmate_domain::TeamReportDelivery>, StorageError> {
+        let key = format!("{TEAM_REPORT_META_PREFIX}{}", delivery.key());
         let existing: Option<String> = conn
             .query_row(
                 "SELECT value FROM meta WHERE key = ?1",
@@ -1995,6 +2021,51 @@ impl Store {
             params![key, serde_json::to_string(&next)?],
         )?;
         Ok(Some(next))
+    }
+
+    /// Atomically commit a locally authored Team report change: the optional chat message
+    /// (row + `"team_message"` causal event) and every delivery merge together with its
+    /// `"team_report"` causal event. Either everything is durable and replicable, or nothing
+    /// is written. Returns the deliveries that actually changed.
+    pub fn commit_local_team_report(
+        &self,
+        origin_node_id: &str,
+        message: Option<&tmate_domain::TeamMessage>,
+        deliveries: &[tmate_domain::TeamReportDelivery],
+        accept_delivered: bool,
+    ) -> Result<Vec<tmate_domain::TeamReportDelivery>, StorageError> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction()?;
+        if let Some(msg) = message {
+            let json = serde_json::to_string(msg)?;
+            tx.execute(
+                "INSERT OR REPLACE INTO team_messages (id, team_id, created_at, payload_json)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![msg.id, msg.team_id, msg.created_at_ms, json],
+            )?;
+            Self::append_local_causal_event_locked(
+                &tx,
+                origin_node_id,
+                "team_message",
+                &msg.id,
+                &json,
+            )?;
+        }
+        let mut changed = Vec::with_capacity(deliveries.len());
+        for delivery in deliveries {
+            if let Some(stored) = Self::merge_team_report_locked(&tx, delivery, accept_delivered)? {
+                Self::append_local_causal_event_locked(
+                    &tx,
+                    origin_node_id,
+                    TEAM_REPORT_ENTITY_TYPE,
+                    &stored.key(),
+                    &serde_json::to_string(&stored)?,
+                )?;
+                changed.push(stored);
+            }
+        }
+        tx.commit()?;
+        Ok(changed)
     }
 
     pub fn list_team_reports(&self) -> Result<Vec<tmate_domain::TeamReportDelivery>, StorageError> {

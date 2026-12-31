@@ -695,6 +695,93 @@ async fn cross_machine_report_reaches_remote_owner_and_only_owner_marks_delivere
             .is_empty()
     );
 
+    // Real cross-machine explicit member dispatch: alpha (server-a) dispatches to beta
+    // (server-b); server-b owns and drives the dispatch. beta then reports WITHOUT a mention
+    // and without any manual sync: server-b correlates the report to its active dispatch,
+    // pulls the not-yet-replicated source message if needed, and returns it to alpha.
+    let task = client_a
+        .dispatch_team_message(
+            team.id.clone(),
+            "@beta sleep 30".into(),
+            author(&alpha, "alpha"),
+            None,
+            1,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        task.dispatches.len(),
+        1,
+        "explicit member dispatch still works"
+    );
+    let dispatch_id = task.dispatches[0].id.clone();
+    wait_until("server-b to drive the forwarded dispatch", || async {
+        client_b
+            .list_dispatches(None, None)
+            .await
+            .unwrap_or_default()
+            .iter()
+            .any(|d| {
+                d.id == dispatch_id
+                    && matches!(
+                        d.status,
+                        tmate_domain::DispatchStatus::Sent | tmate_domain::DispatchStatus::Running
+                    )
+            })
+    })
+    .await;
+    let source_was_replicated = client_b
+        .list_team_messages(team.id.clone(), Some(50), None)
+        .await
+        .unwrap_or_default()
+        .iter()
+        .any(|m| m.id == task.id);
+    eprintln!("source message already on server-b before the reply: {source_was_replicated}");
+    let alpha_before_reply = settled_terminal_bytes(&client_a, &alpha).await;
+    let reply = client_b
+        .post_team_report(
+            team.id.clone(),
+            "构建完成，无提及回报".into(),
+            author(&beta, "beta"),
+            None,
+            None,
+            2,
+            tmate_domain::TeamPostIntent::Report,
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply.report_recipients, vec![alpha.id.clone()]);
+    assert_eq!(
+        reply.reply_to_dispatch_id.as_deref(),
+        Some(dispatch_id.as_str())
+    );
+    assert_eq!(reply.reply_to_message_id.as_deref(), Some(task.id.as_str()));
+    assert!(reply.dispatches.is_empty());
+    wait_until("server-a to receive the unaddressed reply", || async {
+        let _ = client_b.sync_mesh_now().await;
+        client_a
+            .list_team_reports(None, Some(alpha.id.clone()), false)
+            .await
+            .unwrap_or_default()
+            .iter()
+            .any(|d| d.message_id == reply.id)
+    })
+    .await;
+    let taken = client_a
+        .take_team_reports(alpha.id.clone(), None)
+        .await
+        .unwrap();
+    assert_eq!(taken.len(), 1);
+    assert_eq!(
+        taken[0].reply_to_dispatch_id.as_deref(),
+        Some(dispatch_id.as_str())
+    );
+    assert_eq!(
+        alpha_before_reply,
+        terminal_bytes(&client_a, &alpha).await,
+        "the unaddressed reply wrote to the lead's PTY"
+    );
+
     client_a.shutdown_daemon().await.unwrap();
     client_b.shutdown_daemon().await.unwrap();
     let _ = task_a.await;

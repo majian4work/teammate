@@ -819,6 +819,10 @@ impl TmatedEngine {
                 self.store
                     .append_local_causal_event(&self.node_id, "team_message", &msg.id, &json);
         }
+        self.emit_team_message_created(msg);
+    }
+
+    pub(crate) fn emit_team_message_created(&self, msg: &TeamMessage) {
         self.emit_event(
             "team.message_created",
             &msg.id,
