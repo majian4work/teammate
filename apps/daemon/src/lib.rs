@@ -805,10 +805,29 @@ impl TmatedEngine {
                         .await
                 {
                     cursor = chunk.next_offset;
+                    // Remote pumps only run while the pane is viewed, so bytes written while it
+                    // was hidden were never announced. Publish the seeded end offset (no data)
+                    // so viewers detect the gap and run their lossless catch-up read, and
+                    // hidden subscribers get the usual "output available" mark, even when the
+                    // remote pane never prints again.
+                    if engine.active_l1_subscribers.load(Ordering::SeqCst) > 0 {
+                        let _ = engine.pane_output_tx.send(TerminalChunk {
+                            pane_id: pane_id.clone(),
+                            next_offset: cursor,
+                            data: Vec::new(),
+                            exited: false,
+                            exit_code: None,
+                            last_command_exit_code: None,
+                            total_history_lines: None,
+                            history_oldest_seq: None,
+                            history_generation: None,
+                        });
+                    }
                 }
             }
 
             let mut backoff_ms: u64 = 100;
+            let mut deregistered = false;
             let mut consecutive_unreachable: u32 = 0;
             let mut osc = agent_osc::Osc7501Scanner::default();
             let mut osc_socket: Option<String> = None;
@@ -830,6 +849,20 @@ impl TmatedEngine {
                 if is_remote
                     && (!has_subscribers || !engine.is_pane_viewed_by_any_subscriber(&pane_id))
                 {
+                    // Re-check under the pump-map lock: a viewer that re-shows the pane right
+                    // now publishes its visible set before `spawn_pane_output_pump` takes this
+                    // lock, so either we keep running or it finds no pump and starts a new one.
+                    let mut map = engine
+                        .pane_output_pumps
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if engine.active_l1_subscribers.load(Ordering::SeqCst) > 0
+                        && engine.is_pane_viewed_by_any_subscriber(&pane_id)
+                    {
+                        continue;
+                    }
+                    map.remove(&pane_id);
+                    deregistered = true;
                     break;
                 }
                 // Local panes without any L1 subscriber use a 30s idle long-poll so there is
@@ -1064,11 +1097,13 @@ impl TmatedEngine {
                     }
                 }
             }
-            let mut map = engine
-                .pane_output_pumps
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            map.remove(&pane_id);
+            if !deregistered {
+                let mut map = engine
+                    .pane_output_pumps
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                map.remove(&pane_id);
+            }
         });
         pumps.insert(pid_key, handle);
     }
