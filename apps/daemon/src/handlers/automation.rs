@@ -401,7 +401,7 @@ impl TmatedEngine {
         }
     }
 
-    fn drop_approval_waiter(&self, approval_id: &str) {
+    pub(crate) fn drop_approval_waiter(&self, approval_id: &str) {
         self.pending_approval_waiters
             .lock()
             .expect("pending_approval_waiters lock")
@@ -457,7 +457,12 @@ impl TmatedEngine {
 
     /// Claim the run and create its approval card (if it needs one) in one transaction, so a
     /// `NeedsApproval` run never lands without the card that gates it.
-    pub(crate) fn record_bot_run_and_approval(&self, rule: &BotRule, run: &BotRun) -> bool {
+    /// `Ok(false)` means the run was already claimed and nothing was written.
+    pub(crate) fn record_bot_run_and_approval(
+        &self,
+        rule: &BotRule,
+        run: &BotRun,
+    ) -> Result<bool, tmate_storage::StorageError> {
         // The card is decided where the run lives: stamping this node's ID routes a decision
         // made on any other node back here, where the run is updated.
         let approval = build_approval_for_bot_run(rule, run).map(|mut apr| {
@@ -469,10 +474,10 @@ impl TmatedEngine {
             .insert_bot_run_once_with_approval(&self.node_id, run, approval.as_ref())
         {
             Ok(true) => {}
-            Ok(false) => return false,
+            Ok(false) => return Ok(false),
             Err(e) => {
                 tracing::warn!(error = %e, run = %run.id, "recording bot run failed");
-                return false;
+                return Err(e);
             }
         }
         self.emit_event(
@@ -489,7 +494,7 @@ impl TmatedEngine {
                 serde_json::json!({ "bot_run_id": run.id, "rule_id": rule.id }),
             );
         }
-        true
+        Ok(true)
     }
 
     /// Evaluate all enabled local scheduled Bot rules whose cron slot matches `now`.
@@ -516,7 +521,7 @@ impl TmatedEngine {
                 .map(|w| PathBuf::from(w.root_path))
                 .unwrap_or_else(std::env::temp_dir);
             if let Ok(run) = evaluate_bot_rule(&rule, &self.node_id, &slot, &work_dir, false)
-                && self.record_bot_run_and_approval(&rule, &run)
+                && matches!(self.record_bot_run_and_approval(&rule, &run), Ok(true))
             {
                 fired += 1;
             }
@@ -545,10 +550,14 @@ impl TmatedEngine {
             .unwrap_or_else(std::env::temp_dir);
         let slot = format!("manual-{}", Utc::now().timestamp_millis());
         match evaluate_bot_rule(&rule, &self.node_id, &slot, &work_dir, true) {
-            Ok(run) => {
-                self.record_bot_run_and_approval(&rule, &run);
-                ClientResponse::BotRun(run)
-            }
+            Ok(run) => match self.record_bot_run_and_approval(&rule, &run) {
+                Ok(true) => ClientResponse::BotRun(run),
+                Ok(false) => ClientResponse::Error {
+                    code: "already_triggered".into(),
+                    message: format!("bot rule {rule_id} was already triggered for this slot"),
+                },
+                Err(e) => err_resp("storage", e),
+            },
             Err(e) => err_resp("bot_eval", e),
         }
     }

@@ -508,21 +508,47 @@ impl TmatedEngine {
         self.recover_owned_approvals_with_backoff(RETRY_BASE);
     }
 
-    fn recover_owned_approvals_with_backoff(&self, retry_base: Duration) {
-        let cards = self.store.list_approvals().unwrap_or_default();
+    fn recover_owned_approvals_with_backoff(&self, retry_delay: Duration) {
+        let cards = match self.store.list_approvals() {
+            Ok(cards) => cards,
+            Err(e) => {
+                tracing::warn!(error = %e, "listing approvals for recovery failed; retrying");
+                return self.retry_recovery(retry_delay, |engine, next| {
+                    engine.recover_owned_approvals_with_backoff(next)
+                });
+            }
+        };
         for card in cards {
             if card.is_team_gate() && self.is_local_server_id(&card.server_id) {
-                self.recover_owned_approval(card, retry_base);
+                self.recover_owned_approval(card.id, retry_delay);
             }
         }
     }
 
-    /// Recover one owned decision card. Only a question that is really gone expires it: a
-    /// storage error while looking up its question or answer leaves the card untouched and
-    /// retries (backoff capped at `RETRY_MAX`) until it succeeds or the daemon shuts down.
-    fn recover_owned_approval(&self, card: tmate_domain::ApprovalItem, retry_delay: Duration) {
+    /// Recover one owned decision card, always from its latest stored state (a retry never
+    /// reuses an old snapshot). Only a question that is really gone expires it: a storage error
+    /// leaves the card untouched and retries (backoff capped at `RETRY_MAX`) until it succeeds
+    /// or the daemon shuts down. A still pending card registers its waiter first and then reads
+    /// the card again, so a decision made before the waiter existed is delivered at once.
+    fn recover_owned_approval(&self, approval_id: String, retry_delay: Duration) {
         let Some(engine) = self.self_weak.get().and_then(|w| w.upgrade()) else {
             return;
+        };
+        let retry = |e: &tmate_storage::StorageError| {
+            tracing::warn!(
+                error = %e,
+                approval = %approval_id,
+                "recovering decision card failed; keeping it and retrying"
+            );
+            let id = approval_id.clone();
+            self.retry_recovery(retry_delay, move |engine, next| {
+                engine.recover_owned_approval(id, next)
+            });
+        };
+        let mut card = match self.store.get_approval(&approval_id) {
+            Ok(Some(card)) => card,
+            Ok(None) => return,
+            Err(e) => return retry(&e),
         };
         let question_id = card
             .is_agent_needs_you()
@@ -531,7 +557,7 @@ impl TmatedEngine {
         let question = match question_id.map(|qid| self.store.get_team_message(qid)) {
             None | Some(Ok(None)) => None,
             Some(Ok(Some(question))) => Some(question),
-            Some(Err(e)) => return self.retry_recover_owned_approval(card, retry_delay, &e),
+            Some(Err(e)) => return retry(&e),
         };
         let Some(question) = question else {
             if card.status == ApprovalStatus::Pending {
@@ -541,15 +567,33 @@ impl TmatedEngine {
             }
             return;
         };
-        let pending = card.status == ApprovalStatus::Pending;
-        if !pending {
+        let mut rx = None;
+        if card.status == ApprovalStatus::Pending {
+            let waiter = self.register_approval_waiter(&card.id);
+            match self.store.get_approval(&card.id) {
+                Ok(Some(latest)) if latest.status == ApprovalStatus::Pending => rx = Some(waiter),
+                Ok(Some(decided)) => {
+                    self.drop_approval_waiter(&card.id);
+                    card = decided;
+                }
+                Ok(None) => {
+                    self.drop_approval_waiter(&card.id);
+                    return;
+                }
+                Err(e) => {
+                    self.drop_approval_waiter(&card.id);
+                    return retry(&e);
+                }
+            }
+        }
+        if rx.is_none() {
             match self
                 .store
                 .get_team_message(&decision_answer_id(&question.id))
             {
                 Ok(Some(_)) => return,
                 Ok(None) => {}
-                Err(e) => return self.retry_recover_owned_approval(card, retry_delay, &e),
+                Err(e) => return retry(&e),
             }
         }
         let remaining = (card.created_at
@@ -557,7 +601,6 @@ impl TmatedEngine {
             - Utc::now())
         .to_std()
         .unwrap_or_default();
-        let rx = pending.then(|| self.register_approval_waiter(&card.id));
         tokio::spawn(async move {
             let answer = match rx {
                 Some(rx) => {
@@ -580,17 +623,13 @@ impl TmatedEngine {
         });
     }
 
-    fn retry_recover_owned_approval(
+    /// Run `step` after `delay` with the next (doubled, capped at `RETRY_MAX`) delay, unless
+    /// the daemon shuts down first.
+    fn retry_recovery(
         &self,
-        card: tmate_domain::ApprovalItem,
         delay: Duration,
-        error: &tmate_storage::StorageError,
+        step: impl FnOnce(&TmatedEngine, Duration) + Send + 'static,
     ) {
-        tracing::warn!(
-            error = %error,
-            approval = %card.id,
-            "recovering decision card failed; keeping it and retrying"
-        );
         let Some(engine) = self.self_weak.get().and_then(|w| w.upgrade()) else {
             return;
         };
@@ -603,7 +642,7 @@ impl TmatedEngine {
                 _ = tokio::time::sleep(delay) => {}
                 _ = shutdown.changed() => return,
             }
-            engine.recover_owned_approval(card, (delay * 2).min(RETRY_MAX));
+            step(&engine, (delay * 2).min(RETRY_MAX));
         });
     }
 
@@ -2216,7 +2255,7 @@ mod tests {
             true,
         )
         .unwrap();
-        assert!(engine.record_bot_run_and_approval(&rule, &run));
+        assert!(engine.record_bot_run_and_approval(&rule, &run).unwrap());
         let card = engine
             .store
             .list_approvals()
@@ -2313,7 +2352,7 @@ mod tests {
             true,
         )
         .unwrap();
-        assert!(engine.record_bot_run_and_approval(&rule, &run));
+        assert!(engine.record_bot_run_and_approval(&rule, &run).unwrap());
         let card = engine
             .store
             .list_approvals()
@@ -2403,6 +2442,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn manual_bot_trigger_reports_a_failed_atomic_write() {
+        let (dir, engine) = engine().await;
+        let rule = tmate_domain::BotRule {
+            id: "bot-fail".into(),
+            name: "r".into(),
+            target_server_id: "local".into(),
+            require_approval_before_push: true,
+            ..Default::default()
+        };
+        engine.store.upsert_bot_rule(&rule).unwrap();
+        sqlite(&dir)
+            .execute_batch(
+                "CREATE TRIGGER fail_approvals BEFORE INSERT ON approvals
+                 BEGIN SELECT RAISE(ABORT, 'injected'); END;",
+            )
+            .unwrap();
+        let resp = engine.handle_trigger_bot_now(rule.id.clone());
+        assert!(
+            matches!(&resp, ClientResponse::Error { code, .. } if code == "storage"),
+            "{resp:?}"
+        );
+        assert!(engine.store.list_bot_runs(10).unwrap().is_empty());
+    }
+
+    /// Restart recovery survives storage errors (listing all cards, reading a question): it
+    /// keeps the card, retries, and delivers a decision made meanwhile from the latest state.
+    #[tokio::test]
     async fn restart_recovery_keeps_cards_through_storage_errors_and_retries() {
         let (dir, engine, [alpha, ..]) = fault_fixture().await;
         let question = TeamMessage {
@@ -2445,9 +2511,16 @@ mod tests {
             [&question.id],
         )
         .unwrap();
+        // An unreadable card blocks listing all of them at first.
+        db.execute(
+            "INSERT INTO approvals (id, status, version, created_at, payload_json)
+             VALUES ('apr-junk', 'pending', 1, '2027-01-01T00:00:00Z', '{')",
+            [],
+        )
+        .unwrap();
 
         engine.recover_owned_approvals_with_backoff(Duration::from_millis(1));
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
         let card = engine.store.get_approval(&card_id).unwrap().unwrap();
         assert_eq!(
             card.status,
@@ -2455,24 +2528,29 @@ mod tests {
             "a read error never closes it"
         );
         assert!(!card.expired);
-
+        // The user decides while recovery is still backing off (no waiter exists yet).
+        assert!(matches!(
+            engine.handle_resolve_approval(card_id.clone(), true, 1),
+            ClientResponse::Approval(_)
+        ));
+        db.execute("DELETE FROM approvals WHERE id = 'apr-junk'", [])
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            engine
+                .store
+                .get_team_message(&decision_answer_id(&question.id))
+                .unwrap()
+                .is_none(),
+            "the question is still unreadable"
+        );
         db.execute(
             "UPDATE team_messages SET payload_json = ?1 WHERE id = ?2",
             [&good, &question.id],
         )
         .unwrap();
-        for _ in 0..200 {
-            if engine
-                .pending_approval_waiters
-                .lock()
-                .unwrap()
-                .contains_key(&card_id)
-            {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        engine.handle_resolve_approval(card_id.clone(), true, 1);
+        // The retry reads the decided card, not its old pending snapshot: the answer lands at
+        // once instead of after the 30-minute deadline.
         let answer = wait_for_answer(&engine, &question.id).await;
         assert!(answer.body.contains("APPROVED"), "{}", answer.body);
     }
