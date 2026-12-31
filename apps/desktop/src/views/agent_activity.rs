@@ -129,6 +129,63 @@ pub(crate) fn next_workspace_attention_pane(
     Some(candidates[next].id.clone())
 }
 
+/// Shape of one Workspace-row status mark. Only `FilledDot` / `Ring` are dot-like; the others
+/// read as an icon or plain text, so they never look like a second dot next to one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RowMarkShape {
+    /// Team dispatch (`Send` icon).
+    DispatchIcon,
+    /// Agent working loader glyph.
+    WorkingGlyph,
+    /// Text-only hint (e.g. `Report`).
+    Label,
+    FilledDot,
+    Ring,
+}
+
+/// Semantic theme token of a row mark (mapped to `cx.theme()` at render time).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RowMarkTone {
+    Primary,
+    Info,
+    Warning,
+    Danger,
+}
+
+pub(crate) type RowMark = (RowMarkShape, RowMarkTone);
+
+/// Passive activity hint of a Workspace row (hidden while an approval is shown).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RowActivity {
+    Working,
+    Report,
+}
+
+/// Team dispatch mark: a `Send` icon, accent while running, danger once undelivered — never a
+/// dot, so it cannot pair with the approval / unread / report dots in the same color.
+pub(crate) fn dispatch_row_mark(undelivered: bool) -> RowMark {
+    let tone = if undelivered {
+        RowMarkTone::Danger
+    } else {
+        RowMarkTone::Primary
+    };
+    (RowMarkShape::DispatchIcon, tone)
+}
+
+pub(crate) fn activity_row_mark(activity: RowActivity) -> RowMark {
+    match activity {
+        RowActivity::Working => (RowMarkShape::WorkingGlyph, RowMarkTone::Info),
+        RowActivity::Report => (RowMarkShape::Label, RowMarkTone::Primary),
+    }
+}
+
+pub(crate) fn attention_row_mark(kind: AttentionKind) -> RowMark {
+    match kind {
+        AttentionKind::Approval => (RowMarkShape::FilledDot, RowMarkTone::Warning),
+        AttentionKind::Unread => (RowMarkShape::Ring, RowMarkTone::Primary),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -341,5 +398,80 @@ mod tests {
         let mut exited = busy;
         exited.status = PaneStatus::Failed;
         assert_eq!(working_tool_label(&exited, true), None, "pane exited");
+    }
+
+    /// Mirrors the Workspace row render order left of `wN` (dispatch, activity, attention); the
+    /// activity hint is hidden while an approval is shown.
+    fn workspace_row_marks(
+        dispatch_undelivered: Option<bool>,
+        activity: Option<RowActivity>,
+        attention: Option<AttentionKind>,
+    ) -> Vec<RowMark> {
+        let activity = activity.filter(|_| attention != Some(AttentionKind::Approval));
+        dispatch_undelivered
+            .map(dispatch_row_mark)
+            .into_iter()
+            .chain(activity.map(activity_row_mark))
+            .chain(attention.map(attention_row_mark))
+            .collect()
+    }
+
+    #[test]
+    fn workspace_row_never_shows_two_same_colored_dots_side_by_side() {
+        let dispatch = [None, Some(false), Some(true)];
+        let activity = [None, Some(RowActivity::Working), Some(RowActivity::Report)];
+        let attention = [
+            None,
+            Some(AttentionKind::Approval),
+            Some(AttentionKind::Unread),
+        ];
+        let dot_like = |s: RowMarkShape| matches!(s, RowMarkShape::FilledDot | RowMarkShape::Ring);
+        for d in dispatch {
+            for a in activity {
+                for n in attention {
+                    let marks = workspace_row_marks(d, a, n);
+                    // At most one dot-like mark per row, so no two dots can sit side by side.
+                    assert!(
+                        marks.iter().filter(|(s, _)| dot_like(*s)).count() <= 1,
+                        "{d:?} {a:?} {n:?} -> {marks:?}"
+                    );
+                    for pair in marks.windows(2) {
+                        assert_ne!(pair[0], pair[1], "{d:?} {a:?} {n:?} -> {marks:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dispatch_mark_is_an_icon_distinct_from_attention_tones() {
+        assert_eq!(
+            dispatch_row_mark(false),
+            (RowMarkShape::DispatchIcon, RowMarkTone::Primary)
+        );
+        assert_eq!(
+            dispatch_row_mark(true),
+            (RowMarkShape::DispatchIcon, RowMarkTone::Danger)
+        );
+        // Undelivered must not reuse the approval warning color.
+        assert_ne!(
+            dispatch_row_mark(true).1,
+            attention_row_mark(AttentionKind::Approval).1
+        );
+        assert_eq!(
+            activity_row_mark(RowActivity::Report).0,
+            RowMarkShape::Label
+        );
+    }
+
+    #[test]
+    fn workspace_row_render_uses_shared_row_mark_styles() {
+        let src = include_str!("workspaces.rs");
+        let team = include_str!("../team_chat.rs");
+        assert!(src.contains("dispatch_row_mark(dot_info.undelivered)"));
+        assert!(src.contains("IconName::Send"));
+        assert!(src.contains("activity_row_mark("));
+        assert!(src.contains("attention_row_mark(kind)"));
+        assert!(!team.contains("pub color: gpui::Hsla"));
     }
 }

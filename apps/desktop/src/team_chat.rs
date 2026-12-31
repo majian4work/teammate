@@ -40,9 +40,10 @@ pub(crate) fn dispatch_is_actively_animating(dispatch: &Dispatch, now_ms: i64) -
     now_ms.saturating_sub(last_ms) <= DISPATCH_RUNNING_ANIM_QUIET_CAP_MS
 }
 
-/// Compact text-free sidebar status dot for a workspace's active/recent dispatches.
+/// Compact text-free sidebar dispatch mark (a `Send` icon) for a workspace's active/recent
+/// dispatches; its style comes from `agent_activity::dispatch_row_mark`.
 pub(crate) struct SidebarDispatchDot {
-    pub color: gpui::Hsla,
+    pub undelivered: bool,
     pub tooltip: String,
     pub jump_target: Option<(String, String)>,
 }
@@ -1197,13 +1198,12 @@ impl TmateApp {
         0.28 + 0.57 * wave
     }
 
-    /// Returns `(dot_color, tooltip, Option<(team_id, message_id)>)` for the sidebar pane row
+    /// Returns the sidebar workspace row's dispatch mark (undelivered?, tooltip, jump target)
     /// when any pane in the workspace has a Running or Undelivered dispatch.
-    /// Text-free dot only (Single Representation rule).
+    /// Text-free mark only (Single Representation rule).
     pub(crate) fn sidebar_dispatch_dot_for_workspace(
         &self,
         pane_ids: &[&str],
-        cx: &Context<Self>,
     ) -> Option<SidebarDispatchDot> {
         let loc = self.locale;
         let jump_for = |d: &Dispatch| -> Option<(String, String)> {
@@ -1218,7 +1218,7 @@ impl TmateApp {
             }
         };
 
-        // Priority 1: Undelivered (warning, steady — never blinking)
+        // Priority 1: Undelivered (danger, steady — never blinking)
         if let Some(d) = self.dispatches.iter().find(|d| {
             d.status == DispatchStatus::Undelivered
                 && pane_ids.contains(&d.resolved_pane_id.as_str())
@@ -1228,19 +1228,19 @@ impl TmateApp {
                 .clone()
                 .unwrap_or_else(|| t(loc, TextKey::TeamDispatchUndeliveredTooltip).to_string());
             return Some(SidebarDispatchDot {
-                color: cx.theme().warning,
+                undelivered: true,
                 tooltip: reason,
                 jump_target: jump_for(d),
             });
         }
 
-        // Priority 2: Running (primary accent dot)
+        // Priority 2: Running (primary accent)
         if let Some(d) = self.dispatches.iter().find(|d| {
             d.status == DispatchStatus::Running && pane_ids.contains(&d.resolved_pane_id.as_str())
         }) {
             let tip = t(loc, TextKey::TeamDispatchJumpToChat).to_string();
             return Some(SidebarDispatchDot {
-                color: cx.theme().primary,
+                undelivered: false,
                 tooltip: tip,
                 jump_target: jump_for(d),
             });

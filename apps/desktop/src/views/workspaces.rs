@@ -568,7 +568,7 @@ impl TmateApp {
                         tabs.iter().map(|(_, s)| s.workspace_num),
                     ));
                     let ws_pane_ids: Vec<&str> = tabs.iter().map(|(_, s)| s.id.as_str()).collect();
-                    let ws_dispatch_dot = self.sidebar_dispatch_dot_for_workspace(&ws_pane_ids, cx);
+                    let ws_dispatch_dot = self.sidebar_dispatch_dot_for_workspace(&ws_pane_ids);
                     let ws_working = self.agent_activity_of(tabs.iter().map(|(_, s)| *s))
                         == crate::views::agent_activity::AgentActivity::Working;
                     let ws_panes_online: Vec<(&tmate_domain::PaneRecord, bool)> = tabs
@@ -584,9 +584,10 @@ impl TmateApp {
                         ws_attention,
                         Some((crate::views::agent_activity::AttentionKind::Approval, _))
                     );
-                    // Passive activity hint (color, micro label, is_working_glyph); hidden while an
-                    // approval is shown so the row keeps a single warning-led hint.
-                    let ws_activity_badge: Option<(Hsla, Option<String>, bool)> = if has_approval {
+                    // Passive activity hint (kind, micro label); hidden while an approval is shown
+                    // so the row keeps a single warning-led hint.
+                    use crate::views::agent_activity::RowActivity;
+                    let ws_activity_badge: Option<(RowActivity, Option<String>)> = if has_approval {
                         None
                     } else if let Some(tool) = tabs.iter().find_map(|(_, s)| {
                         crate::views::agent_activity::working_tool_label(
@@ -595,25 +596,23 @@ impl TmateApp {
                         )
                     }) {
                         Some((
-                            cx.theme().info,
+                            RowActivity::Working,
                             Some(crate::format_short_tool_label(tool)),
-                            true,
                         ))
                     } else if ws_working {
-                        Some((cx.theme().info, None, true))
+                        Some((RowActivity::Working, None))
                     } else if let Some(n) = crate::team_chat::pending_reports_for_panes(
                         &self.pending_team_reports,
                         &ws_pane_ids,
                     ) {
                         let label = t(loc, TextKey::TeamReportBadge);
                         Some((
-                            cx.theme().primary,
+                            RowActivity::Report,
                             Some(if n > 1 {
                                 format!("{label} {n}")
                             } else {
                                 label.to_string()
                             }),
-                            false,
                         ))
                     } else {
                         None
@@ -711,6 +710,9 @@ impl TmateApp {
                                                         ws_dispatch_dot,
                                                         |el, dot_info| {
                                                             let dot_tip = dot_info.tooltip;
+                                                            let (_, tone) = crate::views::agent_activity::dispatch_row_mark(dot_info.undelivered);
+                                                            // A `Send` icon, not a dot, so it never pairs with a
+                                                            // same-colored approval/unread/report dot.
                                                             let mut dot = div()
                                                                 .id(gpui::SharedString::from(
                                                                     format!(
@@ -718,9 +720,15 @@ impl TmateApp {
                                                                     ),
                                                                 ))
                                                                 .flex_shrink_0()
-                                                                .size(px(6.0))
-                                                                .rounded_full()
-                                                                .bg(dot_info.color)
+                                                                .size(px(10.0))
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_center()
+                                                                .child(
+                                                                    Icon::new(gpui_kit::assets::IconName::Send)
+                                                                        .size(px(10.0))
+                                                                        .text_color(row_mark_color(tone, cx)),
+                                                                )
                                                                 .tooltip(move |window, cx| {
                                                                     gpui_kit::component::tooltip::Tooltip::new(
                                                                         dot_tip.clone(),
@@ -749,25 +757,25 @@ impl TmateApp {
                                                     )
                                                     .when_some(
                                                         ws_activity_badge,
-                                                        |el, (dot_color, micro_label, working)| {
+                                                        |el, (activity, micro_label)| {
+                                                            let (shape, tone) = crate::views::agent_activity::activity_row_mark(activity);
+                                                            let tint = row_mark_color(tone, cx);
+                                                            // Working: loader glyph; Report: label only (a dot
+                                                            // would repeat the label and pair with the unread ring).
                                                             el.child(
                                                                 h_flex()
                                                                     .items_center()
                                                                     .gap(px(3.0))
-                                                                    .child(if working {
-                                                                        render_agent_working_glyph(
-                                                                            ("ws-working", first_idx),
-                                                                            dot_color,
-                                                                            loc,
-                                                                        )
-                                                                    } else {
-                                                                        div()
-                                                                            .flex_shrink_0()
-                                                                            .size(px(6.0))
-                                                                            .rounded_full()
-                                                                            .bg(dot_color)
-                                                                            .into_any_element()
-                                                                    })
+                                                                    .when(
+                                                                        shape == crate::views::agent_activity::RowMarkShape::WorkingGlyph,
+                                                                        |inner| {
+                                                                            inner.child(render_agent_working_glyph(
+                                                                                ("ws-working", first_idx),
+                                                                                tint,
+                                                                                loc,
+                                                                            ))
+                                                                        },
+                                                                    )
                                                                     .when_some(
                                                                         micro_label,
                                                                         |inner, lbl| {
@@ -776,9 +784,7 @@ impl TmateApp {
                                                                                     .text_size(px(
                                                                                         10.0,
                                                                                     ))
-                                                                                    .text_color(
-                                                                                        dot_color,
-                                                                                    )
+                                                                                    .text_color(tint)
                                                                                     .child(lbl),
                                                                             )
                                                                         },
@@ -1024,16 +1030,12 @@ impl TmateApp {
     ) -> AnyElement {
         use crate::views::agent_activity::AttentionKind;
         let loc = self.locale;
-        let (color, marker, label, tip_key) = match kind {
+        let color = row_mark_color(crate::views::agent_activity::attention_row_mark(kind).1, cx);
+        let (marker, label, tip_key) = match kind {
             AttentionKind::Approval => {
                 let base = t(loc, TextKey::NeedsYouJump);
                 (
-                    cx.theme().warning,
-                    div()
-                        .flex_shrink_0()
-                        .size(px(6.0))
-                        .rounded_full()
-                        .bg(cx.theme().warning),
+                    div().flex_shrink_0().size(px(6.0)).rounded_full().bg(color),
                     Some(if count > 1 {
                         format!("{base} {count}")
                     } else {
@@ -1043,13 +1045,12 @@ impl TmateApp {
                 )
             }
             AttentionKind::Unread => (
-                cx.theme().primary,
                 div()
                     .flex_shrink_0()
                     .size(px(8.0))
                     .rounded_full()
                     .border_1()
-                    .border_color(cx.theme().primary),
+                    .border_color(color),
                 (count > 1).then(|| count.to_string()),
                 TextKey::SidebarUnreadHintTooltip,
             ),
@@ -2140,6 +2141,17 @@ pub(crate) fn group_sidebar_workspaces<'a>(
         .into_iter()
         .map(|(_, gid, tabs)| (gid, tabs))
         .collect()
+}
+
+/// Theme token for a Workspace row status mark (see `agent_activity::RowMarkTone`).
+fn row_mark_color(tone: crate::views::agent_activity::RowMarkTone, cx: &App) -> Hsla {
+    use crate::views::agent_activity::RowMarkTone;
+    match tone {
+        RowMarkTone::Primary => cx.theme().primary,
+        RowMarkTone::Info => cx.theme().info,
+        RowMarkTone::Warning => cx.theme().warning,
+        RowMarkTone::Danger => cx.theme().danger,
+    }
 }
 
 #[cfg(test)]
