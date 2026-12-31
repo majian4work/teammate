@@ -198,8 +198,23 @@ impl TmatedEngine {
             self.agent_control.set_osc_turn(pane_id, active);
             apply_osc_turn_to_pane(sess, active)
         });
-        if let PaneUpdate::Failed(err) = update {
-            tracing::warn!(pane_id, error = %err, "failed to persist Copilot OSC state");
+        match update {
+            // Clients refresh on pane events; unchanged states stay silent.
+            PaneUpdate::Updated(sess) => self.emit_event(
+                "pane.updated",
+                &sess.id,
+                format!("Pane {} updated", sess.title),
+                serde_json::json!({
+                    "working_dir": sess.working_dir,
+                    "detected_agent": sess.detected_agent,
+                    "status": sess.status,
+                    "agent_turn_active": sess.agent_turn_active,
+                }),
+            ),
+            PaneUpdate::Failed(err) => {
+                tracing::warn!(pane_id, error = %err, "failed to persist Copilot OSC state");
+            }
+            PaneUpdate::Unchanged(_) | PaneUpdate::Missing => {}
         }
     }
 }
@@ -358,6 +373,93 @@ mod tests {
         direct.runtime = RuntimeKind::CopilotCli;
         direct.detected_agent = None;
         assert!(apply_osc_turn_to_pane(&mut direct, true));
+    }
+
+    /// A live L1 subscriber (what Desktop uses) hears OSC-only state changes without waiting for
+    /// an unrelated event, and repeated identical states produce no extra events.
+    #[tokio::test]
+    async fn osc_state_changes_reach_l1_subscribers_once() {
+        use tmate_protocol::{
+            ClientEnvelope, ClientRequest, ClientResponse, PROTOCOL_VERSION, read_frame,
+            write_frame,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = crate::DaemonConfig {
+            data_dir: dir.path().join("data"),
+            config_dir: dir.path().join("config"),
+            ipc_endpoint: dir.path().join("tmated.sock").display().to_string(),
+            mesh_listen_addr: "127.0.0.1:0".into(),
+            node_name: Some("osc-sub".into()),
+            repo_root_hint: None,
+            runner_binary: None,
+            sandbox_mode: true,
+        };
+        let engine = std::sync::Arc::new(TmatedEngine::initialize(cfg).await.unwrap());
+        engine
+            .persist_local_pane(&PaneRecord {
+                id: "pane-sub".into(),
+                workspace_id: "ws-sub".into(),
+                server_id: "local".into(),
+                runtime: RuntimeKind::LoginShell,
+                detected_agent: Some("Copilot".into()),
+                status: PaneStatus::Idle,
+                ..Default::default()
+            })
+            .unwrap();
+
+        let (mut client, server_io) = tokio::io::duplex(64 * 1024);
+        let server = tokio::spawn(crate::serve_client_stream(
+            std::sync::Arc::clone(&engine),
+            server_io,
+        ));
+        let env = ClientEnvelope {
+            protocol_version: PROTOCOL_VERSION,
+            request_id: "sub-osc".into(),
+            idempotency_key: None,
+            request: ClientRequest::Subscribe {
+                since_revision: engine.current_revision(),
+                expected_instance_id: Some(engine.instance_id().to_string()),
+                visible_panes: vec![],
+            },
+        };
+        write_frame(&mut client, &env).await.unwrap();
+        async fn next_event(client: &mut tokio::io::DuplexStream) -> tmate_protocol::DaemonEvent {
+            loop {
+                let frame: ClientResponse =
+                    tokio::time::timeout(std::time::Duration::from_secs(5), read_frame(client))
+                        .await
+                        .expect("event within 5s")
+                        .unwrap();
+                if let ClientResponse::Event(ev) = frame {
+                    return ev;
+                }
+            }
+        }
+
+        engine.apply_copilot_osc_state("pane-sub", CopilotOscState::Working);
+        let ev = next_event(&mut client).await;
+        assert_eq!(
+            (ev.event_type.as_str(), ev.entity_id.as_str()),
+            ("pane.updated", "pane-sub")
+        );
+        assert_eq!(ev.payload["agent_turn_active"], true);
+
+        // Same state again: nothing to announce. The marker proves no event slipped in between.
+        engine.apply_copilot_osc_state("pane-sub", CopilotOscState::Working);
+        engine.emit_event("test.marker", "m", "marker", serde_json::json!({}));
+        assert_eq!(next_event(&mut client).await.event_type, "test.marker");
+
+        engine.apply_copilot_osc_state("pane-sub", CopilotOscState::Idle);
+        let ev = next_event(&mut client).await;
+        assert_eq!(ev.event_type, "pane.updated");
+        assert_eq!(ev.payload["agent_turn_active"], false);
+        assert_eq!(ev.payload["status"], "idle");
+        engine.apply_copilot_osc_state("pane-sub", CopilotOscState::Done);
+        engine.emit_event("test.marker", "m", "marker", serde_json::json!({}));
+        assert_eq!(next_event(&mut client).await.event_type, "test.marker");
+
+        drop(client);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), server).await;
     }
 
     /// Owner pump end-to-end: seeded at the runner's live end (no scrollback replay), sequences
