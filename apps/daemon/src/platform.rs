@@ -64,7 +64,7 @@ pub fn join_windows_cmdline_args(args: &[std::ffi::OsString]) -> String {
 
 #[cfg(target_os = "windows")]
 pub(crate) fn detect_live_agent_windows(root_pid: u32) -> Option<String> {
-    use std::collections::{BTreeMap, HashSet, VecDeque};
+    use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
     use std::ffi::c_void;
 
     const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
@@ -100,6 +100,7 @@ pub(crate) fn detect_live_agent_windows(root_pid: u32) -> Option<String> {
         return None;
     }
 
+    let mut exe_by_pid: HashMap<u32, String> = HashMap::new();
     let mut children: BTreeMap<u32, Vec<(u32, String)>> = BTreeMap::new();
     let mut entry = ProcessEntry32W {
         dw_size: std::mem::size_of::<ProcessEntry32W>() as u32,
@@ -122,6 +123,7 @@ pub(crate) fn detect_live_agent_windows(root_pid: u32) -> Option<String> {
             .position(|&c| c == 0)
             .unwrap_or(entry.sz_exe_file.len());
         let exe = String::from_utf16_lossy(&entry.sz_exe_file[..end]);
+        exe_by_pid.insert(entry.th32_process_id, exe.clone());
         children
             .entry(entry.th32_parent_process_id)
             .or_default()
@@ -130,6 +132,12 @@ pub(crate) fn detect_live_agent_windows(root_pid: u32) -> Option<String> {
     }
     unsafe {
         CloseHandle(snap);
+    }
+
+    if let Some(root_exe) = exe_by_pid.get(&root_pid)
+        && let Some(agent) = tmate_domain::detect_agent_from_exe_name(root_exe)
+    {
+        return Some(agent.to_string());
     }
 
     let mut queue = VecDeque::new();
