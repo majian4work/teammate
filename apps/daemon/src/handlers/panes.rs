@@ -1694,8 +1694,15 @@ mod fu68_pane_causal_tests {
     /// single `fn` helper, or `mod tests;` declaration) while preserving all surrounding
     /// production code and 1-based line numbers.
     fn strip_cfg_test_items(src: &str) -> Vec<(usize, &str)> {
-        // Whole-file test modules (`#![cfg(test)]`) contain no production code.
-        if src.lines().any(|l| l.trim() == "#![cfg(test)]") {
+        // Whole-file test modules contain no production code. Only a real inner attribute in
+        // the file header counts (before any item), never the same text later in a raw string,
+        // block comment or inline module.
+        if src
+            .lines()
+            .map(str::trim)
+            .take_while(|l| l.is_empty() || l.starts_with("//") || l.starts_with("#!["))
+            .any(|l| l == "#![cfg(test)]")
+        {
             return Vec::new();
         }
         let mut out = Vec::new();
@@ -1763,6 +1770,19 @@ mod fu68_pane_causal_tests {
             }
         }
         out
+    }
+
+    #[test]
+    fn only_a_header_cfg_test_attribute_skips_a_whole_file() {
+        let whole = "//! Tests.\n\n#![cfg(test)]\n\nuse super::*;\nfn t() { x.upsert_pane(); }\n";
+        assert!(strip_cfg_test_items(whole).is_empty());
+        let later = "fn prod() { x.upsert_pane(); }\nconst S: &str = r\"\n#![cfg(test)]\n\";\n";
+        assert!(
+            strip_cfg_test_items(later)
+                .iter()
+                .any(|(_, l)| l.contains(".upsert_pane(")),
+            "the attribute text after production code must not hide the file"
+        );
     }
 
     #[test]

@@ -1,5 +1,5 @@
 use super::catchup::{
-    CatchupReply, LiveChunkAction, RetryTicket, classify_live_chunk, runner_replaced,
+    CatchupReply, DeferredLive, LiveChunkAction, RetryTicket, classify_live_chunk, runner_replaced,
 };
 use crate::*;
 
@@ -1525,18 +1525,20 @@ impl TmateApp {
         let mut sync_panes: Vec<String> = Vec::new();
 
         for chunk in chunks {
-            if is_live_push && self.catchup.in_flight(&chunk.pane_id) {
-                // Defer live frames while an authoritative catch-up RPC is in flight so live
-                // chunks can never race ahead of and invalidate the catch-up offset; anything
-                // that would not be ignored (newer end, an end behind us, exit) reads again.
+            if is_live_push && self.catchup.defers_live(&chunk.pane_id) {
+                // Defer live frames while an authoritative catch-up RPC is in flight (or a
+                // restart awaits its read from 0) so live chunks can never race ahead of and
+                // invalidate the catch-up offset; anything that would not be ignored reads again.
                 let cur_offset = self
                     .terminal_buffers
                     .get(&chunk.pane_id)
                     .map(|b| b.next_offset)
                     .unwrap_or(0);
-                if classify_live_chunk(cur_offset, chunk) != LiveChunkAction::Ignore || chunk.exited
+                if self.catchup.defer_live(&chunk.pane_id, cur_offset, chunk)
+                    == DeferredLive::RestartFromZero
                 {
-                    self.catchup.mark_rerun(&chunk.pane_id);
+                    self.dirty_output_panes.insert(chunk.pane_id.clone());
+                    gap_panes.push(chunk.pane_id.clone());
                 }
                 continue;
             }
@@ -1729,11 +1731,12 @@ impl TmateApp {
         let Some(ticket) = self.catchup.begin(&pane_id) else {
             return;
         };
-        let offset = self
-            .terminal_buffers
-            .get(&pane_id)
-            .map(|b| b.next_offset)
-            .unwrap_or(0);
+        let offset = ticket.read_offset(
+            self.terminal_buffers
+                .get(&pane_id)
+                .map(|b| b.next_offset)
+                .unwrap_or(0),
+        );
         let client = Arc::clone(&self.client);
         let rt = Arc::clone(&self.runtime);
         let pid_bg = pane_id.clone();
@@ -1756,6 +1759,16 @@ impl TmateApp {
                         false
                     }
                     CatchupReply::Apply { rerun } => {
+                        if ticket.replaces_buffer() {
+                            // The authoritative read from 0 replaces whatever the cached screen
+                            // showed, even when the new stream's end is at or past the old one.
+                            let (cols, rows) = this.last_viewport_size.unwrap_or((120, 32));
+                            if let Some(buf) = this.terminal_buffers.get_mut(&pane_id) {
+                                buf.reset_for_runner_restart(cols as usize, rows as usize);
+                            }
+                            this.dirty_output_panes.remove(&pane_id);
+                            cx.notify();
+                        }
                         if let Ok(chunk) = chunk_res
                             && (!chunk.data.is_empty()
                                 || chunk.exited

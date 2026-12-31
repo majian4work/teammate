@@ -767,6 +767,36 @@ impl TmatedEngine {
             && self.is_pane_viewed_by_any_subscriber(pane_id)
     }
 
+    /// One pump read, routed once per round: to the Online owner resolved by the caller, or
+    /// locally (never re-resolving a peer). An error from the owner route is therefore the
+    /// owner's own answer, never local routing that degraded because the peer went Offline.
+    async fn pump_read_terminal(
+        &self,
+        pane_id: &str,
+        owner_addr: Option<&str>,
+        since_offset: u64,
+        wait_ms: u64,
+    ) -> ClientResponse {
+        let Some(addr) = owner_addr else {
+            return self
+                .handle_read_terminal(pane_id.to_string(), since_offset, Some(wait_ms), true)
+                .await;
+        };
+        #[cfg(test)]
+        if let Some(reply) = pump_tests::owner_reply_override(pane_id) {
+            return reply;
+        }
+        self.forward_request_to_peer(
+            addr,
+            ClientRequest::ReadTerminal {
+                pane_id: pane_id.to_string(),
+                since_offset,
+                wait_ms: Some(wait_ms),
+            },
+        )
+        .await
+    }
+
     fn spawn_pane_output_pump(self: &Arc<Self>, pane_id: String) {
         let mut pumps = self
             .pane_output_pumps
@@ -787,7 +817,8 @@ impl TmatedEngine {
             // does not flood subscribers with historical scrollback (initial viewport replay
             // is handled by Desktop's one-shot ReadTerminal once viewport dimensions are known).
             if let Ok(Some(sess)) = engine.store.get_pane(&pane_id) {
-                let is_remote = engine.peer_mesh_addr(&sess.server_id).is_some();
+                let owner_addr = engine.peer_mesh_addr(&sess.server_id);
+                let is_remote = owner_addr.is_some();
                 if !is_remote
                     && let Some(endpoint) = sess.runner_socket.as_deref()
                     && let Ok(RunnerResponse::Info(info)) =
@@ -813,7 +844,7 @@ impl TmatedEngine {
                     }
                 } else if is_remote
                     && let ClientResponse::Terminal(chunk) = engine
-                        .handle_read_terminal(pane_id.clone(), 0, Some(0), false)
+                        .pump_read_terminal(&pane_id, owner_addr.as_deref(), 0, 0)
                         .await
                 {
                     cursor = chunk.next_offset;
@@ -857,7 +888,8 @@ impl TmatedEngine {
                 if !sess.status.is_live() {
                     break;
                 }
-                let is_remote = engine.peer_mesh_addr(&sess.server_id).is_some();
+                let owner_addr = engine.peer_mesh_addr(&sess.server_id);
+                let is_remote = owner_addr.is_some();
                 let has_subscribers = engine.active_l1_subscribers.load(Ordering::SeqCst) > 0;
                 // Stop remote Mesh pumps immediately once no subscriber is viewing the pane.
                 if is_remote
@@ -889,7 +921,7 @@ impl TmatedEngine {
                 let observed_socket = sess.runner_socket.clone();
 
                 let read_fut =
-                    engine.handle_read_terminal(pane_id.clone(), cursor, Some(wait_ms), false);
+                    engine.pump_read_terminal(&pane_id, owner_addr.as_deref(), cursor, wait_ms);
                 let resp = tokio::select! {
                     r = read_fut => r,
                     _ = shutdown_rx.changed() => {
@@ -936,9 +968,25 @@ impl TmatedEngine {
                         }
                     }
                     ClientResponse::Error { code, .. }
+                        if is_remote && (code == "not_found" || code == "pane_inactive") =>
+                    {
+                        // The Online owner itself says the pane is gone or has no runner: stop
+                        // instead of probing a stale mirror forever. A later replication of the
+                        // pane (or a re-show) rebuilds the pump through `ensure_pane_output_pumps`.
+                        let mut map = engine
+                            .pane_output_pumps
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        map.remove(&pane_id);
+                        deregistered = true;
+                        break;
+                    }
+                    ClientResponse::Error { code, .. }
                         if code == "not_found" || code == "pane_inactive" =>
                     {
-                        // A remote read fails this way while its peer is Offline. Reconnect
+                        #[cfg(test)]
+                        pump_tests::rejudge_gate(&pane_id).await;
+                        // Routed locally because the peer is Offline. Reconnect
                         // reconciliation may already have run `spawn_pane_output_pump`, seen
                         // this pump still registered and skipped; so decide under the pump-map
                         // lock (which that spawn also takes after marking the peer Online)

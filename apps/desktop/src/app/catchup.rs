@@ -73,6 +73,29 @@ pub(crate) fn runner_replaced(prev: Option<&str>, next: Option<&str>) -> bool {
 pub(crate) struct CatchupTicket {
     pub(crate) pane_id: String,
     generation: u64,
+    from_zero: bool,
+}
+
+impl CatchupTicket {
+    /// Offset to read from: the buffer's end, or 0 when the stream must be confirmed afresh.
+    pub(crate) fn read_offset(&self, buffer_offset: u64) -> u64 {
+        if self.from_zero { 0 } else { buffer_offset }
+    }
+
+    /// The reply is an authoritative read from byte 0 that replaces the cached screen.
+    pub(crate) fn replaces_buffer(&self) -> bool {
+        self.from_zero
+    }
+}
+
+/// What a live frame deferred behind an in-flight read asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DeferredLive {
+    Ignore,
+    /// Read again from the buffer's end once the in-flight read finishes.
+    Rerun,
+    /// The stream may have restarted: the in-flight read was voided; read from 0 now.
+    RestartFromZero,
 }
 
 /// One scheduled retry of a failed catch-up read; superseded by any newer request or reset.
@@ -100,6 +123,10 @@ struct PaneCatchup {
     generation: u64,
     in_flight: bool,
     needs_rerun: bool,
+    /// A live frame restarted the stream from byte 0 behind our end. Only an authoritative read
+    /// from 0 can tell a replacement runner from a late frame, so until one succeeds every read
+    /// starts at 0 and live frames stay deferred.
+    from_zero: bool,
     failures: u32,
     retry_seq: Option<u64>,
 }
@@ -134,9 +161,55 @@ impl CatchupTracker {
         self.panes.get_mut(pane_id).expect("inserted above")
     }
 
-    /// Whether a read of the current generation is in flight (live frames are deferred).
+    /// Whether a read of the current generation is in flight.
+    #[cfg(test)]
     pub(crate) fn in_flight(&self, pane_id: &str) -> bool {
         self.panes.get(pane_id).is_some_and(|p| p.in_flight)
+    }
+
+    /// Whether live frames must be deferred: a read is in flight, or a restart awaits its
+    /// authoritative read from 0 (so no frame lands on the old screen meanwhile).
+    pub(crate) fn defers_live(&self, pane_id: &str) -> bool {
+        self.panes
+            .get(pane_id)
+            .is_some_and(|p| p.in_flight || p.from_zero)
+    }
+
+    /// Classify a live frame deferred by `defers_live`. A frame restarting the stream from byte
+    /// 0 behind our end voids the in-flight read (issued at the old stream's offset, so its reply
+    /// could be appended to the wrong screen or come back empty at an equal offset) and asks for
+    /// a read from 0; the frame itself is never trusted to prove the restart.
+    pub(crate) fn defer_live(
+        &mut self,
+        pane_id: &str,
+        local_offset: u64,
+        chunk: &TerminalChunk,
+    ) -> DeferredLive {
+        let action = classify_live_chunk(local_offset, chunk);
+        if action == LiveChunkAction::Apply && chunk.next_offset < local_offset {
+            let generation = self.next_id();
+            self.panes.insert(
+                pane_id.to_string(),
+                PaneCatchup {
+                    generation,
+                    from_zero: true,
+                    ..PaneCatchup::default()
+                },
+            );
+            return DeferredLive::RestartFromZero;
+        }
+        if action == LiveChunkAction::Ignore && !chunk.exited {
+            return DeferredLive::Ignore;
+        }
+        if let Some(p) = self.panes.get_mut(pane_id) {
+            if p.in_flight {
+                p.needs_rerun = true;
+            } else {
+                // Awaiting the read from 0, which will cover this frame.
+                return DeferredLive::Ignore;
+            }
+        }
+        DeferredLive::Rerun
     }
 
     /// Starts a read, or marks the in-flight one of this generation to run again afterwards.
@@ -152,16 +225,8 @@ impl CatchupTracker {
         Some(CatchupTicket {
             pane_id: pane_id.to_string(),
             generation: p.generation,
+            from_zero: p.from_zero,
         })
-    }
-
-    /// Live data arrived while a read of this generation was in flight.
-    pub(crate) fn mark_rerun(&mut self, pane_id: &str) {
-        if let Some(p) = self.panes.get_mut(pane_id)
-            && p.in_flight
-        {
-            p.needs_rerun = true;
-        }
     }
 
     pub(crate) fn finish(&mut self, ticket: &CatchupTicket, ok: bool) -> CatchupReply {
@@ -175,9 +240,12 @@ impl CatchupTracker {
         let rerun = std::mem::take(&mut p.needs_rerun);
         if ok {
             p.failures = 0;
+            p.from_zero = false;
             return CatchupReply::Apply { rerun };
         }
-        p.failures += 1;
+        // A trigger that arrived while this read was in flight is newer than the failed round:
+        // it gets a fresh bounded budget instead of being swallowed by an exhausted one.
+        p.failures = if rerun { 1 } else { p.failures + 1 };
         let Some(delay) = catchup_retry_delay(p.failures) else {
             p.failures = 0;
             return CatchupReply::Failed { retry: None };
@@ -378,7 +446,10 @@ mod tests {
         }
         assert_eq!(retries, 5);
         let r = t.begin("p").unwrap();
-        t.mark_rerun("p");
+        assert_eq!(
+            t.defer_live("p", 0, &chunk(10, b"0123456789")),
+            DeferredLive::Rerun
+        );
         assert_eq!(ok(&mut t, &r), CatchupReply::Apply { rerun: true });
         let r = t.begin("p").unwrap();
         let CatchupReply::Failed {
@@ -388,5 +459,109 @@ mod tests {
             panic!()
         };
         assert_eq!(Some(d), catchup_retry_delay(1));
+    }
+
+    #[test]
+    fn a_trigger_during_the_last_failed_retry_is_not_swallowed() {
+        let mut t = CatchupTracker::default();
+        // Use up all but the last retry.
+        for _ in 0..5 {
+            let r = t.begin("p").unwrap();
+            assert!(matches!(
+                t.finish(&r, false),
+                CatchupReply::Failed { retry: Some(_) }
+            ));
+        }
+        // The last allowed attempt is in flight when a gap / reconnect trigger arrives.
+        let last = t.begin("p").unwrap();
+        assert_eq!(t.begin("p"), None, "a trigger during the read is recorded");
+        // It fails: the round is exhausted, but the newer trigger still gets a retry.
+        let CatchupReply::Failed {
+            retry: Some((delay, timer)),
+        } = t.finish(&last, false)
+        else {
+            panic!("a trigger recorded during the failed read must keep a retry")
+        };
+        assert_eq!(Some(delay), catchup_retry_delay(1), "fresh bounded budget");
+        assert!(t.retry_due(&timer));
+        // Without a new trigger the budget still runs out.
+        let mut retries = 0;
+        loop {
+            let r = t.begin("p").unwrap();
+            match t.finish(&r, false) {
+                CatchupReply::Failed { retry: Some(_) } => retries += 1,
+                CatchupReply::Failed { retry: None } => break,
+                other => panic!("{other:?}"),
+            }
+        }
+        assert_eq!(retries, 4);
+    }
+
+    /// Wiring used by `apply_terminal_chunks` / `request_pane_catchup`: a live frame restarting
+    /// from 0 with an end behind ours while a read is in flight voids that read and the next one
+    /// re-reads from 0 and replaces the screen; nothing lands on the old screen meanwhile.
+    #[test]
+    fn restart_frame_during_a_read_voids_it_and_rereads_from_zero() {
+        let mut t = CatchupTracker::default();
+        let buffer_end = 500;
+        let old = t.begin("p").unwrap();
+        assert_eq!(old.read_offset(buffer_end), buffer_end);
+        assert!(!old.replaces_buffer());
+        // Runner B restarts at 0; its end (10) is behind ours.
+        assert_eq!(
+            t.defer_live("p", buffer_end, &chunk(10, b"0123456789")),
+            DeferredLive::RestartFromZero
+        );
+        // The old read (issued at A's offset) must not be consumed.
+        assert_eq!(ok(&mut t, &old), CatchupReply::Stale);
+        // Until the read from 0 succeeds, further live frames stay deferred, even one whose end
+        // passes ours and would otherwise be appended to A's screen.
+        assert!(t.defers_live("p"));
+        let mut ahead = chunk(600, &[b'x'; 590]);
+        ahead.pane_id = "p".into();
+        assert_eq!(t.defer_live("p", buffer_end, &ahead), DeferredLive::Ignore);
+        let fresh = t.begin("p").expect("the new generation reads at once");
+        assert_eq!(fresh.read_offset(buffer_end), 0);
+        assert!(fresh.replaces_buffer());
+        // A failed read from 0 retries from 0.
+        let CatchupReply::Failed {
+            retry: Some((_, timer)),
+        } = t.finish(&fresh, false)
+        else {
+            panic!()
+        };
+        assert!(t.retry_due(&timer));
+        let again = t.begin("p").unwrap();
+        assert!(again.replaces_buffer());
+        assert_eq!(
+            t.defer_live("p", 0, &chunk(700, b"0123456789")),
+            DeferredLive::Rerun
+        );
+        assert_eq!(ok(&mut t, &again), CatchupReply::Apply { rerun: true });
+        // Confirmed: back to reading from the buffer's end with live frames applied directly.
+        assert!(!t.defers_live("p"));
+        let next = t.begin("p").unwrap();
+        assert_eq!(next.read_offset(690), 690);
+        assert!(!next.replaces_buffer());
+    }
+
+    #[test]
+    fn ordinary_frames_during_a_read_only_rerun() {
+        let mut t = CatchupTracker::default();
+        let r = t.begin("p").unwrap();
+        assert_eq!(
+            t.defer_live("p", 100, &chunk(100, b"")),
+            DeferredLive::Ignore
+        );
+        assert_eq!(
+            t.defer_live("p", 100, &chunk(180, b"")),
+            DeferredLive::Rerun
+        );
+        // A frame at 0 whose end is not behind ours is not a suspicious restart.
+        assert_eq!(
+            t.defer_live("p", 5, &chunk(10, b"0123456789")),
+            DeferredLive::Rerun
+        );
+        assert_eq!(ok(&mut t, &r), CatchupReply::Apply { rerun: true });
     }
 }
