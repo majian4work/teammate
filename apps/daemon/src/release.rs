@@ -40,8 +40,9 @@ pub(crate) fn output_retry_etxtbsy(cmd: &mut Command) -> io::Result<Output> {
 
 /// Spawn and collect `cmd` output with `ETXTBSY` retries and a hard timeout.
 ///
-/// If the child does not exit within `timeout`, it is forcibly killed and reaped, and
-/// `Ok(None)` is returned.
+/// If the child does not exit within `timeout`, the child (and its process group on Unix) is
+/// forcibly killed and reaped, and `Ok(None)` is returned immediately without blocking on
+/// reader threads (so grandchildren that inherited stdout/stderr pipes cannot defeat the timeout).
 pub(crate) fn output_with_timeout_retry_etxtbsy(
     cmd: &mut Command,
     timeout: Duration,
@@ -50,6 +51,13 @@ pub(crate) fn output_with_timeout_retry_etxtbsy(
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // Put the probe in its own process group so timeout cleanup can SIGKILL the entire tree.
+        cmd.process_group(0);
+    }
 
     let mut child = {
         let mut spawned = None;
@@ -71,29 +79,51 @@ pub(crate) fn output_with_timeout_retry_etxtbsy(
         spawned.expect("spawn loop either broke with child or returned Err")
     };
 
-    let stdout_reader = child.stdout.take().map(|mut pipe| {
+    let (stdout_tx, stdout_rx) = std::sync::mpsc::channel();
+    if let Some(mut pipe) = child.stdout.take() {
         std::thread::spawn(move || {
             let mut buf = Vec::new();
             let _ = pipe.read_to_end(&mut buf);
-            buf
-        })
-    });
-    let stderr_reader = child.stderr.take().map(|mut pipe| {
+            let _ = stdout_tx.send(buf);
+        });
+    } else {
+        drop(stdout_tx);
+    }
+
+    let (stderr_tx, stderr_rx) = std::sync::mpsc::channel();
+    if let Some(mut pipe) = child.stderr.take() {
         std::thread::spawn(move || {
             let mut buf = Vec::new();
             let _ = pipe.read_to_end(&mut buf);
-            buf
-        })
-    });
+            let _ = stderr_tx.send(buf);
+        });
+    } else {
+        drop(stderr_tx);
+    }
 
     let deadline = Instant::now() + timeout;
     let status = loop {
         match child.try_wait()? {
-            Some(status) => break Some(status),
+            Some(status) => break status,
             None if Instant::now() >= deadline => {
+                #[cfg(unix)]
+                {
+                    unsafe extern "C" {
+                        fn kill(pid: i32, sig: i32) -> i32;
+                    }
+                    let pid = child.id();
+                    if pid > 0 && pid <= i32::MAX as u32 {
+                        // SIGKILL (9) to the negative pgid kills the child and any grandchildren.
+                        unsafe {
+                            let _ = kill(-(pid as i32), 9);
+                        }
+                    }
+                }
                 let _ = child.kill();
                 let _ = child.wait();
-                break None;
+                // Do NOT join the pipe reader threads on timeout: a grandchild (e.g. ping.exe
+                // spawned by cmd.exe on Windows) may still hold the write end of stdout/stderr.
+                return Ok(None);
             }
             None => {
                 let remaining = deadline.saturating_duration_since(Instant::now());
@@ -102,14 +132,12 @@ pub(crate) fn output_with_timeout_retry_etxtbsy(
         }
     };
 
-    let stdout = stdout_reader
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
-    let stderr = stderr_reader
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
+    // Bounded drain after normal exit so an unexpected grandchild holding a pipe cannot hang us.
+    let drain_budget = Duration::from_millis(500);
+    let stdout = stdout_rx.recv_timeout(drain_budget).unwrap_or_default();
+    let stderr = stderr_rx.recv_timeout(drain_budget).unwrap_or_default();
 
-    Ok(status.map(|status| Output {
+    Ok(Some(Output {
         status,
         stdout,
         stderr,
@@ -1782,10 +1810,12 @@ mod tests {
     #[test]
     fn fu106_exec_probe_times_out_and_kills_hanging_candidate() {
         let tmp = tempfile::tempdir().expect("tempdir");
+        // Intentionally spawn a grandchild (`sleep` / `ping`) that inherits stdout/stderr
+        // pipes so the test also proves timeout cleanup does not block waiting on grandchildren.
         #[cfg(unix)]
         let cand = {
             let p = tmp.path().join("tmated");
-            std::fs::write(&p, b"#!/bin/sh\nexec sleep 30\n").expect("write hanging script");
+            std::fs::write(&p, b"#!/bin/sh\nsleep 30\n").expect("write hanging script");
             p
         };
         #[cfg(windows)]
