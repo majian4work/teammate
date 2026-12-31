@@ -1694,6 +1694,10 @@ mod fu68_pane_causal_tests {
     /// single `fn` helper, or `mod tests;` declaration) while preserving all surrounding
     /// production code and 1-based line numbers.
     fn strip_cfg_test_items(src: &str) -> Vec<(usize, &str)> {
+        // Whole-file test modules (`#![cfg(test)]`) contain no production code.
+        if src.lines().any(|l| l.trim() == "#![cfg(test)]") {
+            return Vec::new();
+        }
         let mut out = Vec::new();
         let mut skipping = false;
         let mut saw_open_brace = false;

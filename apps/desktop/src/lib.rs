@@ -1288,10 +1288,8 @@ pub struct TmateApp {
     pub(crate) rename_team_member_alias_input: Entity<InputState>,
     pub(crate) daemon_reconnecting: bool,
     pub(crate) dirty_output_panes: std::collections::HashSet<String>,
-    pub(crate) catchup_in_flight: std::collections::HashSet<String>,
-    pub(crate) catchup_needs_rerun: std::collections::HashSet<String>,
-    /// Consecutive failed catch-up reads per visible pane (bounded retry backoff).
-    pub(crate) catchup_failures: std::collections::HashMap<String, u32>,
+    /// Per-pane authoritative catch-up reads: generation, in-flight, rerun and retry backoff.
+    pub(crate) catchup: app::catchup::CatchupTracker,
     pub(crate) sync_flush_timers: std::collections::HashSet<String>,
     pub(crate) predict_expire_timers: std::collections::HashSet<String>,
     pub(crate) last_synced_visible_panes: Vec<String>,
@@ -2167,9 +2165,7 @@ impl TmateApp {
             rename_team_member_alias_input,
             daemon_reconnecting: false,
             dirty_output_panes: std::collections::HashSet::new(),
-            catchup_in_flight: std::collections::HashSet::new(),
-            catchup_needs_rerun: std::collections::HashSet::new(),
-            catchup_failures: std::collections::HashMap::new(),
+            catchup: Default::default(),
             sync_flush_timers: std::collections::HashSet::new(),
             predict_expire_timers: std::collections::HashSet::new(),
             last_synced_visible_panes: Vec::new(),

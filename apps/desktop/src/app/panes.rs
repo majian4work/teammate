@@ -1,4 +1,6 @@
-use super::catchup::{LiveChunkAction, catchup_retry_delay, classify_live_chunk, runner_replaced};
+use super::catchup::{
+    CatchupReply, LiveChunkAction, RetryTicket, classify_live_chunk, runner_replaced,
+};
 use crate::*;
 
 /// Returns `true` when `sess.title` was explicitly provided by the user (e.g.
@@ -406,6 +408,7 @@ impl TmateApp {
             }
             self.open_terminal_tabs.retain(|id| id != &sid);
             self.terminal_buffers.remove(&sid);
+            self.catchup.remove(&sid);
             self.input_txs.remove(&sid);
             // Optimistically mark completed so the sidebar & tabs update immediately without
             // waiting on remote Mesh/SSH stop round-trips.
@@ -541,6 +544,7 @@ impl TmateApp {
             sess.status = PaneStatus::Completed;
         }
         self.terminal_buffers.remove(&sid);
+        self.catchup.remove(&sid);
 
         // Clear client-local zoom if the zoomed pane was closed or <= 1 live pane remains in the tab.
         if self.zoomed_pane_id.as_deref() == Some(sid.as_str()) {
@@ -1521,16 +1525,18 @@ impl TmateApp {
         let mut sync_panes: Vec<String> = Vec::new();
 
         for chunk in chunks {
-            if is_live_push && self.catchup_in_flight.contains(&chunk.pane_id) {
+            if is_live_push && self.catchup.in_flight(&chunk.pane_id) {
                 // Defer live frames while an authoritative catch-up RPC is in flight so live
-                // chunks can never race ahead of and invalidate the catch-up offset.
+                // chunks can never race ahead of and invalidate the catch-up offset; anything
+                // that would not be ignored (newer end, an end behind us, exit) reads again.
                 let cur_offset = self
                     .terminal_buffers
                     .get(&chunk.pane_id)
                     .map(|b| b.next_offset)
                     .unwrap_or(0);
-                if chunk.next_offset > cur_offset || chunk.exited {
-                    self.catchup_needs_rerun.insert(chunk.pane_id.clone());
+                if classify_live_chunk(cur_offset, chunk) != LiveChunkAction::Ignore || chunk.exited
+                {
+                    self.catchup.mark_rerun(&chunk.pane_id);
                 }
                 continue;
             }
@@ -1564,9 +1570,12 @@ impl TmateApp {
 
             if chunk.next_offset < buf.next_offset {
                 // An authoritative catch-up behind us, or a replacement runner's live stream
-                // restarting at byte 0.
+                // restarting at byte 0 (which also voids catch-up state of the old stream).
                 let (cols, rows) = viewport_size.unwrap_or((120, 32));
                 buf.reset_for_runner_restart(cols as usize, rows as usize);
+                if is_live_push {
+                    self.catchup.reset(&chunk.pane_id);
+                }
             }
 
             self.dirty_output_panes.remove(&chunk.pane_id);
@@ -1717,9 +1726,9 @@ impl TmateApp {
     }
 
     pub(crate) fn request_pane_catchup(&mut self, pane_id: String, cx: &mut Context<Self>) {
-        if !self.catchup_in_flight.insert(pane_id.clone()) {
+        let Some(ticket) = self.catchup.begin(&pane_id) else {
             return;
-        }
+        };
         let offset = self
             .terminal_buffers
             .get(&pane_id)
@@ -1736,36 +1745,40 @@ impl TmateApp {
                 })
                 .await;
             let _ = weak.update(cx, |this, cx| {
-                this.catchup_in_flight.remove(&pane_id);
-                let chunk = match chunk_res {
-                    Ok(chunk) => {
-                        this.catchup_failures.remove(&pane_id);
-                        Some(chunk)
+                let rerun = match this.catchup.finish(&ticket, chunk_res.is_ok()) {
+                    // Issued for a buffer that was since reset or closed.
+                    CatchupReply::Stale => return,
+                    CatchupReply::Failed { retry } => {
+                        this.dirty_output_panes.insert(pane_id.clone());
+                        if let Some((delay, timer)) = retry {
+                            this.schedule_catchup_retry(delay, timer, cx);
+                        }
+                        false
                     }
-                    Err(_) => {
-                        this.retry_failed_catchup(pane_id.clone(), cx);
-                        None
+                    CatchupReply::Apply { rerun } => {
+                        if let Ok(chunk) = chunk_res
+                            && (!chunk.data.is_empty()
+                                || chunk.exited
+                                || chunk.next_offset != offset)
+                        {
+                            let answerbacks = this.apply_terminal_chunks(&[chunk], false, cx);
+                            for (sid, bytes) in answerbacks {
+                                let c = Arc::clone(&this.client);
+                                let rt_ans = Arc::clone(&this.runtime);
+                                cx.background_executor()
+                                    .spawn(async move {
+                                        let _ = rt_ans.block_on(async move {
+                                            c.write_terminal(sid, bytes).await
+                                        });
+                                    })
+                                    .detach();
+                            }
+                            cx.notify();
+                        }
+                        rerun
                     }
                 };
-                if let Some(chunk) = chunk
-                    && (!chunk.data.is_empty() || chunk.exited || chunk.next_offset != offset)
-                {
-                    let answerbacks = this.apply_terminal_chunks(&[chunk], false, cx);
-                    for (sid, bytes) in answerbacks {
-                        let c = Arc::clone(&this.client);
-                        let rt_ans = Arc::clone(&this.runtime);
-                        cx.background_executor()
-                            .spawn(async move {
-                                let _ = rt_ans
-                                    .block_on(async move { c.write_terminal(sid, bytes).await });
-                            })
-                            .detach();
-                    }
-                    cx.notify();
-                }
-                if this.catchup_needs_rerun.remove(&pane_id)
-                    && this.last_synced_visible_panes.contains(&pane_id)
-                {
+                if rerun && this.last_synced_visible_panes.contains(&pane_id) {
                     this.request_pane_catchup(pane_id, cx);
                 }
             });
@@ -1775,25 +1788,22 @@ impl TmateApp {
 
     /// A failed catch-up read leaves nothing that would re-announce the pane (the daemon's pump
     /// already moved past the announced end), so a still-visible pane retries with bounded
-    /// backoff; after that it stays dirty and the next show or announcement reads again.
-    fn retry_failed_catchup(&mut self, pane_id: String, cx: &mut Context<Self>) {
-        self.dirty_output_panes.insert(pane_id.clone());
-        let attempts = self.catchup_failures.entry(pane_id.clone()).or_insert(0);
-        *attempts += 1;
-        let Some(delay) = catchup_retry_delay(*attempts) else {
-            self.catchup_failures.remove(&pane_id);
-            return;
-        };
+    /// backoff; after that it stays dirty and the next show or announcement reads again. The
+    /// timer only fires if no newer read, reset or close superseded it.
+    fn schedule_catchup_retry(
+        &mut self,
+        delay: Duration,
+        timer: RetryTicket,
+        cx: &mut Context<Self>,
+    ) {
         cx.spawn(async move |weak, cx| {
             cx.background_executor().timer(delay).await;
             let _ = weak.update(cx, |this, cx| {
-                if this.catchup_failures.contains_key(&pane_id)
-                    && this.dirty_output_panes.contains(&pane_id)
-                    && this.last_synced_visible_panes.contains(&pane_id)
+                if this.catchup.retry_due(&timer)
+                    && this.dirty_output_panes.contains(&timer.pane_id)
+                    && this.last_synced_visible_panes.contains(&timer.pane_id)
                 {
-                    this.request_pane_catchup(pane_id, cx);
-                } else {
-                    this.catchup_failures.remove(&pane_id);
+                    this.request_pane_catchup(timer.pane_id, cx);
                 }
             });
         })
@@ -1821,8 +1831,12 @@ impl TmateApp {
                 && buf.next_offset > 0
             {
                 buf.reset_for_runner_restart(cols as usize, rows as usize);
-                replaced.push(pane.id.clone());
             }
+            // Void reads and retry timers of the old runner even when nothing was cached yet,
+            // so an in-flight read of the old stream can neither fill nor block the new one,
+            // and read the new stream from its start.
+            self.catchup.reset(&pane.id);
+            replaced.push(pane.id.clone());
         }
         for pid in replaced {
             if self.last_synced_visible_panes.contains(&pid) {

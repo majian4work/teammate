@@ -755,6 +755,18 @@ impl TmatedEngine {
         }
     }
 
+    /// A live remote pane on an Online peer that some L1 subscriber is viewing: exactly the
+    /// condition under which `ensure_pane_output_pumps` would (re)start its pump.
+    fn remote_pump_should_run(&self, pane_id: &str) -> bool {
+        let Ok(Some(pane)) = self.store.get_pane(pane_id) else {
+            return false;
+        };
+        pane.status.is_live()
+            && self.peer_mesh_addr(&pane.server_id).is_some()
+            && self.active_l1_subscribers.load(Ordering::SeqCst) > 0
+            && self.is_pane_viewed_by_any_subscriber(pane_id)
+    }
+
     fn spawn_pane_output_pump(self: &Arc<Self>, pane_id: String) {
         let mut pumps = self
             .pane_output_pumps
@@ -926,7 +938,31 @@ impl TmatedEngine {
                     ClientResponse::Error { code, .. }
                         if code == "not_found" || code == "pane_inactive" =>
                     {
-                        break;
+                        // A remote read fails this way while its peer is Offline. Reconnect
+                        // reconciliation may already have run `spawn_pane_output_pump`, seen
+                        // this pump still registered and skipped; so decide under the pump-map
+                        // lock (which that spawn also takes after marking the peer Online)
+                        // whether the pane is routable and viewed again, and keep running.
+                        let mut map = engine
+                            .pane_output_pumps
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        if !engine.remote_pump_should_run(&pane_id) {
+                            map.remove(&pane_id);
+                            deregistered = true;
+                            break;
+                        }
+                        drop(map);
+                        let sleep_ms = backoff_ms;
+                        backoff_ms = (backoff_ms * 2).min(2000);
+                        tokio::select! {
+                            _ = tokio::time::sleep(std::time::Duration::from_millis(sleep_ms)) => {}
+                            _ = shutdown_rx.changed() => {
+                                if *shutdown_rx.borrow() {
+                                    break;
+                                }
+                            }
+                        }
                     }
                     ClientResponse::Error { code, .. }
                         if !is_remote && code == "runner_unreachable" =>
@@ -3997,6 +4033,9 @@ pub(crate) fn validate_local_self_evolve_ownership(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod pump_tests;
 
 #[cfg(test)]
 pub(crate) mod env_sync_tests {
