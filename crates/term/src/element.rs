@@ -343,6 +343,8 @@ fn row_segments(row: &RenderRow) -> Vec<RowSegment> {
 struct CursorCell<'a> {
     start_col: usize,
     cols: usize,
+    /// The run under the cursor (also for blank cells, whose background still matters).
+    run: Option<&'a RenderRun>,
     glyph: Option<(char, &'a RenderRun)>,
 }
 
@@ -355,6 +357,7 @@ fn cursor_cell(row: &RenderRow, col: usize) -> CursorCell<'_> {
                 return CursorCell {
                     start_col: start,
                     cols: width,
+                    run: Some(run),
                     glyph: (!ch.is_whitespace()).then_some((ch, run)),
                 };
             }
@@ -364,8 +367,79 @@ fn cursor_cell(row: &RenderRow, col: usize) -> CursorCell<'_> {
     CursorCell {
         start_col: col,
         cols: 1,
+        run: None,
         glyph: None,
     }
+}
+
+impl CursorCell<'_> {
+    /// Painted `(background, foreground)` of the cell; inverse video is already resolved into the
+    /// run, and the palette default background paints as the terminal background.
+    fn colors(&self, palette_default_bg: Hsla, term_bg: Hsla, term_fg: Hsla) -> (Hsla, Hsla) {
+        let bg = self
+            .run
+            .map(|r| rgb_to_hsla(r.bg))
+            .filter(|bg| *bg != palette_default_bg)
+            .unwrap_or(term_bg);
+        let fg = self.run.map(|r| rgb_to_hsla(r.fg)).unwrap_or(term_fg);
+        (bg, fg)
+    }
+}
+
+/// WCAG 2 contrast ratio (1.0..=21.0) between two opaque colors.
+fn contrast_ratio(a: Hsla, b: Hsla) -> f32 {
+    fn luminance(c: Hsla) -> f32 {
+        let c = Rgba::from(c);
+        let lin = |v: f32| {
+            if v <= 0.03928 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * lin(c.r) + 0.7152 * lin(c.g) + 0.0722 * lin(c.b)
+    }
+    let (la, lb) = (luminance(a), luminance(b));
+    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+}
+
+/// Below this ratio against the cell background the theme caret is swapped for a cell color.
+const MIN_CARET_CONTRAST: f32 = 3.0;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct CaretColors {
+    /// Fill of a block cursor and stroke of beam / underline / hollow cursors.
+    caret: Hsla,
+    /// Glyph redrawn inside a block cursor.
+    glyph: Hsla,
+}
+
+/// Picks cursor colors from the theme caret and the actual painted colors of the cell under it
+/// (inverse video already resolved). The theme caret (near-white on dark) is kept whenever it
+/// stands out from the cell; on light or inverse-video cells the best-contrasting of the cell
+/// foreground and terminal background takes over, so the cursor never melts into the cell.
+fn caret_colors(theme_caret: Hsla, cell_bg: Hsla, cell_fg: Hsla, term_bg: Hsla) -> CaretColors {
+    let best = |candidates: &[Hsla], against: Hsla| {
+        candidates
+            .iter()
+            .copied()
+            .fold((theme_caret, 0.0f32), |(best, best_ratio), c| {
+                let ratio = contrast_ratio(c, against);
+                if ratio > best_ratio {
+                    (c, ratio)
+                } else {
+                    (best, best_ratio)
+                }
+            })
+            .0
+    };
+    let caret = if contrast_ratio(theme_caret, cell_bg) >= MIN_CARET_CONTRAST {
+        theme_caret
+    } else {
+        best(&[theme_caret, cell_fg, term_bg], cell_bg)
+    };
+    let glyph = best(&[term_bg, cell_bg, cell_fg, theme_caret], caret);
+    CaretColors { caret, glyph }
 }
 
 fn run_text_style(
@@ -1001,7 +1075,11 @@ fn paint_terminal(
         let cx0 = origin_x + cell_width * cell.start_col as f32;
         let cy0 = origin_y + line_height * snapshot.cursor.row as f32;
         let span = cell_width * cell.cols as f32;
-        let cursor_color = snapshot.cursor_color;
+        let (cell_bg, cell_fg) = cell.colors(palette_default_bg, default_bg, default_fg);
+        let CaretColors {
+            caret: cursor_color,
+            glyph: glyph_color,
+        } = caret_colors(snapshot.cursor_color, cell_bg, cell_fg, default_bg);
         let effective_shape = match (snapshot.cursor.shape, focused) {
             (TermCursorShape::Block, false) => TermCursorShape::HollowBlock,
             (s, _) => s,
@@ -1024,7 +1102,7 @@ fn paint_terminal(
                             cy0,
                             span,
                             line_height,
-                            default_bg,
+                            glyph_color,
                             window,
                         );
                     } else {
@@ -1035,7 +1113,7 @@ fn paint_terminal(
                             snapshot.font_size,
                             &[TextRun {
                                 len: glyph.len(),
-                                color: default_bg,
+                                color: glyph_color,
                                 background_color: None,
                                 underline: None,
                                 strikethrough: None,
@@ -1522,6 +1600,73 @@ mod tests {
         assert_eq!(at(3), (3, 1, None));
         assert_eq!(at(4), (4, 1, Some('b')));
         assert_eq!(at(20), (20, 1, None));
+    }
+
+    /// Caret colors for the cell under the cursor, resolved like the paint path does.
+    fn caret_at(input: &str, col: usize) -> (CaretColors, Hsla) {
+        let mut grid = TermGrid::new(40, 3);
+        grid.feed(input.as_bytes());
+        let (rows, cursor) = grid.snapshot_rows();
+        let term_bg = rgb_to_hsla(crate::palette::DEFAULT_BG);
+        let cell = cursor_cell(&rows[cursor.row], col);
+        let (cell_bg, cell_fg) =
+            cell.colors(term_bg, term_bg, rgb_to_hsla(crate::palette::DEFAULT_FG));
+        (
+            caret_colors(theme_caret(), cell_bg, cell_fg, term_bg),
+            cell_bg,
+        )
+    }
+
+    /// Near-white Teammate Dark foreground, the theme caret on dark.
+    fn theme_caret() -> Hsla {
+        rgb_to_hsla(alacritty_terminal::vte::ansi::Rgb {
+            r: 0xe6,
+            g: 0xe9,
+            b: 0xef,
+        })
+    }
+
+    fn assert_legible(c: CaretColors, cell_bg: Hsla, what: &str) {
+        let caret = contrast_ratio(c.caret, cell_bg);
+        let glyph = contrast_ratio(c.glyph, c.caret);
+        assert!(caret >= MIN_CARET_CONTRAST, "{what}: caret vs cell {caret}");
+        assert!(glyph >= 4.5, "{what}: block glyph vs caret {glyph}");
+    }
+
+    #[test]
+    fn caret_stays_theme_near_white_on_default_dark_cells() {
+        let term_bg = rgb_to_hsla(crate::palette::DEFAULT_BG);
+        for (input, col) in [
+            ("ab", 0),
+            ("ab", 2),
+            ("a中b", 2),
+            ("\x1b[48;2;40;30;90mx\x1b[0m", 0),
+        ] {
+            let (c, bg) = caret_at(input, col);
+            assert_eq!(c.caret, theme_caret(), "{input:?}@{col}");
+            assert_legible(c, bg, input);
+            if bg == term_bg {
+                assert_eq!(c.glyph, term_bg, "{input:?}@{col}");
+            }
+        }
+    }
+
+    // Regression (tmsg-21fbccfdfbbd P2): on inverse-video cells (vim visual, less status, htop
+    // header) the cell background is the default foreground, so a near-white caret vanished.
+    #[test]
+    fn caret_switches_on_inverse_and_light_cells() {
+        for (input, col) in [
+            ("\x1b[7mselected\x1b[0m", 0),
+            ("\x1b[7m        \x1b[0m", 3),
+            ("\x1b[7m中文\x1b[0m", 1),
+            ("\x1b[47;30mlight\x1b[0m", 1),
+            ("\x1b[48;2;250;250;250mx\x1b[0m", 0),
+            ("\x1b[43;30mwarn\x1b[0m", 0),
+        ] {
+            let (c, bg) = caret_at(input, col);
+            assert_ne!(c.caret, theme_caret(), "{input:?}@{col}");
+            assert_legible(c, bg, input);
+        }
     }
 
     #[test]

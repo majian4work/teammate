@@ -26,7 +26,7 @@ Feature views MUST NEVER hardcode hex/RGB colors. GPUI views read `cx.theme()`; 
 | **Hairline Border** | `#2d323b` | `border` | `--tm-border-subtle` | Panel dividers, popover outlines |
 | **Input Border** | `#363c48` | `input` | `--tm-border-input` | Text fields, auto-growing textareas |
 | **Primary Accent** | `indigo-500` | `primary` / `ring` | `--tm-accent` | Primary CTA, focus ring, live session dot, links |
-| **Foreground / Muted** | Theme default | `foreground` / `muted_foreground` | `--tm-fg` / `--tm-fg-muted` | Primary copy vs secondary metadata & offline state; `foreground` is also the opaque terminal cursor (a block cursor redraws its glyph in the terminal background) |
+| **Foreground / Muted** | Theme default | `foreground` / `muted_foreground` | `--tm-fg` / `--tm-fg-muted` | Primary copy vs secondary metadata & offline state; `foreground` is also the opaque terminal cursor, swapped for the best-contrasting cell color when it falls below 3:1 against a light/reverse-video cell (a block cursor redraws its glyph in a contrasting color) |
 | **Semantic Status** | Theme default | `green` / `yellow` / `red` / `blue` | `--tm-status-*` | Online/running, needs approval/warning, error/destructive, address chip |
 
 ### Live vs Offline State Grammar
