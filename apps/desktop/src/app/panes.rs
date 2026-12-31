@@ -1,5 +1,118 @@
 use crate::*;
 
+/// Returns `true` when `sess.title` was explicitly provided by the user (e.g.
+/// `tmate run --title lead ...`), rather than left empty, set to a generic shell label,
+/// auto-generated as `{agent_label} · {workspace_name}` by the daemon, or set to a bare
+/// agent/shell command name itself.
+pub(crate) fn is_user_specified_pane_title(sess: &PaneRecord) -> bool {
+    let raw = sess.title.trim();
+    if raw.is_empty()
+        || raw.eq_ignore_ascii_case("login shell")
+        || raw.starts_with("Login Shell")
+        || raw.eq_ignore_ascii_case("shell")
+    {
+        return false;
+    }
+
+    // Daemon default title when `--title` is omitted: `"{agent_label} · {workspace_name}"`.
+    if !sess.agent_label.trim().is_empty()
+        && !sess.workspace_name.trim().is_empty()
+        && raw.eq_ignore_ascii_case(&format!(
+            "{} · {}",
+            sess.agent_label.trim(),
+            sess.workspace_name.trim()
+        ))
+    {
+        return false;
+    }
+
+    let cleaned = clean_terminal_tab_title(raw);
+    let lower = cleaned.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+
+    if !sess.agent_label.trim().is_empty() && lower == sess.agent_label.trim().to_ascii_lowercase()
+    {
+        return false;
+    }
+    if let Some(detected) = sess.detected_agent.as_deref()
+        && !detected.trim().is_empty()
+        && lower == detected.trim().to_ascii_lowercase()
+    {
+        return false;
+    }
+    if let Some(agent_name) = detect_agent_from_title(&cleaned)
+        && lower == agent_name.to_ascii_lowercase()
+    {
+        return false;
+    }
+
+    !matches!(
+        lower.as_str(),
+        "copilot"
+            | "copilot-cli"
+            | "github copilot"
+            | "claude"
+            | "claude-code"
+            | "claude code"
+            | "codex"
+            | "codex-cli"
+            | "gemini"
+            | "gemini-cli"
+            | "opencode"
+            | "open-code"
+            | "aider"
+            | "goose"
+            | "amp"
+            | "cursor"
+            | "kiro"
+            | "cline"
+            | "bash"
+            | "zsh"
+            | "fish"
+            | "sh"
+            | "pwsh"
+            | "powershell"
+            | "cmd"
+    )
+}
+
+/// Resolve the display title for a terminal tab in strict priority order:
+/// 1. User-specified pane title (`--title ...`),
+/// 2. Live OSC 0/2 terminal title,
+/// 3. Working directory basename,
+/// 4. Server default shell basename (fallback `"shell"`).
+pub(crate) fn resolve_pane_display_title(
+    sess: &PaneRecord,
+    osc_title: Option<&str>,
+    cwd: &str,
+    default_shell: Option<&str>,
+) -> String {
+    if is_user_specified_pane_title(sess) {
+        return clean_terminal_tab_title(sess.title.trim());
+    }
+    if let Some(osc) = osc_title {
+        let cleaned = clean_terminal_tab_title(osc);
+        if !cleaned.is_empty() {
+            return cleaned;
+        }
+    }
+    let trimmed_cwd = cwd.trim().trim_end_matches(['/', '\\']);
+    if let Some(name) = trimmed_cwd
+        .rsplit(['/', '\\'])
+        .next()
+        .filter(|s| !s.is_empty())
+    {
+        return name.to_string();
+    }
+    default_shell
+        .and_then(|s| s.rsplit(['/', '\\']).next())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("shell")
+        .to_string()
+}
+
 impl TmateApp {
     pub(crate) fn is_self_evolve_pane(sess: &PaneRecord) -> bool {
         sess.workspace_name.starts_with("self-evolve-")
@@ -106,41 +219,33 @@ impl TmateApp {
         ))
     }
 
-    /// Prefer the live OSC 0/2 terminal title (e.g. current command or shell prompt title)
-    /// when available; otherwise prefer a custom session title, or fall back to the working
-    /// directory basename / shell name instead of generic `"Login Shell"`.
+    /// Display title priority:
+    /// 1. Explicit user-specified pane title (e.g. `tmate run --title lead ...`),
+    /// 2. Live OSC 0/2 terminal title,
+    /// 3. Current working directory basename,
+    /// 4. Default shell basename (fallback `"shell"`).
     pub(crate) fn pane_display_title(&self, sess: &PaneRecord) -> String {
-        if let Some(title) = self
+        let osc_title = self
             .terminal_buffers
             .get(&sess.id)
-            .and_then(|b| b.grid.title())
-        {
-            return clean_terminal_tab_title(&title);
-        }
-        let raw = sess.title.trim();
-        let is_generic_shell = raw.is_empty()
-            || raw.eq_ignore_ascii_case("login shell")
-            || raw.starts_with("Login Shell");
-        if !is_generic_shell {
-            return clean_terminal_tab_title(raw);
-        }
+            .and_then(|b| b.grid.title());
         let cwd = self.pane_display_cwd(sess);
-        let trimmed_cwd = cwd.trim().trim_end_matches(['/', '\\']);
-        if let Some(name) = trimmed_cwd
-            .rsplit(['/', '\\'])
-            .next()
-            .filter(|s| !s.is_empty())
-        {
-            return name.to_string();
-        }
-        self.snapshot
+        let default_shell = self
+            .snapshot
             .servers
             .iter()
             .find(|s| s.id == sess.server_id)
-            .and_then(|s| s.capabilities.default_shell.rsplit(['/', '\\']).next())
-            .filter(|s| !s.is_empty())
-            .unwrap_or("shell")
-            .to_string()
+            .map(|s| s.capabilities.default_shell.as_str());
+        resolve_pane_display_title(sess, osc_title.as_deref(), &cwd, default_shell)
+    }
+
+    /// Cleaned live OSC 0/2 terminal title, if any.
+    pub(crate) fn pane_osc_title(&self, sess: &PaneRecord) -> Option<String> {
+        self.terminal_buffers
+            .get(&sess.id)
+            .and_then(|b| b.grid.title())
+            .map(|t| clean_terminal_tab_title(&t))
+            .filter(|t| !t.is_empty())
     }
 
     /// Prefer the live OSC 7 working directory reported by the shell when available.

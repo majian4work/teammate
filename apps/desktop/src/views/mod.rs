@@ -18,7 +18,6 @@ pub(crate) use gpui_kit::component::{
     v_flex,
 };
 pub(crate) use gpui_kit::*;
-pub(crate) use std::collections::HashMap;
 pub(crate) use tmate_domain::{ApprovalStatus, PaneStatus, ServerStatus};
 pub(crate) use tmate_i18n::{Locale, TextKey, t};
 
@@ -226,11 +225,7 @@ pub(crate) fn render_addr_chip(
         .child(label.into())
 }
 
-pub(crate) fn agent_tab_color(
-    agent: &str,
-    duplicate_index: usize,
-    theme: &gpui_kit::component::Theme,
-) -> Hsla {
+pub(crate) fn agent_tab_color(agent: &str, theme: &gpui_kit::component::Theme) -> Hsla {
     let palette = [
         theme.blue,
         theme.green,
@@ -239,7 +234,7 @@ pub(crate) fn agent_tab_color(
         theme.magenta,
         theme.primary,
     ];
-    let base_idx = match agent {
+    let idx = match agent {
         "Copilot" => 0,
         "OpenCode" => 1,
         "Claude" => 2,
@@ -258,7 +253,7 @@ pub(crate) fn agent_tab_color(
             hash % palette.len()
         }
     };
-    palette[(base_idx + duplicate_index) % palette.len()]
+    palette[idx]
 }
 
 /// Tier A — Page header text action button (`xsmall` 12px text + 24px height).

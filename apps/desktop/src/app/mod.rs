@@ -1,5 +1,5 @@
 mod automation;
-mod panes;
+pub(crate) mod panes;
 mod prefs;
 pub(crate) mod servers;
 pub(crate) mod shell;

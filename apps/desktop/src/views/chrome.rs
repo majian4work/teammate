@@ -538,7 +538,6 @@ impl TmateApp {
             });
             let mut seen_tab_keys: std::collections::HashSet<(String, u32)> =
                 std::collections::HashSet::new();
-            let mut seen_tab_agents: HashMap<String, usize> = HashMap::new();
             for (idx, tab_sid) in self.open_terminal_tabs.iter().enumerate() {
                 let Some(sess) = self
                     .snapshot
@@ -561,12 +560,9 @@ impl TmateApp {
                 let select_sid = tab_sid.clone();
                 let close_sid = tab_sid.clone();
                 let tab_agent = self.pane_detected_agent(sess);
-                let agent_color = tab_agent.as_deref().map(|agent| {
-                    let count = seen_tab_agents.entry(agent.to_string()).or_insert(0);
-                    let dup_idx = *count;
-                    *count += 1;
-                    agent_tab_color(agent, dup_idx, cx.theme())
-                });
+                let agent_color = tab_agent
+                    .as_deref()
+                    .map(|agent| agent_tab_color(agent, cx.theme()));
                 let tab_icon_color = match sess.status {
                     PaneStatus::NeedsApproval | PaneStatus::WaitingCredential => cx.theme().warning,
                     PaneStatus::Failed => cx.theme().danger,
@@ -584,18 +580,66 @@ impl TmateApp {
                 });
                 let is_lead_tab = self.is_workspace_lead_pane(sess.workspace_key(), &sess.id);
                 let dir_label = self.pane_display_title(sess);
+                let osc_title = self.pane_osc_title(sess);
+                let full_cwd = self.pane_display_cwd(sess);
+                let full_addr = self.pane_tab_addr_label(sess);
 
-                let pref_tab_w = if tab_agent.is_some() {
-                    px(200.0)
-                } else {
-                    px(168.0)
-                };
+                let attention_indicator =
+                    crate::pane_attention_dot_kind(sess).map(|kind| match kind {
+                        crate::AttentionDotKind::NeedsApproval => (
+                            cx.theme().warning,
+                            t(self.locale, TextKey::AgentWaitingApproval).to_string(),
+                        ),
+                        crate::AttentionDotKind::UnreadCompleted => (
+                            cx.theme().primary,
+                            t(self.locale, TextKey::AgentCompletedUnread).to_string(),
+                        ),
+                        crate::AttentionDotKind::ActiveTool => {
+                            let tool = sess.active_tool.as_deref().unwrap_or("");
+                            (
+                                cx.theme().info,
+                                format!("{} {}", t(self.locale, TextKey::AgentRunningTool), tool)
+                                    .trim()
+                                    .to_string(),
+                            )
+                        }
+                    });
+                let status_text = attention_indicator
+                    .as_ref()
+                    .map(|(_, tip)| tip.clone())
+                    .unwrap_or_else(|| {
+                        let key = match sess.status {
+                            PaneStatus::Starting => TextKey::PaneStatusStarting,
+                            PaneStatus::Running => TextKey::PaneStatusRunning,
+                            PaneStatus::Idle => TextKey::PaneStatusIdle,
+                            PaneStatus::NeedsApproval => TextKey::AgentWaitingApproval,
+                            PaneStatus::WaitingCredential => TextKey::PaneStatusWaitingCredential,
+                            PaneStatus::Completed => TextKey::PaneStatusCompleted,
+                            PaneStatus::Failed => TextKey::PaneStatusFailed,
+                            PaneStatus::UnknownOffline => TextKey::PaneStatusOffline,
+                        };
+                        t(self.locale, key).to_string()
+                    });
+
+                let tip_title = dir_label.clone();
+                let tip_osc = osc_title.filter(|o| o != &dir_label);
+                let tip_agent = tab_agent.clone();
+                let tip_agent_color = agent_color;
+                let tip_addr = full_addr;
+                let tip_cwd = (!full_cwd.trim().is_empty()).then_some(full_cwd);
+                let tip_status = status_text;
+                let tip_lead = is_lead_tab.then(|| t(self.locale, TextKey::LeadTabTooltip));
+                let lbl_osc = t(self.locale, TextKey::TabTooltipOscTitle);
+                let lbl_agent = t(self.locale, TextKey::TabTooltipAgent);
+                let lbl_addr = t(self.locale, TextKey::TabTooltipAddress);
+                let lbl_dir = t(self.locale, TextKey::TabTooltipDirectory);
+                let lbl_status = t(self.locale, TextKey::TabTooltipStatus);
+
                 let mut tab = h_flex()
                     .id(("term-tab", idx))
                     .flex_shrink(1.0)
-                    .w(pref_tab_w)
                     .min_w(px(112.0))
-                    .max_w(pref_tab_w)
+                    .max_w(px(280.0))
                     .pl(px(10.0))
                     .pr(px(6.0))
                     .gap(px(6.0))
@@ -606,7 +650,82 @@ impl TmateApp {
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.select_pane(select_sid.clone(), cx);
                         window.focus(&this.term_focus_handle, cx);
-                    }));
+                    }))
+                    .tooltip(move |window, cx| {
+                        let title = tip_title.clone();
+                        let osc = tip_osc.clone();
+                        let agent = tip_agent.clone();
+                        let addr = tip_addr.clone();
+                        let cwd = tip_cwd.clone();
+                        let status = tip_status.clone();
+                        gpui_kit::component::tooltip::Tooltip::element(move |_window, cx| {
+                            let fg = cx.theme().popover_foreground;
+                            let muted = cx.theme().muted_foreground;
+                            let mono = cx.theme().mono_font_family.clone();
+                            let row = |label: &'static str,
+                                       value: String,
+                                       val_color: Hsla,
+                                       use_mono: bool| {
+                                let mut val = div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .text_xs()
+                                    .text_color(val_color)
+                                    .child(value);
+                                if use_mono {
+                                    val = val.font_family(mono.clone());
+                                }
+                                h_flex()
+                                    .items_start()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .child(label),
+                                    )
+                                    .child(val)
+                            };
+                            v_flex()
+                                .gap(px(3.0))
+                                .py(px(2.0))
+                                .max_w(px(360.0))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_semibold()
+                                        .text_color(fg)
+                                        .child(title.clone()),
+                                )
+                                .when_some(osc.clone(), |el, osc_val| {
+                                    el.child(row(lbl_osc, osc_val, muted, false))
+                                })
+                                .when_some(agent.clone(), |el, agent_val| {
+                                    el.child(row(
+                                        lbl_agent,
+                                        agent_val,
+                                        tip_agent_color.unwrap_or(fg),
+                                        false,
+                                    ))
+                                })
+                                .child(row(lbl_addr, addr.clone(), fg, true))
+                                .when_some(cwd.clone(), |el, cwd_val| {
+                                    el.child(row(lbl_dir, cwd_val, muted, true))
+                                })
+                                .child(row(lbl_status, status.clone(), fg, false))
+                                .when_some(tip_lead, |el, lead_note| {
+                                    el.child(
+                                        div()
+                                            .pt(px(2.0))
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .child(lead_note),
+                                    )
+                                })
+                        })
+                        .build(window, cx)
+                    });
 
                 tab = if is_active {
                     tab.h(px(30.0))
@@ -626,78 +745,21 @@ impl TmateApp {
                         .hover(|s| s.bg(cx.theme().secondary).text_color(cx.theme().foreground))
                 };
 
-                let title_el = if let Some(agent) = tab_agent {
-                    h_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .items_center()
-                        .gap(px(4.0))
-                        .overflow_hidden()
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .text_xs()
-                                .font_semibold()
-                                .text_color(agent_color.unwrap_or(cx.theme().primary))
-                                .child(agent),
-                        )
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child("·"),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_xs()
-                                .text_color(if is_active {
-                                    cx.theme().foreground
-                                } else {
-                                    cx.theme().muted_foreground
-                                })
-                                .truncate()
-                                .child(dir_label),
-                        )
-                        .into_any_element()
-                } else {
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_xs()
-                        .font_medium()
-                        .truncate()
-                        .child(dir_label)
-                        .into_any_element()
-                };
+                let title_el = div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_xs()
+                    .font_medium()
+                    .truncate()
+                    .child(dir_label)
+                    .into_any_element();
 
-                let attention_indicator =
-                    crate::pane_attention_dot_kind(sess).map(|kind| match kind {
-                        crate::AttentionDotKind::NeedsApproval => (
-                            cx.theme().warning,
-                            t(self.locale, TextKey::AgentWaitingApproval).to_string(),
-                        ),
-                        crate::AttentionDotKind::UnreadCompleted => (
-                            cx.theme().primary,
-                            t(self.locale, TextKey::AgentCompletedUnread).to_string(),
-                        ),
-                        crate::AttentionDotKind::ActiveTool => {
-                            let tool = sess.active_tool.as_deref().unwrap_or("");
-                            (
-                                cx.theme().info,
-                                format!("{} {}", t(self.locale, TextKey::AgentRunningTool), tool),
-                            )
-                        }
-                    });
                 let tab_num_label = sess.tab_label();
                 let tab_chip_tint = if is_active {
                     cx.theme().cyan
                 } else {
                     cx.theme().muted_foreground
                 };
-                let lead_tip = t(self.locale, TextKey::LeadTabTooltip).to_string();
                 tab = tab
                     .when(is_lead_tab, |el| {
                         el.child(
@@ -710,11 +772,7 @@ impl TmateApp {
                                     Icon::new(gpui_kit::assets::IconName::House)
                                         .size(px(12.0))
                                         .text_color(cx.theme().muted_foreground),
-                                )
-                                .tooltip(move |window, cx| {
-                                    gpui_kit::component::tooltip::Tooltip::new(lead_tip.clone())
-                                        .build(window, cx)
-                                }),
+                                ),
                         )
                     })
                     .when_some(tab_agent_icon, |el, icon| el.child(icon))
@@ -724,18 +782,14 @@ impl TmateApp {
                         cx.theme().mono_font_family.clone(),
                     ))
                     .child(title_el)
-                    .when_some(attention_indicator, |el, (dot_color, tip)| {
+                    .when_some(attention_indicator, |el, (dot_color, _)| {
                         el.child(
                             div()
                                 .id(("term-tab-attn-dot", idx))
                                 .flex_shrink_0()
                                 .size(px(6.0))
                                 .rounded_full()
-                                .bg(dot_color)
-                                .tooltip(move |window, cx| {
-                                    gpui_kit::component::tooltip::Tooltip::new(tip.clone())
-                                        .build(window, cx)
-                                }),
+                                .bg(dot_color),
                         )
                     })
                     .child(
@@ -1776,6 +1830,124 @@ mod tests {
                         "tabs_w ({tabs_w}) must not inflate total_used ({total_used}) past viewport_w ({viewport_w})"
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn pane_display_title_prefers_user_title_over_osc() {
+        let mut sess = tmate_domain::PaneRecord {
+            title: "lead".to_string(),
+            agent_label: "copilot-cli".to_string(),
+            workspace_name: "teammate".to_string(),
+            detected_agent: Some("Copilot".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            crate::app::panes::resolve_pane_display_title(
+                &sess,
+                Some("Copilot - fixing auth middleware"),
+                "/home/majian/teammate",
+                Some("/bin/zsh"),
+            ),
+            "lead"
+        );
+
+        sess.title = "Copilot: review".to_string();
+        assert_eq!(
+            crate::app::panes::resolve_pane_display_title(
+                &sess,
+                Some("Copilot - running cargo test"),
+                "/home/majian/teammate",
+                Some("/bin/zsh"),
+            ),
+            "Copilot: review"
+        );
+    }
+
+    #[test]
+    fn pane_display_title_uses_osc_for_generic_and_default_titles() {
+        for (title, agent_label, ws_name) in [
+            ("Login Shell", "Login Shell", "teammate"),
+            ("Login Shell · teammate", "Login Shell", "teammate"),
+            ("copilot", "copilot-cli", "teammate"),
+            ("Copilot", "copilot-cli", "teammate"),
+            ("copilot-cli · teammate", "copilot-cli", "teammate"),
+            ("claude", "claude-code", "teammate"),
+            ("zsh", "Login Shell", "teammate"),
+        ] {
+            let sess = tmate_domain::PaneRecord {
+                title: title.to_string(),
+                agent_label: agent_label.to_string(),
+                workspace_name: ws_name.to_string(),
+                ..Default::default()
+            };
+            assert_eq!(
+                crate::app::panes::resolve_pane_display_title(
+                    &sess,
+                    Some("Copilot - fixing bug"),
+                    "/home/majian/teammate",
+                    Some("/bin/zsh"),
+                ),
+                "Copilot - fixing bug",
+                "title={title:?} should yield to OSC title"
+            );
+        }
+    }
+
+    #[test]
+    fn pane_display_title_falls_back_to_cwd_basename_then_shell() {
+        let sess = tmate_domain::PaneRecord {
+            title: "Login Shell".to_string(),
+            agent_label: "Login Shell".to_string(),
+            workspace_name: "teammate".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            crate::app::panes::resolve_pane_display_title(
+                &sess,
+                None,
+                "/home/majian/teammate/",
+                Some("/bin/zsh"),
+            ),
+            "teammate"
+        );
+        assert_eq!(
+            crate::app::panes::resolve_pane_display_title(&sess, None, "", Some("/bin/zsh")),
+            "zsh"
+        );
+        assert_eq!(
+            crate::app::panes::resolve_pane_display_title(&sess, None, "", None),
+            "shell"
+        );
+    }
+
+    #[test]
+    fn agent_tab_color_is_fixed_and_distinct_for_major_agents() {
+        let mut theme = gpui_kit::component::Theme::default();
+        theme.blue = gpui::hsla(0.60, 0.8, 0.6, 1.0);
+        theme.green = gpui::hsla(0.35, 0.8, 0.6, 1.0);
+        theme.yellow = gpui::hsla(0.14, 0.8, 0.6, 1.0);
+        theme.cyan = gpui::hsla(0.50, 0.8, 0.6, 1.0);
+        theme.magenta = gpui::hsla(0.85, 0.8, 0.6, 1.0);
+        theme.primary = gpui::hsla(0.05, 0.8, 0.6, 1.0);
+
+        let copilot_a = crate::views::agent_tab_color("Copilot", &theme);
+        let copilot_b = crate::views::agent_tab_color("Copilot", &theme);
+        assert_eq!(copilot_a, copilot_b);
+
+        let major = ["Copilot", "Claude", "Codex", "Gemini", "OpenCode", "Aider"];
+        let colors: Vec<_> = major
+            .iter()
+            .map(|a| crate::views::agent_tab_color(a, &theme))
+            .collect();
+        for i in 0..colors.len() {
+            for j in (i + 1)..colors.len() {
+                assert_ne!(
+                    colors[i], colors[j],
+                    "{} and {} should have distinct fixed tab colors",
+                    major[i], major[j]
+                );
             }
         }
     }

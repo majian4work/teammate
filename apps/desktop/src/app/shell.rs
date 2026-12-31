@@ -395,6 +395,24 @@ impl TmateApp {
         "local".to_string()
     }
 
+    pub(crate) fn pane_tab_addr_label(&self, sess: &PaneRecord) -> String {
+        let local_slug = self.local_server_slug();
+        let local_node_id = self
+            .snapshot
+            .status
+            .as_ref()
+            .map(|st| st.node_id.as_str())
+            .unwrap_or("");
+        let display_srv = tmate_domain::format_display_server_id(
+            &sess.server_id,
+            &local_slug,
+            local_node_id,
+            &self.snapshot.servers,
+        );
+        sess.display_addr_with_server(&display_srv, false)
+            .to_string()
+    }
+
     pub(crate) fn active_pane_addr_label(&self) -> Option<String> {
         let local_slug = self.local_server_slug();
         let local_node_id = self

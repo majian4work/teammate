@@ -494,6 +494,18 @@ pub enum TextKey {
     ErrorDaemonUnavailable,
     ErrorConnectGeneric,
     ErrorUpdateGeneric,
+    TabTooltipOscTitle,
+    TabTooltipAgent,
+    TabTooltipAddress,
+    TabTooltipDirectory,
+    TabTooltipStatus,
+    PaneStatusStarting,
+    PaneStatusRunning,
+    PaneStatusIdle,
+    PaneStatusWaitingCredential,
+    PaneStatusCompleted,
+    PaneStatusFailed,
+    PaneStatusOffline,
 }
 
 pub fn t(locale: Locale, key: TextKey) -> &'static str {
@@ -1964,6 +1976,42 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
             "Could not update the server. Open details for diagnostic info."
         }
         (Locale::ZhCn, TextKey::ErrorUpdateGeneric) => "更新服务器失败，可展开详情查看诊断信息。",
+
+        (Locale::En, TextKey::TabTooltipOscTitle) => "Terminal",
+        (Locale::ZhCn, TextKey::TabTooltipOscTitle) => "终端标题",
+
+        (Locale::En, TextKey::TabTooltipAgent) => "Agent",
+        (Locale::ZhCn, TextKey::TabTooltipAgent) => "Agent",
+
+        (Locale::En, TextKey::TabTooltipAddress) => "Address",
+        (Locale::ZhCn, TextKey::TabTooltipAddress) => "地址",
+
+        (Locale::En, TextKey::TabTooltipDirectory) => "Directory",
+        (Locale::ZhCn, TextKey::TabTooltipDirectory) => "目录",
+
+        (Locale::En, TextKey::TabTooltipStatus) => "Status",
+        (Locale::ZhCn, TextKey::TabTooltipStatus) => "状态",
+
+        (Locale::En, TextKey::PaneStatusStarting) => "Starting",
+        (Locale::ZhCn, TextKey::PaneStatusStarting) => "启动中",
+
+        (Locale::En, TextKey::PaneStatusRunning) => "Running",
+        (Locale::ZhCn, TextKey::PaneStatusRunning) => "运行中",
+
+        (Locale::En, TextKey::PaneStatusIdle) => "Idle",
+        (Locale::ZhCn, TextKey::PaneStatusIdle) => "空闲",
+
+        (Locale::En, TextKey::PaneStatusWaitingCredential) => "Waiting for credential",
+        (Locale::ZhCn, TextKey::PaneStatusWaitingCredential) => "等待凭证",
+
+        (Locale::En, TextKey::PaneStatusCompleted) => "Completed",
+        (Locale::ZhCn, TextKey::PaneStatusCompleted) => "已完成",
+
+        (Locale::En, TextKey::PaneStatusFailed) => "Failed",
+        (Locale::ZhCn, TextKey::PaneStatusFailed) => "已失败",
+
+        (Locale::En, TextKey::PaneStatusOffline) => "Offline",
+        (Locale::ZhCn, TextKey::PaneStatusOffline) => "离线",
     }
 }
 
