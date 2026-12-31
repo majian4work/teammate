@@ -8,6 +8,7 @@
 
 extern crate gpui_kit as gpui;
 
+mod agent_icons;
 pub mod ansi;
 mod app;
 pub(crate) mod keymap;
@@ -16,6 +17,9 @@ mod team_chat;
 pub mod theme;
 mod views;
 pub mod window_state;
+
+pub(crate) use agent_icons::agent_icon;
+pub use agent_icons::{AGENT_ICON_PATHS, load_agent_icon_asset};
 
 pub(crate) use gpui_kit::component::{
     ActiveTheme as _, Icon, IconName, Selectable as _, Sizable as _,
@@ -171,7 +175,7 @@ pub(crate) struct QuickSwitcherItem {
     pub(crate) kind: QuickSwitcherKind,
     pub(crate) group_label: String,
     pub(crate) is_active: bool,
-    pub(crate) is_agent: bool,
+    pub(crate) agent_name: Option<String>,
     pub(crate) title: String,
     pub(crate) meta: String,
     pub(crate) right_label: String,
@@ -3246,7 +3250,7 @@ mod tests {
                 kind: super::QuickSwitcherKind::Pane,
                 group_label: "bmg-dev".into(),
                 is_active: false,
-                is_agent: false,
+                agent_name: None,
                 title: "teammate".into(),
                 meta: "~/code/teammate".into(),
                 right_label: "w1".into(),
@@ -3258,7 +3262,7 @@ mod tests {
                 kind: super::QuickSwitcherKind::Action,
                 group_label: String::new(),
                 is_active: false,
-                is_agent: false,
+                agent_name: None,
                 title: "New Terminal Tab".into(),
                 meta: String::new(),
                 right_label: "Ctrl+Shift+T".into(),
@@ -3285,7 +3289,7 @@ mod tests {
             id: id.into(),
             kind: super::QuickSwitcherKind::Pane,
             group_label: group.into(),
-            is_agent: false,
+            agent_name: None,
             is_active: false,
             title: id.into(),
             meta: String::new(),

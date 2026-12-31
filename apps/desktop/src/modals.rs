@@ -4,7 +4,7 @@
 //! - `Setup / Connect…` (GitHub Releases bootstrap + copyable Manual Fallback commands)
 //! - `Improve Teammate…` (Built-in Self-Evolve planner)
 
-use crate::{ActiveModal, PairMeshTab, QuickSwitcherKind, TmateApp};
+use crate::{ActiveModal, PairMeshTab, QuickSwitcherKind, TmateApp, agent_icon};
 use gpui::prelude::FluentBuilder as _;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
@@ -1854,10 +1854,32 @@ impl TmateApp {
 
                 let is_selected = idx == selected;
                 let action = item.action.clone();
-                let icon_name = match item.kind {
-                    QuickSwitcherKind::Pane if item.is_agent => IconName::Bot,
-                    QuickSwitcherKind::Pane => IconName::SquareTerminal,
-                    QuickSwitcherKind::Action => IconName::ArrowRight,
+                let (row_icon, icon_color) = match item.kind {
+                    QuickSwitcherKind::Pane => {
+                        if let Some(agent) = item.agent_name.as_deref() {
+                            (
+                                agent_icon(Some(agent)).size(px(14.0)),
+                                crate::views::agent_tab_color(agent, cx.theme()),
+                            )
+                        } else {
+                            (
+                                Icon::new(IconName::SquareTerminal).size(px(14.0)),
+                                if item.is_active {
+                                    cx.theme().primary
+                                } else {
+                                    cx.theme().muted_foreground
+                                },
+                            )
+                        }
+                    }
+                    QuickSwitcherKind::Action => (
+                        Icon::new(IconName::ArrowRight).size(px(14.0)),
+                        if item.is_active {
+                            cx.theme().primary
+                        } else {
+                            cx.theme().muted_foreground
+                        },
+                    ),
                 };
 
                 let row = h_flex()
@@ -1879,12 +1901,8 @@ impl TmateApp {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .text_color(if item.is_active {
-                                cx.theme().primary
-                            } else {
-                                cx.theme().muted_foreground
-                            })
-                            .child(Icon::new(icon_name).size(px(14.0))),
+                            .text_color(icon_color)
+                            .child(row_icon),
                     )
                     .child(
                         h_flex()

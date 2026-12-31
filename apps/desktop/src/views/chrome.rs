@@ -1,4 +1,5 @@
 use super::*;
+use crate::agent_icon;
 
 impl TmateApp {
     /// Compact unified TitleBar (Herdr / Chrome style): combines window dragging &
@@ -572,8 +573,8 @@ impl TmateApp {
                         None => cx.theme().muted_foreground,
                     },
                 };
-                let tab_agent_icon = tab_agent.is_some().then(|| {
-                    Icon::new(IconName::Bot)
+                let tab_agent_icon = tab_agent.as_deref().map(|agent| {
+                    agent_icon(Some(agent))
                         .size(px(13.0))
                         .text_color(tab_icon_color)
                         .into_any_element()

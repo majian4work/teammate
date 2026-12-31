@@ -1,4 +1,5 @@
 use super::*;
+use crate::agent_icon;
 
 impl TmateApp {
     pub(crate) fn render_pane_terminal(&self, sid: &str, cx: &mut Context<Self>) -> Div {
@@ -612,7 +613,21 @@ impl TmateApp {
                                                     .gap_1p5()
                                                     .overflow_hidden()
                                                     .child(if has_agents {
-                                                        Icon::new(IconName::Bot)
+                                                        let detected_agents: Vec<String> = tabs
+                                                            .iter()
+                                                            .filter_map(|(_, s)| {
+                                                                self.pane_detected_agent(s)
+                                                            })
+                                                            .collect();
+                                                        let single_agent = detected_agents
+                                                            .first()
+                                                            .filter(|first| {
+                                                                detected_agents
+                                                                    .iter()
+                                                                    .all(|a| a == *first)
+                                                            })
+                                                            .map(String::as_str);
+                                                        agent_icon(single_agent)
                                                             .size(px(12.0))
                                                             .text_color(term_icon_color)
                                                             .into_any_element()

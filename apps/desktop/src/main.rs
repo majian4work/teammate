@@ -63,6 +63,9 @@ impl AssetSource for TmateAssets {
         if path == "icons/teammate.png" {
             return Ok(Some(std::borrow::Cow::Borrowed(TEAMMATE_APP_ICON_PNG)));
         }
+        if let Some(data) = tmate_desktop::load_agent_icon_asset(path) {
+            return Ok(Some(std::borrow::Cow::Borrowed(data)));
+        }
         if let Some(data) = ExtraIcons.load(path)? {
             return Ok(Some(data));
         }
@@ -74,6 +77,13 @@ impl AssetSource for TmateAssets {
         items.extend(ExtraIcons.list(path)?);
         if path.is_empty() || path == "icons" {
             items.push("icons/teammate.png".into());
+        }
+        if path.is_empty() || path == "icons" || path == "icons/agents" {
+            items.extend(
+                tmate_desktop::AGENT_ICON_PATHS
+                    .iter()
+                    .map(|&p| SharedString::from(p)),
+            );
         }
         Ok(items)
     }

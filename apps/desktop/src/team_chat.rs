@@ -6,7 +6,7 @@
 //! - Composer bar with live inline `@` autocomplete popover + clickable `@all` / `@member` quick-mention chips
 
 use crate::gpui::prelude::FluentBuilder as _;
-use crate::{ActiveModal, ActiveView, TmateApp};
+use crate::{ActiveModal, ActiveView, TmateApp, agent_icon};
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _,
     button::{Button, ButtonVariants as _},
@@ -1431,9 +1431,14 @@ impl TmateApp {
             for cand in &selected_cands {
                 let sid = cand.pane_id.clone();
                 let icon = if cand.is_agent {
-                    Icon::new(IconName::Bot)
+                    let color = cand
+                        .agent_label
+                        .as_deref()
+                        .map(|a| crate::views::agent_tab_color(a, cx.theme()))
+                        .unwrap_or(cx.theme().primary);
+                    agent_icon(cand.agent_label.as_deref())
                         .size(px(11.0))
-                        .text_color(cx.theme().primary)
+                        .text_color(color)
                 } else {
                     Icon::new(gpui_kit::assets::IconName::Terminal)
                         .size(px(11.0))
@@ -1516,9 +1521,14 @@ impl TmateApp {
                 let is_sel = cand.selected;
                 let is_agent = cand.is_agent;
                 let role_icon = if is_agent {
-                    Icon::new(IconName::Bot)
+                    let color = cand
+                        .agent_label
+                        .as_deref()
+                        .map(|a| crate::views::agent_tab_color(a, cx.theme()))
+                        .unwrap_or(cx.theme().primary);
+                    agent_icon(cand.agent_label.as_deref())
                         .size(px(14.0))
-                        .text_color(cx.theme().primary)
+                        .text_color(color)
                 } else {
                     Icon::new(gpui_kit::assets::IconName::Terminal)
                         .size(px(14.0))
@@ -1930,9 +1940,14 @@ impl TmateApp {
             for cand in &selected_cands {
                 let sid = cand.pane_id.clone();
                 let icon = if cand.is_agent {
-                    Icon::new(IconName::Bot)
+                    let color = cand
+                        .agent_label
+                        .as_deref()
+                        .map(|a| crate::views::agent_tab_color(a, cx.theme()))
+                        .unwrap_or(cx.theme().primary);
+                    agent_icon(cand.agent_label.as_deref())
                         .size(px(11.0))
-                        .text_color(cx.theme().primary)
+                        .text_color(color)
                 } else {
                     Icon::new(gpui_kit::assets::IconName::Terminal)
                         .size(px(11.0))
@@ -2014,9 +2029,14 @@ impl TmateApp {
                 let is_sel = cand.selected;
                 let is_agent = cand.is_agent;
                 let role_icon = if is_agent {
-                    Icon::new(IconName::Bot)
+                    let color = cand
+                        .agent_label
+                        .as_deref()
+                        .map(|a| crate::views::agent_tab_color(a, cx.theme()))
+                        .unwrap_or(cx.theme().primary);
+                    agent_icon(cand.agent_label.as_deref())
                         .size(px(14.0))
-                        .text_color(cx.theme().primary)
+                        .text_color(color)
                 } else {
                     Icon::new(gpui_kit::assets::IconName::Terminal)
                         .size(px(14.0))
