@@ -79,8 +79,30 @@ struct MeshPullState {
 struct ReconcileState {
     cursor: i64,
     deferred: BTreeMap<i64, CausalEvent>,
+    /// Events whose recipient is not (yet) a member of a present team, keyed by team id. They
+    /// are retried only after that team's record changes, never on every sync cycle.
+    parked: BTreeMap<String, ParkedTeam>,
     /// Deferred set overflowed: the next pass rescans from the start instead.
     rescan: bool,
+}
+
+struct ParkedTeam {
+    seen_updated_at_ms: i64,
+    events: BTreeMap<i64, CausalEvent>,
+}
+
+impl ReconcileState {
+    fn waiting(&self) -> usize {
+        self.deferred.len() + self.parked.values().map(|p| p.events.len()).sum::<usize>()
+    }
+}
+
+/// Per-pass memo so one reconcile pass looks each tombstone up at most once.
+#[derive(Default)]
+struct ReconcilePass {
+    tombstones: std::collections::HashMap<(&'static str, String), bool>,
+    /// Reports whose delivered transition this pass skipped as expired history.
+    expired_delivered: std::collections::HashSet<String>,
 }
 
 /// Outcome of materializing one replicated report event.
@@ -91,6 +113,11 @@ enum EventOutcome {
     Rejected,
     /// Team or recipient pane mirror not present (yet).
     MissingData,
+    /// The team is present but does not list the recipient: wait for a newer team record.
+    AwaitMembership {
+        team_id: String,
+        team_updated_at_ms: i64,
+    },
     /// Transient storage failure.
     StorageError,
 }
@@ -120,6 +147,12 @@ impl std::fmt::Debug for TeamReportLease {
 impl TeamReportLease {
     pub(crate) fn reports(&self) -> &[TeamReportDelivery] {
         &self.reports
+    }
+
+    /// Merge another hand-off of the same response into this lease (one confirmation).
+    pub(crate) fn absorb(&mut self, mut other: TeamReportLease) {
+        other.settled = true;
+        self.reports.append(&mut other.reports);
     }
 
     /// Durably record the reserved reports as delivered (one transaction each: a failed
@@ -829,6 +862,7 @@ impl TmatedEngine {
         if std::mem::take(&mut state.rescan) {
             state.cursor = 0;
             state.deferred.clear();
+            state.parked.clear();
         }
         let fresh = match self
             .store
@@ -844,6 +878,17 @@ impl TmatedEngine {
         };
         let mut work: Vec<(i64, CausalEvent)> =
             std::mem::take(&mut state.deferred).into_iter().collect();
+        let changed_teams: Vec<String> = state
+            .parked
+            .iter()
+            .filter(|(team_id, parked)| self.parked_team_changed(team_id, parked))
+            .map(|(team_id, _)| team_id.clone())
+            .collect();
+        for team_id in changed_teams {
+            if let Some(parked) = state.parked.remove(&team_id) {
+                work.extend(parked.events);
+            }
+        }
         for (rowid, ev) in fresh {
             state.cursor = state.cursor.max(rowid);
             work.push((rowid, ev));
@@ -856,19 +901,34 @@ impl TmatedEngine {
                 .unwrap_or(true);
             (pending, *rowid)
         });
+        let mut pass = ReconcilePass::default();
         let mut storage_failed = false;
         for (rowid, ev) in work {
-            match self.apply_team_report_event(&ev) {
-                EventOutcome::Applied | EventOutcome::Rejected => {}
-                outcome @ (EventOutcome::MissingData | EventOutcome::StorageError) => {
-                    // Undelivered reports never expire by age (a peer may stay offline for
-                    // longer than the delivered-history retention, and clocks may skew).
-                    storage_failed |= outcome == EventOutcome::StorageError;
-                    if state.deferred.len() >= MAX_DEFERRED_EVENTS {
-                        state.rescan = true;
-                    } else {
-                        state.deferred.insert(rowid, ev);
-                    }
+            let outcome = self.apply_team_report_event(&ev, &mut pass);
+            if matches!(outcome, EventOutcome::Applied | EventOutcome::Rejected) {
+                continue;
+            }
+            // Undelivered reports never expire by age (a peer may stay offline for longer
+            // than the delivered-history retention, and clocks may skew).
+            if state.waiting() >= MAX_DEFERRED_EVENTS {
+                state.rescan = true;
+                continue;
+            }
+            match outcome {
+                EventOutcome::AwaitMembership {
+                    team_id,
+                    team_updated_at_ms,
+                } => {
+                    let parked = state.parked.entry(team_id).or_insert_with(|| ParkedTeam {
+                        seen_updated_at_ms: team_updated_at_ms,
+                        events: BTreeMap::new(),
+                    });
+                    parked.seen_updated_at_ms = team_updated_at_ms;
+                    parked.events.insert(rowid, ev);
+                }
+                other => {
+                    storage_failed |= other == EventOutcome::StorageError;
+                    state.deferred.insert(rowid, ev);
                 }
             }
         }
@@ -880,34 +940,72 @@ impl TmatedEngine {
         }
     }
 
-    /// Whether replicated events are waiting for missing data or a storage retry.
+    /// Whether a parked team's record changed (or vanished) since its events were parked.
+    fn parked_team_changed(&self, team_id: &str, parked: &ParkedTeam) -> bool {
+        match self.store.get_team(team_id) {
+            Ok(Some(team)) => team.updated_at_ms != parked.seen_updated_at_ms,
+            Ok(None) => true,
+            Err(_) => false,
+        }
+    }
+
+    /// Whether replicated events are waiting for missing data, a storage retry, or a team
+    /// update that already arrived.
     pub(crate) fn has_deferred_team_reports(&self) -> bool {
         let state = self
             .team_reports
             .reconcile
             .lock()
             .expect("team report reconcile lock");
-        !state.deferred.is_empty() || state.rescan
+        !state.deferred.is_empty()
+            || state.rescan
+            || state
+                .parked
+                .iter()
+                .any(|(team_id, parked)| self.parked_team_changed(team_id, parked))
     }
 
     /// Pending and delivered events of one report always share the causal log (it is never
     /// compacted), so a rescan that recreates a pruned pending copy also re-applies its
     /// delivered transition: merges are one-way and replay cannot revive an unread report.
-    fn apply_team_report_event(&self, ev: &CausalEvent) -> EventOutcome {
+    fn apply_team_report_event(&self, ev: &CausalEvent, pass: &mut ReconcilePass) -> EventOutcome {
         let Ok(delivery) = serde_json::from_str::<TeamReportDelivery>(&ev.payload_json) else {
             return EventOutcome::Rejected;
         };
-        if delivery.key() != ev.entity_id {
+        let key = delivery.key();
+        if key != ev.entity_id {
             return EventOutcome::Rejected;
         }
         let origin = ev.origin_node_id.as_str();
         let accept_delivered = delivery.delivered_at_ms.is_some();
+        // Already materialized (pending or delivered): merges are one-way and replay is a
+        // no-op, so membership/team checks are skipped and the event never waits again.
+        let exists = match self.store.has_team_report(&key) {
+            Ok(exists) => exists,
+            Err(_) => return EventOutcome::StorageError,
+        };
+        if exists && !accept_delivered {
+            return EventOutcome::Applied;
+        }
         if accept_delivered {
             if self.resolve_owner_node_id(&delivery.recipient_server_id) != origin {
                 return EventOutcome::Rejected;
             }
+            // Pruned history: do not recreate it on every rescan only to prune it again, but
+            // remember it so its pending copy in this pass is not revived as unread.
+            if delivery
+                .delivered_at_ms
+                .is_some_and(|t| t < Utc::now().timestamp_millis() - DELIVERED_RETENTION_MS)
+                && !exists
+            {
+                pass.expired_delivered.insert(key);
+                return EventOutcome::Applied;
+            }
         } else {
-            match self.pending_report_origin_check(&delivery, origin) {
+            if pass.expired_delivered.contains(&key) {
+                return EventOutcome::Applied;
+            }
+            match self.pending_report_origin_check(&delivery, origin, pass) {
                 EventOutcome::Applied => {}
                 other => return other,
             }
@@ -919,14 +1017,40 @@ impl TmatedEngine {
             }
             Ok(None) => EventOutcome::Applied,
             Err(e) => {
-                tracing::warn!(error = %e, key = %delivery.key(), "materialize team report");
+                tracing::warn!(error = %e, key = %key, "materialize team report");
                 EventOutcome::StorageError
             }
         }
     }
 
+    /// Whether a replicated tombstone (`team_deleted`, `pane_deleted`, ...) exists.
+    fn tombstoned(
+        &self,
+        pass: &mut ReconcilePass,
+        entity_type: &'static str,
+        id: &str,
+    ) -> Result<bool, ()> {
+        if let Some(hit) = pass.tombstones.get(&(entity_type, id.to_string())) {
+            return Ok(*hit);
+        }
+        let hit = self
+            .store
+            .has_causal_event(entity_type, id)
+            .map_err(|_| ())?;
+        pass.tombstones.insert((entity_type, id.to_string()), hit);
+        Ok(hit)
+    }
+
     /// A pending report must address a current member pane and come from its author's node.
-    fn pending_report_origin_check(&self, d: &TeamReportDelivery, origin: &str) -> EventOutcome {
+    ///
+    /// A deleted team or recipient pane (replicated tombstone) rejects the event for good; a
+    /// mirror that simply has not arrived yet defers it.
+    fn pending_report_origin_check(
+        &self,
+        d: &TeamReportDelivery,
+        origin: &str,
+        pass: &mut ReconcilePass,
+    ) -> EventOutcome {
         if let TeamMessageAuthor::Member { server_id, .. } = &d.author
             && self.resolve_owner_node_id(server_id) != origin
         {
@@ -939,7 +1063,13 @@ impl TmatedEngine {
         }
         let team = match self.store.get_team(&d.team_id) {
             Ok(Some(team)) => team,
-            Ok(None) => return EventOutcome::MissingData,
+            Ok(None) => {
+                return match self.tombstoned(pass, "team_deleted", &d.team_id) {
+                    Ok(true) => EventOutcome::Rejected,
+                    Ok(false) => EventOutcome::MissingData,
+                    Err(()) => EventOutcome::StorageError,
+                };
+            }
             Err(_) => return EventOutcome::StorageError,
         };
         let pane = match self.store.get_pane(&d.recipient_pane_id) {
@@ -948,14 +1078,34 @@ impl TmatedEngine {
             Ok(None) if self.resolve_owner_node_id(&d.recipient_server_id) == self.node_id => {
                 return EventOutcome::Rejected;
             }
-            Ok(None) => return EventOutcome::MissingData,
+            Ok(None) => {
+                let workspace = team
+                    .members
+                    .iter()
+                    .find(|m| m.pane_id.as_deref() == Some(d.recipient_pane_id.as_str()))
+                    .map(|m| m.workspace_id.clone());
+                let pane_gone = self.tombstoned(pass, "pane_deleted", &d.recipient_pane_id);
+                let ws_gone = match workspace {
+                    Some(ws) => self.tombstoned(pass, "workspace_deleted", &ws),
+                    None => Ok(false),
+                };
+                return match (pane_gone, ws_gone) {
+                    (Ok(true), _) | (_, Ok(true)) => EventOutcome::Rejected,
+                    (Ok(false), Ok(false)) => EventOutcome::MissingData,
+                    _ => EventOutcome::StorageError,
+                };
+            }
             Err(_) => return EventOutcome::StorageError,
         };
         if find_member_for_pane(&team, &pane) {
             EventOutcome::Applied
         } else {
-            // The team update that adds this member may still be in flight.
-            EventOutcome::MissingData
+            // The team update that adds this member may still be in flight; a removed member
+            // stays parked until the team record changes instead of retrying every cycle.
+            EventOutcome::AwaitMembership {
+                team_id: team.id.clone(),
+                team_updated_at_ms: team.updated_at_ms,
+            }
         }
     }
 
@@ -1840,6 +1990,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn bridge_teardown_releases_leases_even_while_a_long_handler_holds_the_table() {
+        use crate::agent_control::{BridgeTeardown, DeliveryWaits, StreamCancel};
+        let (_dir, engine, [alpha, beta, _]) = fault_fixture().await;
+        post_report(&engine, member_author(&engine, &alpha), "@beta 桥断开").await;
+        let (_, lease) = engine
+            .take_team_reports_leased(beta.id.clone(), None, None)
+            .await;
+        let waits = std::sync::Arc::new(std::sync::Mutex::new(DeliveryWaits::default()));
+        waits
+            .lock()
+            .unwrap()
+            .http
+            .insert(1, lease.expect("reserved"));
+        let stream = std::sync::Arc::new(StreamCancel::default());
+        let teardown = BridgeTeardown {
+            waits: Some(waits.clone()),
+            inflight: std::sync::Mutex::new([(9, stream.clone())].into()),
+        };
+        // Another long-running handler still owns a clone of the shared table.
+        let long_handler = waits.clone();
+        let reservable = || {
+            engine
+                .reserve_team_reports(&beta.id, DELIVERED_VIA_INBOX)
+                .is_some()
+        };
+        assert!(!reservable(), "hidden while awaiting the delivery report");
+        drop(teardown);
+        assert!(
+            stream.is_cancelled(),
+            "in-flight inbox waits stop with the bridge"
+        );
+        assert!(reservable(), "lease returned at once");
+        assert_eq!(pending_for(&engine, &beta), 1, "still unread");
+        assert!(long_handler.lock().unwrap().http.is_empty());
+    }
+
+    #[tokio::test]
     async fn long_offline_or_skewed_reports_still_deliver_once() {
         let (_dir, engine, [alpha, beta, gamma]) = fault_fixture().await;
         let node = engine.node_id.clone();
@@ -1897,6 +2084,149 @@ mod tests {
                 .is_empty()
         );
         assert_eq!(pending_for(&engine, &beta), 0);
+    }
+
+    fn tombstone(origin: &str, seq: u64, entity_type: &str, id: &str) -> CausalEvent {
+        CausalEvent {
+            origin_node_id: origin.into(),
+            origin_seq: seq,
+            hlc: HlcTimestamp {
+                wall_ms: Utc::now().timestamp_millis(),
+                logical: 0,
+                node_id: origin.into(),
+            },
+            entity_type: entity_type.into(),
+            entity_id: id.into(),
+            payload_json: "{}".into(),
+            extra: Default::default(),
+        }
+    }
+
+    fn parked_events(engine: &TmatedEngine) -> usize {
+        let state = engine.team_reports.reconcile.lock().unwrap();
+        state.parked.values().map(|p| p.events.len()).sum()
+    }
+
+    #[tokio::test]
+    async fn history_of_deleted_teams_and_removed_members_never_requeues() {
+        let (_dir, engine, [alpha, beta, gamma]) = fault_fixture().await;
+        let node = engine.node_id.clone();
+        engine
+            .store
+            .upsert_pane(&pane("pane-peer", "node-peer"))
+            .unwrap();
+        let mut team = engine.store.get_team("team-f").unwrap().unwrap();
+        team.members.push(TeamMember {
+            server_id: "node-peer".into(),
+            workspace_id: "ws-pane-peer".into(),
+            pane_id: Some("pane-peer".into()),
+            alias: "peer".into(),
+            ..Default::default()
+        });
+        team.updated_at_ms = 1;
+        engine.store.upsert_team(&team).unwrap();
+        let mut other = team.clone();
+        other.id = "team-g".into();
+        engine.store.upsert_team(&other).unwrap();
+
+        // Materialized history: one delivered, one still pending, both in team-f.
+        let done = peer_report("tmsg-done", "team-f", &alpha, &node);
+        let unread = peer_report("tmsg-unread", "team-f", &beta, &node);
+        for (seq, d) in [(1, &done), (2, &unread)] {
+            engine
+                .store
+                .apply_remote_causal_event(&remote_event("node-peer", seq, d))
+                .unwrap();
+        }
+        engine.reconcile_team_report_events();
+        assert_eq!(
+            engine
+                .take_team_reports(&alpha.id, DELIVERED_VIA_INBOX)
+                .len(),
+            1
+        );
+
+        // team-f is deleted; team-g drops gamma. Events that were never materialized arrive
+        // only now (a member that was offline the whole time).
+        engine
+            .store
+            .apply_remote_causal_event(&tombstone("node-peer", 3, "team_deleted", "team-f"))
+            .unwrap();
+        engine.store.delete_team("team-f").unwrap();
+        let mut shrunk = other.clone();
+        shrunk.members.retain(|m| m.alias != "gamma");
+        shrunk.updated_at_ms = 2;
+        engine.store.upsert_team(&shrunk).unwrap();
+        let orphan = peer_report("tmsg-orphan", "team-f", &gamma, &node);
+        let removed = peer_report("tmsg-removed", "team-g", &gamma, &node);
+        for (seq, d) in [(4, &orphan), (5, &removed)] {
+            engine
+                .store
+                .apply_remote_causal_event(&remote_event("node-peer", seq, d))
+                .unwrap();
+        }
+
+        for _ in 0..3 {
+            engine.init_team_reports();
+            engine.reconcile_team_report_events();
+            assert!(
+                !engine.has_deferred_team_reports(),
+                "history must not wait or be retried every cycle"
+            );
+            assert_eq!(parked_events(&engine), 1, "only the removed member waits");
+            assert!(!engine.team_reports.reconcile.lock().unwrap().rescan);
+        }
+        assert_eq!(pending_for(&engine, &alpha), 0, "delivered stays delivered");
+        assert_eq!(
+            pending_for(&engine, &beta),
+            1,
+            "materialized unread survives"
+        );
+        assert_eq!(pending_for(&engine, &gamma), 0);
+
+        // Re-adding the member changes the team record: the parked event is retried once.
+        let mut readded = other.clone();
+        readded.updated_at_ms = 3;
+        engine.store.upsert_team(&readded).unwrap();
+        assert!(engine.has_deferred_team_reports());
+        engine.reconcile_team_report_events();
+        assert_eq!(parked_events(&engine), 0);
+        assert!(!engine.has_deferred_team_reports());
+        assert_eq!(
+            pending_for(&engine, &gamma),
+            1,
+            "late membership still delivers"
+        );
+    }
+
+    #[tokio::test]
+    async fn expired_delivered_history_is_not_recreated_or_revived_by_rescans() {
+        let (_dir, engine, [alpha, _, _]) = fault_fixture().await;
+        let node = engine.node_id.clone();
+        let day = 24 * 60 * 60 * 1000;
+        let mut pending = peer_report("tmsg-ancient", "team-f", &alpha, &node);
+        pending.author = TeamMessageAuthor::User;
+        pending.created_at_ms -= 30 * day;
+        let mut delivered = pending.clone();
+        delivered.delivered_at_ms = Some(pending.created_at_ms + day);
+        delivered.delivered_via = Some(DELIVERED_VIA_INBOX.into());
+        engine
+            .store
+            .apply_remote_causal_event(&remote_event("node-peer", 1, &pending))
+            .unwrap();
+        engine
+            .store
+            .apply_remote_causal_event(&remote_event(&node, 2, &delivered))
+            .unwrap();
+        engine.init_team_reports();
+        engine.init_team_reports();
+        assert!(engine.store.list_team_reports().unwrap().is_empty());
+        // A full rescan alone (no prune afterwards) must not write the history back either.
+        engine.team_reports.reconcile.lock().unwrap().rescan = true;
+        engine.reconcile_team_report_events();
+        assert!(engine.store.list_team_reports().unwrap().is_empty());
+        assert_eq!(pending_for(&engine, &alpha), 0);
+        assert!(!engine.has_deferred_team_reports());
     }
 
     #[tokio::test]

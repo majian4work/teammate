@@ -1715,3 +1715,191 @@ async fn mcp_dispatch_await_list_cancel_and_feedback_loop() {
     r_worker.shutdown();
     r_boss.shutdown();
 }
+
+/// Send one raw agent request and keep the connection, so the test decides how it ends.
+async fn open_agent_request(addr: SocketAddr, path: &str, token: &str, body: &Value) -> TcpStream {
+    let mut stream = TcpStream::connect(addr).await.expect("connect loopback");
+    let body_bytes = serde_json::to_vec(body).unwrap();
+    let head = format!(
+        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n",
+        body_bytes.len()
+    );
+    stream.write_all(head.as_bytes()).await.unwrap();
+    stream.write_all(&body_bytes).await.unwrap();
+    stream.flush().await.unwrap();
+    stream
+}
+
+async fn pending_reports(engine: &TmatedEngine, pane_id: &str) -> usize {
+    match engine
+        .handle_request(env(ClientRequest::ListTeamReports {
+            team_id: None,
+            pane_id: Some(pane_id.to_string()),
+            include_delivered: false,
+        }))
+        .await
+    {
+        ClientResponse::TeamReports(r) => r.len(),
+        other => panic!("expected TeamReports, got {other:?}"),
+    }
+}
+
+async fn post_report_to(engine: &TmatedEngine, team_id: &str, body: &str) {
+    let resp = engine
+        .handle_request(env(ClientRequest::SendTeamMessage {
+            team_id: team_id.to_string(),
+            body: body.to_string(),
+            mentions: Vec::new(),
+            author: Some(tmate_domain::TeamMessageAuthor::Member {
+                server_id: "local".into(),
+                pane_id: "pane-lead".into(),
+                label: "lead".into(),
+            }),
+            reply_to_message_id: None,
+            hop_depth: 1,
+            intent: Some(tmate_domain::TeamPostIntent::Report),
+            reply_to_dispatch_id: None,
+        }))
+        .await;
+    assert!(
+        matches!(resp, ClientResponse::TeamMessage(_)),
+        "post report: {resp:?}"
+    );
+}
+
+/// Real loopback TCP: an agent that abandons a hook or an inbox wait never consumes a report,
+/// and a report arriving after the abandoned wait is immediately available to the next take.
+#[tokio::test]
+async fn abandoned_agent_connections_never_consume_team_reports() {
+    let tmp = tempdir().unwrap();
+    let data_dir = tmp.path().join("data");
+    let engine = TmatedEngine::initialize(DaemonConfig {
+        data_dir: data_dir.clone(),
+        config_dir: tmp.path().join("cfg"),
+        ipc_endpoint: tmp.path().join("tmated.sock").to_string_lossy().to_string(),
+        mesh_listen_addr: "127.0.0.1:0".to_string(),
+        sandbox_mode: true,
+        node_name: Some("abandon-node".to_string()),
+        runner_binary: None,
+        repo_root_hint: None,
+    })
+    .await
+    .unwrap();
+    let lead = seed_session(&engine, "pane-lead", RuntimeKind::CopilotCli);
+    let worker = seed_session(&engine, "pane-worker", RuntimeKind::CopilotCli);
+    let members = [(&lead, "lead"), (&worker, "worker")]
+        .into_iter()
+        .map(|(p, alias)| tmate_domain::TeamMember {
+            server_id: "local".into(),
+            workspace_id: p.workspace_id.clone(),
+            pane_id: Some(p.id.clone()),
+            alias: alias.into(),
+            ..Default::default()
+        })
+        .collect();
+    let team_id = match engine
+        .handle_request(env(ClientRequest::CreateTeam {
+            name: "abandon".into(),
+            description: String::new(),
+            members,
+        }))
+        .await
+    {
+        ClientResponse::Team(t) => t.id,
+        other => panic!("expected Team, got {other:?}"),
+    };
+    let runner = TestRunner::start(&data_dir, "pane-worker").await;
+    runner.attach_to(&engine).await;
+    let inbox_call = json!({
+        "jsonrpc": "2.0",
+        "id": 7,
+        "method": "tools/call",
+        "params": { "name": "tmate_team_inbox", "arguments": { "wait_s": 15 } }
+    });
+
+    // 1. MCP inbox wait reset by the agent before any report exists; the report that arrives
+    //    afterwards is neither reserved nor consumed by the dead wait.
+    let agent = open_agent_request(runner.addr, "/mcp", &runner.token, &inbox_call).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    agent.set_zero_linger().unwrap();
+    drop(agent);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    post_report_to(&engine, &team_id, "@worker 等待被放弃后才到达").await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(pending_reports(&engine, "pane-worker").await, 1);
+    // Not reserved by the abandoned wait: an immediate take gets it.
+    let taken = match engine
+        .handle_request(env(ClientRequest::TakeTeamReports {
+            pane_id: "pane-worker".into(),
+            wait_ms: None,
+        }))
+        .await
+    {
+        ClientResponse::TeamReports(r) => r.len(),
+        other => panic!("expected TeamReports, got {other:?}"),
+    };
+    assert_eq!(taken, 1, "an abandoned inbox wait must release at once");
+
+    // 2. Hook: the agent resets the connection right after sending a prompt hook while a
+    //    report is pending; the report is never counted as delivered.
+    post_report_to(&engine, &team_id, "@worker 钩子连接被重置").await;
+    let agent = open_agent_request(
+        runner.addr,
+        "/hook?agent=copilot",
+        &runner.token,
+        &json!({ "hookEventName": "userPromptSubmitted", "prompt": "next" }),
+    )
+    .await;
+    agent.set_zero_linger().unwrap();
+    drop(agent);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        pending_reports(&engine, "pane-worker").await,
+        1,
+        "a reset hook connection must leave the report unread"
+    );
+
+    // 3. A healthy hook then delivers it exactly once.
+    let (status, body) = http_post_json(
+        runner.addr,
+        "/hook?agent=copilot",
+        Some(&runner.token),
+        None,
+        &json!({ "hookEventName": "userPromptSubmitted", "prompt": "next" }),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert!(
+        body.to_string().contains("钩子连接被重置"),
+        "healthy hook gets the report: {body}"
+    );
+    for _ in 0..40 {
+        if pending_reports(&engine, "pane-worker").await == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(pending_reports(&engine, "pane-worker").await, 0);
+
+    // 4. Bridge loss while an inbox wait is in flight: the wait stops with the bridge, so a
+    //    report posted afterwards is not reserved for an agent that can no longer get it.
+    let agent = open_agent_request(runner.addr, "/mcp", &runner.token, &inbox_call).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    engine.shutdown_runner_bridges();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    post_report_to(&engine, &team_id, "@worker 桥断开后到达").await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let taken = match engine
+        .handle_request(env(ClientRequest::TakeTeamReports {
+            pane_id: "pane-worker".into(),
+            wait_ms: None,
+        }))
+        .await
+    {
+        ClientResponse::TeamReports(r) => r.len(),
+        other => panic!("expected TeamReports, got {other:?}"),
+    };
+    assert_eq!(taken, 1, "a dead bridge's wait must not hold the report");
+    drop(agent);
+    runner.shutdown();
+}

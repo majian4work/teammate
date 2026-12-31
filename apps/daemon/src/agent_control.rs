@@ -415,11 +415,13 @@ pub async fn run_runner_agent_bridge(
         body: Vec<u8>,
     }
 
+    // Also runs when this task is aborted (bridge replaced, daemon shutdown).
+    let teardown = BridgeTeardown {
+        waits: waits.clone(),
+        inflight: Mutex::new(HashMap::new()),
+    };
     let read_task = async {
         let mut pending_reqs: HashMap<u64, PendingHttpReq> = HashMap::new();
-        // Forwarded MCP streams still being handled; the runner cancels a stream when the
-        // agent-side wait expired, so its handler must not hand out reports any more.
-        let mut inflight_http: HashMap<u64, Arc<StreamCancel>> = HashMap::new();
         while let Ok(frame) = read_frame::<_, AgentBridgeRunnerFrame>(&mut reader).await {
             match frame {
                 AgentBridgeRunnerFrame::HookEvent {
@@ -460,11 +462,10 @@ pub async fn run_runner_agent_bridge(
                             hook_reply,
                         );
                         if let (Some(lease), Some(waits)) = (lease, &waits) {
-                            waits
-                                .lock()
-                                .expect("delivery waits")
-                                .hooks
-                                .insert(seq, lease);
+                            let mut w = waits.lock().expect("delivery waits");
+                            if !w.closed {
+                                w.hooks.insert(seq, lease);
+                            }
                         }
                         if expects_response {
                             AgentBridgeDaemonFrame::HookResponse {
@@ -494,7 +495,7 @@ pub async fn run_runner_agent_bridge(
                         let eng = Arc::clone(&engine);
                         let pid = pane_id.clone();
                         let reply_tx = tx.clone();
-                        let cancel = track_http_stream(&mut inflight_http, stream_id);
+                        let cancel = track_http_stream(&teardown.inflight, stream_id);
                         let waits = waits.clone();
                         tokio::spawn(async move {
                             dispatch_forwarded_http(
@@ -537,7 +538,7 @@ pub async fn run_runner_agent_bridge(
                         let eng = Arc::clone(&engine);
                         let pid = pane_id.clone();
                         let reply_tx = tx.clone();
-                        let cancel = track_http_stream(&mut inflight_http, stream_id);
+                        let cancel = track_http_stream(&teardown.inflight, stream_id);
                         let waits = waits.clone();
                         tokio::spawn(async move {
                             dispatch_forwarded_http(
@@ -559,7 +560,12 @@ pub async fn run_runner_agent_bridge(
                 }
                 AgentBridgeRunnerFrame::HttpRequestCancel { stream_id } => {
                     pending_reqs.remove(&stream_id);
-                    if let Some(cancel) = inflight_http.remove(&stream_id) {
+                    let cancel = teardown
+                        .inflight
+                        .lock()
+                        .expect("inflight streams")
+                        .remove(&stream_id);
+                    if let Some(cancel) = cancel {
                         cancel.cancel();
                     }
                     if let Some(waits) = &waits {
@@ -604,6 +610,28 @@ pub async fn run_runner_agent_bridge(
     }
 }
 
+/// When a bridge ends no delivery report can arrive any more: stop in-flight MCP handlers
+/// (inbox waits) and return every unconfirmed lease to pending at once, instead of when the
+/// last long-running handler holding the shared table finishes.
+pub(crate) struct BridgeTeardown {
+    pub(crate) waits: Option<Arc<Mutex<DeliveryWaits>>>,
+    pub(crate) inflight: Mutex<HashMap<u64, Arc<StreamCancel>>>,
+}
+
+impl Drop for BridgeTeardown {
+    fn drop(&mut self) {
+        let inflight =
+            std::mem::take(&mut *self.inflight.lock().unwrap_or_else(|e| e.into_inner()));
+        for cancel in inflight.values() {
+            cancel.cancel();
+        }
+        if let Some(waits) = &self.waits {
+            let released = waits.lock().unwrap_or_else(|e| e.into_inner()).close();
+            drop(released);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn dispatch_forwarded_http(
     engine: Arc<TmatedEngine>,
@@ -642,17 +670,9 @@ async fn dispatch_forwarded_http(
         (Some(lease), Some(waits)) => {
             // Confirmed by the runner's `HttpDelivery`; a cancel racing with this insert
             // drops the lease either here or in the reader.
-            waits
-                .lock()
-                .expect("delivery waits")
-                .http
-                .insert(stream_id, lease);
-            if cancel.is_cancelled() {
-                waits
-                    .lock()
-                    .expect("delivery waits")
-                    .http
-                    .remove(&stream_id);
+            let mut w = waits.lock().expect("delivery waits");
+            if !w.closed && !cancel.is_cancelled() {
+                w.http.insert(stream_id, lease);
             }
             None
         }
@@ -727,9 +747,22 @@ impl HookReply {
 /// Team report leases waiting for the runner's delivery report, per bridge connection.
 /// Dropped (reports back to pending) when the bridge disconnects.
 #[derive(Default)]
-struct DeliveryWaits {
+pub(crate) struct DeliveryWaits {
     hooks: HashMap<u64, TeamReportLease>,
-    http: HashMap<u64, TeamReportLease>,
+    pub(crate) http: HashMap<u64, TeamReportLease>,
+    /// The bridge is gone: late handlers drop their lease instead of parking it.
+    closed: bool,
+}
+
+impl DeliveryWaits {
+    fn close(&mut self) -> Vec<TeamReportLease> {
+        self.closed = true;
+        self.hooks
+            .drain()
+            .chain(self.http.drain())
+            .map(|(_, lease)| lease)
+            .collect()
+    }
 }
 
 /// One frame for the runner plus the Team reports it hands to the agent, if any.
@@ -758,13 +791,13 @@ pub(crate) struct StreamCancel {
 }
 
 impl StreamCancel {
-    fn cancel(&self) {
+    pub(crate) fn cancel(&self) {
         self.cancelled
             .store(true, std::sync::atomic::Ordering::SeqCst);
         self.notify.notify_waiters();
     }
 
-    fn is_cancelled(&self) -> bool {
+    pub(crate) fn is_cancelled(&self) -> bool {
         self.cancelled.load(std::sync::atomic::Ordering::SeqCst)
     }
 
@@ -782,9 +815,10 @@ impl StreamCancel {
 }
 
 fn track_http_stream(
-    inflight: &mut HashMap<u64, Arc<StreamCancel>>,
+    inflight: &Mutex<HashMap<u64, Arc<StreamCancel>>>,
     stream_id: u64,
 ) -> Arc<StreamCancel> {
+    let mut inflight = inflight.lock().expect("inflight streams");
     // Entries whose handler finished hold the only remaining reference.
     inflight.retain(|_, c| Arc::strong_count(c) > 1);
     let cancel = Arc::new(StreamCancel::default());
@@ -1779,8 +1813,16 @@ async fn execute_mcp_tool(
             };
             if let Some(lease) = lease {
                 // Park the lease until the response is written; confirm now without a bridge.
+                // Several inbox calls in one MCP request share the response, so one lease.
                 let mut slot = Some(lease);
-                let _ = MCP_CALL_CTX.try_with(|c| *c.lease.borrow_mut() = slot.take());
+                let _ = MCP_CALL_CTX.try_with(|c| {
+                    let mut parked = c.lease.borrow_mut();
+                    match (parked.as_mut(), slot.take()) {
+                        (Some(cur), Some(next)) => cur.absorb(next),
+                        (None, next) => *parked = next,
+                        (Some(_), None) => {}
+                    }
+                });
                 if let Some(lease) = slot {
                     lease.confirm();
                 }

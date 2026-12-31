@@ -420,27 +420,59 @@ impl RunnerAgentBridge {
         };
 
         let awaited = sync_rx.is_some();
-        if let Some(rx) = sync_rx
-            && let Ok(Ok(resp)) = tokio::time::timeout(self.config.hook_sync_timeout, rx).await
-        {
-            let header_refs: Vec<(&str, &str)> = resp
-                .headers
-                .iter()
-                .map(|(k, v)| (k.as_str(), v.as_str()))
-                .collect();
-            let result = write_http_response(
-                stream,
-                resp.status,
-                http_reason(resp.status),
-                &header_refs,
-                &resp.body,
-            )
-            .await;
-            self.report_delivery(AgentBridgeRunnerFrame::HookDelivery {
-                seq,
-                delivered: result.is_ok(),
-            });
-            return result;
+        let mut peer = None;
+        if let Some(rx) = sync_rx {
+            let wait = tokio::time::timeout(self.config.hook_sync_timeout, rx);
+            tokio::pin!(wait);
+            let resp = loop {
+                tokio::select! {
+                    r = &mut wait => break r.ok().and_then(Result::ok),
+                    hangup = watch_agent_peer(stream), if peer.is_none() => {
+                        peer = Some(hangup);
+                        if hangup == PeerHangup::Abandoned {
+                            break None;
+                        }
+                    }
+                }
+            };
+            if peer.is_none() && resp.is_some() {
+                peer = poll_agent_peer(stream);
+            }
+            if peer == Some(PeerHangup::Abandoned) {
+                // The agent is gone: release the reports now instead of after the timeout.
+                self.state
+                    .lock()
+                    .expect("agent bridge state lock")
+                    .hook_waiters
+                    .remove(&seq);
+                self.report_delivery(AgentBridgeRunnerFrame::HookDelivery {
+                    seq,
+                    delivered: false,
+                });
+                return Ok(());
+            }
+            if let Some(resp) = resp {
+                let header_refs: Vec<(&str, &str)> = resp
+                    .headers
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), v.as_str()))
+                    .collect();
+                let result = write_http_response(
+                    stream,
+                    resp.status,
+                    http_reason(resp.status),
+                    &header_refs,
+                    &resp.body,
+                )
+                .await;
+                // A half-closed peer may still read the reply, but it may also have left:
+                // keep the reports unread (a repeat beats a loss).
+                self.report_delivery(AgentBridgeRunnerFrame::HookDelivery {
+                    seq,
+                    delivered: result.is_ok() && peer.is_none(),
+                });
+                return result;
+            }
         }
 
         // Daemon is offline, restarting, or timed out: hook stays safely in bounded queue
@@ -545,9 +577,35 @@ impl RunnerAgentBridge {
                 }
             }
 
-            // 3. Wait for response head (within remaining timeout budget).
+            // 3. Wait for response head (within remaining timeout budget) while watching the
+            //    agent side: a reset cancels the call at once so tmated stops waiting.
             let remaining = deadline.saturating_duration_since(Instant::now());
-            let first_frame = match tokio::time::timeout(remaining, resp_rx.recv()).await {
+            let mut peer = None;
+            let first = {
+                let wait = tokio::time::timeout(remaining, resp_rx.recv());
+                tokio::pin!(wait);
+                loop {
+                    tokio::select! {
+                        r = &mut wait => break Some(r),
+                        hangup = watch_agent_peer(stream), if peer.is_none() => {
+                            peer = Some(hangup);
+                            if hangup == PeerHangup::Abandoned {
+                                break None;
+                            }
+                        }
+                    }
+                }
+            };
+            if peer.is_none() && matches!(first, Some(Ok(Some(_)))) {
+                peer = poll_agent_peer(stream);
+            }
+            let Some(first) = first.filter(|_| peer != Some(PeerHangup::Abandoned)) else {
+                // Nobody can read the reply: tmated stops waiting and releases its reports.
+                let _ = daemon_tx.send(AgentBridgeRunnerFrame::HttpRequestCancel { stream_id });
+                self.remove_mcp_stream(stream_id);
+                return Ok(());
+            };
+            let first_frame = match first {
                 Ok(Some(frame)) => frame,
                 Ok(None) => {
                     // Daemon disconnected after the request was already delivered to the bridge.
@@ -597,9 +655,11 @@ impl RunnerAgentBridge {
                         &mut resp_rx,
                     )
                     .await;
+                    // Written to the socket is not "read by the agent"; after a half-close it is
+                    // not even reachable, so such reports stay unread.
                     let _ = daemon_tx.send(AgentBridgeRunnerFrame::HttpDelivery {
                         stream_id,
-                        delivered: result.is_ok(),
+                        delivered: result.is_ok() && peer.is_none(),
                     });
                     return result;
                 }
@@ -621,6 +681,43 @@ impl RunnerAgentBridge {
     fn remove_mcp_stream(&self, stream_id: u64) {
         let mut st = self.state.lock().expect("agent bridge state lock");
         st.mcp_streams.remove(&stream_id);
+    }
+}
+
+/// How the agent side of a request connection went away while its response was pending.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PeerHangup {
+    /// EOF: the agent may only have shut down its write half and still read the reply.
+    HalfClosed,
+    /// Reset or socket error: nobody can read the reply any more.
+    Abandoned,
+}
+
+/// Resolve once the agent's connection shows EOF or an error; pending forever while it stays
+/// open. One request per connection, so extra bytes (pipelining) are discarded.
+async fn watch_agent_peer(stream: &TcpStream) -> PeerHangup {
+    let mut scratch = [0u8; 512];
+    loop {
+        if stream.readable().await.is_err() {
+            return PeerHangup::Abandoned;
+        }
+        match stream.try_read(&mut scratch) {
+            Ok(0) => return PeerHangup::HalfClosed,
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(_) => return PeerHangup::Abandoned,
+        }
+    }
+}
+
+/// Non-blocking check right before writing a reply: catches a hangup that raced with it.
+fn poll_agent_peer(stream: &TcpStream) -> Option<PeerHangup> {
+    let mut scratch = [0u8; 512];
+    match stream.try_read(&mut scratch) {
+        Ok(0) => Some(PeerHangup::HalfClosed),
+        Ok(_) => None,
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => None,
+        Err(_) => Some(PeerHangup::Abandoned),
     }
 }
 
@@ -1183,6 +1280,165 @@ mod tests {
             } => assert_eq!((s, delivered), (stream_id, true)),
             other => panic!("expected HttpDelivery, got {other:?}"),
         }
+        drop(daemon);
+        let _ = task.await;
+        bridge.shutdown();
+    }
+
+    async fn send_raw_request(addr: SocketAddr, path: &str, token: &str, body: &str) -> TcpStream {
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        let req = format!(
+            "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        s.write_all(req.as_bytes()).await.unwrap();
+        s.flush().await.unwrap();
+        s
+    }
+
+    async fn next_runner_frame(daemon: &mut tokio::io::DuplexStream) -> AgentBridgeRunnerFrame {
+        tokio::time::timeout(Duration::from_secs(2), read_frame(daemon))
+            .await
+            .expect("runner frame in time")
+            .unwrap()
+    }
+
+    async fn await_request_end(daemon: &mut tokio::io::DuplexStream) -> u64 {
+        loop {
+            match next_runner_frame(daemon).await {
+                AgentBridgeRunnerFrame::HttpRequestHead {
+                    stream_id,
+                    end_of_stream: true,
+                    ..
+                }
+                | AgentBridgeRunnerFrame::HttpRequestBody {
+                    stream_id,
+                    end_of_stream: true,
+                    ..
+                } => return stream_id,
+                _ => {}
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn agent_reset_releases_hook_and_mcp_waits_without_waiting_for_timeouts() {
+        let long = Duration::from_secs(30);
+        let bridge = RunnerAgentBridge::start(AgentBridgeConfig {
+            hook_queue_capacity: 8,
+            hook_sync_timeout: long,
+            mcp_wait_timeout: long,
+        })
+        .unwrap();
+        let (mut daemon, task) = attach_mock_daemon(&bridge).await;
+        let (addr, tok) = (bridge.addr(), bridge.token().to_string());
+
+        // Hook: the agent resets the connection while tmated is still computing.
+        let agent = send_raw_request(addr, "/hook?agent=copilot", &tok, "{}").await;
+        let seq = match next_runner_frame(&mut daemon).await {
+            AgentBridgeRunnerFrame::HookEvent { seq, .. } => seq,
+            other => panic!("expected HookEvent, got {other:?}"),
+        };
+        agent.set_zero_linger().unwrap();
+        drop(agent);
+        match next_runner_frame(&mut daemon).await {
+            AgentBridgeRunnerFrame::HookDelivery { seq: s, delivered } => {
+                assert_eq!((s, delivered), (seq, false));
+            }
+            other => panic!("expected early HookDelivery, got {other:?}"),
+        }
+
+        // MCP: an abandoned inbox wait is cancelled at once, not after the call budget.
+        let agent = send_raw_request(addr, "/mcp", &tok, r#"{"jsonrpc":"2.0","id":1}"#).await;
+        let stream_id = await_request_end(&mut daemon).await;
+        agent.set_zero_linger().unwrap();
+        drop(agent);
+        match next_runner_frame(&mut daemon).await {
+            AgentBridgeRunnerFrame::HttpRequestCancel { stream_id: s } => assert_eq!(s, stream_id),
+            other => panic!("expected HttpRequestCancel, got {other:?}"),
+        }
+
+        drop(daemon);
+        let _ = task.await;
+        bridge.shutdown();
+    }
+
+    #[tokio::test]
+    async fn half_closed_agent_still_gets_the_reply_but_it_is_never_counted_delivered() {
+        let bridge = RunnerAgentBridge::start(AgentBridgeConfig {
+            hook_queue_capacity: 8,
+            hook_sync_timeout: Duration::from_secs(30),
+            mcp_wait_timeout: Duration::from_secs(30),
+        })
+        .unwrap();
+        let (mut daemon, task) = attach_mock_daemon(&bridge).await;
+        let (addr, tok) = (bridge.addr(), bridge.token().to_string());
+
+        let mut agent = send_raw_request(addr, "/hook?agent=copilot", &tok, "{}").await;
+        let seq = match next_runner_frame(&mut daemon).await {
+            AgentBridgeRunnerFrame::HookEvent { seq, .. } => seq,
+            other => panic!("expected HookEvent, got {other:?}"),
+        };
+        agent.shutdown().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        write_frame(
+            &mut daemon,
+            &AgentBridgeDaemonFrame::HookResponse {
+                seq,
+                status: 200,
+                headers: vec![],
+                body: br#"{"ctx":1}"#.to_vec(),
+            },
+        )
+        .await
+        .unwrap();
+        let mut resp = Vec::new();
+        agent.read_to_end(&mut resp).await.unwrap();
+        assert!(String::from_utf8_lossy(&resp).ends_with(r#"{"ctx":1}"#));
+        match next_runner_frame(&mut daemon).await {
+            AgentBridgeRunnerFrame::HookDelivery { seq: s, delivered } => {
+                assert_eq!((s, delivered), (seq, false));
+            }
+            other => panic!("expected HookDelivery, got {other:?}"),
+        }
+
+        let mut agent = send_raw_request(addr, "/mcp", &tok, r#"{"jsonrpc":"2.0","id":1}"#).await;
+        let stream_id = await_request_end(&mut daemon).await;
+        agent.shutdown().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        write_frame(
+            &mut daemon,
+            &AgentBridgeDaemonFrame::HttpResponseHead {
+                stream_id,
+                status: 200,
+                reason: "OK".into(),
+                headers: vec![("Content-Length".into(), "2".into())],
+                end_of_stream: false,
+            },
+        )
+        .await
+        .unwrap();
+        write_frame(
+            &mut daemon,
+            &AgentBridgeDaemonFrame::HttpResponseBody {
+                stream_id,
+                chunk: b"ok".to_vec(),
+                end_of_stream: true,
+            },
+        )
+        .await
+        .unwrap();
+        let mut resp = Vec::new();
+        agent.read_to_end(&mut resp).await.unwrap();
+        assert!(String::from_utf8_lossy(&resp).ends_with("ok"));
+        match next_runner_frame(&mut daemon).await {
+            AgentBridgeRunnerFrame::HttpDelivery {
+                stream_id: s,
+                delivered,
+            } => assert_eq!((s, delivered), (stream_id, false)),
+            other => panic!("expected HttpDelivery, got {other:?}"),
+        }
+
         drop(daemon);
         let _ = task.await;
         bridge.shutdown();

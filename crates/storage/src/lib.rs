@@ -2093,6 +2093,37 @@ impl Store {
         Ok(out)
     }
 
+    /// Whether a durable inbox record exists for `key` (`message_id:recipient_pane_id`).
+    pub fn has_team_report(&self, key: &str) -> Result<bool, StorageError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        Ok(conn
+            .query_row(
+                "SELECT 1 FROM meta WHERE key = ?1",
+                params![format!("{TEAM_REPORT_META_PREFIX}{key}")],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
+    }
+
+    /// Whether any causal event of `entity_type` was recorded for `entity_id` (tombstones such
+    /// as `team_deleted` / `pane_deleted` / `workspace_deleted`).
+    pub fn has_causal_event(
+        &self,
+        entity_type: &str,
+        entity_id: &str,
+    ) -> Result<bool, StorageError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        Ok(conn
+            .query_row(
+                "SELECT 1 FROM causal_events WHERE entity_type = ?1 AND entity_id = ?2 LIMIT 1",
+                params![entity_type, entity_id],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
+    }
+
     /// Drop delivered reports older than `delivered_before_ms` and reports addressed to
     /// panes in `gone_pane_ids`. Pending reports for live recipients are never pruned.
     pub fn prune_team_reports(
