@@ -125,23 +125,98 @@ async fn terminal_bytes(client: &TmateClient, pane: &PaneRecord) -> Vec<u8> {
     client
         .read_terminal(pane.id.clone(), 0)
         .await
-        .map(|c| c.data)
-        .unwrap_or_default()
+        .unwrap_or_else(|e| panic!("reading the terminal of {} failed: {e}", pane.id))
+        .data
 }
 
-/// Wait until the shell's own startup output stops changing, so later comparisons only see
-/// bytes caused by the test.
-async fn settled_terminal_bytes(client: &TmateClient, pane: &PaneRecord) -> Vec<u8> {
-    let mut last = terminal_bytes(client, pane).await;
-    for _ in 0..40 {
-        tokio::time::sleep(Duration::from_millis(250)).await;
-        let next = terminal_bytes(client, pane).await;
-        if next == last && !next.is_empty() {
-            return next;
+/// Visible text of terminal output: CSI / OSC / other escape sequences and control bytes removed.
+fn visible_text(bytes: &[u8]) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\u{1b}' => match chars.next() {
+                Some('[') => {
+                    for c in chars.by_ref() {
+                        if ('\u{40}'..='\u{7e}').contains(&c) {
+                            break;
+                        }
+                    }
+                }
+                Some(']' | 'P' | '_' | '^') => {
+                    while let Some(c) = chars.next() {
+                        if c == '\u{7}' {
+                            break;
+                        }
+                        if c == '\u{1b}' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            },
+            '\n' => out.push('\n'),
+            c if c.is_control() => {}
+            c => out.push(c),
         }
-        last = next;
     }
-    last
+    out
+}
+
+/// Baseline of a freshly started shell, taken only once the shell is interactive.
+///
+/// Startup output alone cannot tell "quiet" from "still starting" (ConPTY clears the screen well
+/// before pwsh prints its prompt). So the shell is made to run one probe command before the
+/// baseline: `echo tm''ready-<nonce>` prints `tmready-<nonce>`, a string that only the shell's
+/// own output (never the echoed command line) contains. Once it appears, the shell has finished
+/// starting up; the baseline is taken after the prompt that follows it has been drawn and stays
+/// unchanged. Later comparisons must read with [`terminal_bytes`] and never probe again.
+async fn ready_terminal_baseline(client: &TmateClient, pane: &PaneRecord) -> Vec<u8> {
+    static PROBES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let nonce = format!(
+        "{}x{}",
+        std::process::id(),
+        PROBES.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    );
+    let marker = format!("tmready-{nonce}");
+    client
+        .write_terminal(
+            pane.id.clone(),
+            format!("echo tm''ready-{nonce}\r").into_bytes(),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("writing the readiness probe to {} failed: {e}", pane.id));
+
+    const STABLE_READS: u32 = 4;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let mut last: Option<Vec<u8>> = None;
+    let mut stable = 0;
+    loop {
+        let bytes = terminal_bytes(client, pane).await;
+        let text = visible_text(&bytes);
+        let prompt_drawn = text
+            .rfind(&marker)
+            .is_some_and(|at| !text[at + marker.len()..].trim().is_empty());
+        if prompt_drawn && last.as_ref() == Some(&bytes) {
+            stable += 1;
+            if stable >= STABLE_READS {
+                return bytes;
+            }
+        } else {
+            stable = 0;
+        }
+        last = Some(bytes);
+        if tokio::time::Instant::now() >= deadline {
+            panic!(
+                "shell of {} never became ready (probe output {marker:?} followed by a stable \
+                 prompt); visible output: {text:?}",
+                pane.id
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
 }
 
 #[tokio::test]
@@ -164,7 +239,7 @@ async fn team_reports_never_touch_pty_and_route_only_by_verified_correlation() {
         )
         .await
         .unwrap();
-    let beta_before = settled_terminal_bytes(client, &beta).await;
+    let beta_before = ready_terminal_baseline(client, &beta).await;
 
     // 1. A mention report reaches beta's inbox without any dispatch or PTY bytes, including
     //    multi-line CJK bodies and back-to-back reports.
@@ -583,8 +658,8 @@ async fn decision_request_uses_needs_you_and_returns_answer_as_report() {
         )
         .await
         .unwrap();
-    let alpha_before = settled_terminal_bytes(client, &alpha).await;
-    let beta_before = settled_terminal_bytes(client, &beta).await;
+    let alpha_before = ready_terminal_baseline(client, &alpha).await;
+    let beta_before = ready_terminal_baseline(client, &beta).await;
 
     // A decision mentioning a member still only asks the user; it never dispatches.
     let question = client
@@ -648,8 +723,9 @@ async fn decision_request_uses_needs_you_and_returns_answer_as_report() {
     );
     assert_eq!(answer[0].delivered_via.as_deref(), Some("inbox"));
     assert!(client.list_dispatches(None, None).await.unwrap().is_empty());
-    assert_eq!(settled_terminal_bytes(client, &alpha).await, alpha_before);
-    assert_eq!(settled_terminal_bytes(client, &beta).await, beta_before);
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(terminal_bytes(client, &alpha).await, alpha_before);
+    assert_eq!(terminal_bytes(client, &beta).await, beta_before);
 
     client.shutdown_daemon().await.unwrap();
     let _ = h.task.await;
@@ -730,7 +806,7 @@ async fn cross_machine_report_reaches_remote_owner_and_only_owner_marks_delivere
         teams.iter().any(|t| t.id == team.id) && panes.iter().any(|p| p.id == alpha.id)
     })
     .await;
-    let alpha_before = settled_terminal_bytes(&client_a, &alpha).await;
+    let alpha_before = ready_terminal_baseline(&client_a, &alpha).await;
 
     // beta (owned by server-b) reports to alpha (owned by server-a) with a mention.
     let msg = client_b
@@ -844,7 +920,8 @@ async fn cross_machine_report_reaches_remote_owner_and_only_owner_marks_delivere
         .iter()
         .any(|m| m.id == task.id);
     eprintln!("source message already on server-b before the reply: {source_was_replicated}");
-    let alpha_before_reply = settled_terminal_bytes(&client_a, &alpha).await;
+    // The shell is already ready: no new probe, just the bytes the first report left untouched.
+    let alpha_before_reply = terminal_bytes(&client_a, &alpha).await;
     let reply = client_b
         .post_team_report(
             team.id.clone(),
