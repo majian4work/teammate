@@ -220,3 +220,10 @@ This log records every user-approved architectural or ownership change governed 
 - **Previous design**: `AGENTS.md` §1 *Environment & Dynamic Credentials* (On/Off toggle only, disabled when not detected locally); the dynamic credential source was the last node to toggle on (`source_node_id`), pushed to all peers via `MeshFrame::SyncDynamicVars`.
 - **Reason**: Lets panes on remote machines use the keys held by the user's own machine (like `ssh -A`) without copying keys or editing any `~/.ssh/config`, and removes source drift when switching between desktops. Key material is never read, displayed, stored, or logged.
 - **Approver**: `@majian4work` (user)
+
+## 2026-12-31 — Owner-Reported Agent Turn Activity
+
+- **Decision**: The owning `tmated` publishes `PaneRecord.agent_turn_active` through existing L1/L3 snapshots and updates (`#[serde(default)]`, absent means false). Set it on turn start and clear it on turn completion, session end, agent disappearance, runner restart or pane exit. Session start and late tool events must not fabricate activity. Desktop shows this signal in workspace rows and Team member lists for both manual and dispatched prompts, preserving approval and failure priority.
+- **Previous design**: Turn tracking was owner-local; replicated `Running` also described live shells.
+- **Reason**: Distinguish active requests from idle processes without polling or client-side inference, preserving owner authority and rolling compatibility (AGENTS.md §§1–2).
+- **Approver**: `@majian4work` (user)
