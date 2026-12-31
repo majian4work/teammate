@@ -921,9 +921,9 @@ fn live_process_cwd(pid: u32) -> Option<String> {
     }
 }
 
-/// Inspect the descendant process tree of a PTY's root shell PID to detect whether a known
+/// Inspect a PTY's root process and its descendant process tree to detect whether a known
 /// coding agent CLI (`copilot`, `opencode`, `claude`, `codex`, `gemini`, `aider`, etc.) is
-/// currently running inside the shell.
+/// currently running directly or inside a shell.
 pub fn detect_live_agent(root_pid: u32) -> Option<String> {
     #[cfg(target_os = "linux")]
     {
@@ -936,20 +936,18 @@ pub fn detect_live_agent(root_pid: u32) -> Option<String> {
             if visited.len() > 64 {
                 break;
             }
-            if depth > 0 {
-                let comm = std::fs::read_to_string(format!("/proc/{pid}/comm"))
-                    .unwrap_or_default()
-                    .trim()
-                    .to_string();
-                let argv: Vec<String> = std::fs::read(format!("/proc/{pid}/cmdline"))
-                    .unwrap_or_default()
-                    .split(|&b| b == 0)
-                    .filter(|s| !s.is_empty())
-                    .map(|s| String::from_utf8_lossy(s).into_owned())
-                    .collect();
-                if let Some(agent) = detect_agent_from_argv(&comm, &argv) {
-                    return Some(agent.to_string());
-                }
+            let comm = std::fs::read_to_string(format!("/proc/{pid}/comm"))
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            let argv: Vec<String> = std::fs::read(format!("/proc/{pid}/cmdline"))
+                .unwrap_or_default()
+                .split(|&b| b == 0)
+                .filter(|s| !s.is_empty())
+                .map(|s| String::from_utf8_lossy(s).into_owned())
+                .collect();
+            if let Some(agent) = detect_agent_from_argv(&comm, &argv) {
+                return Some(agent.to_string());
             }
             if depth >= 5 {
                 continue;
@@ -983,9 +981,58 @@ pub fn detect_live_agent(root_pid: u32) -> Option<String> {
     }
 }
 
+#[cfg(any(target_os = "windows", test))]
+fn detect_live_agent_from_snapshot(
+    root_pid: u32,
+    entries: &[(u32, u32, String)],
+) -> Option<String> {
+    use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+
+    if root_pid == 0 {
+        return None;
+    }
+
+    let mut exe_by_pid: HashMap<u32, &str> = HashMap::with_capacity(entries.len());
+    let mut children: BTreeMap<u32, Vec<(u32, &str)>> = BTreeMap::new();
+    for (pid, parent_pid, exe) in entries {
+        exe_by_pid.insert(*pid, exe.as_str());
+        children
+            .entry(*parent_pid)
+            .or_default()
+            .push((*pid, exe.as_str()));
+    }
+
+    if let Some(root_exe) = exe_by_pid.get(&root_pid)
+        && let Some(agent) = tmate_domain::detect_agent_from_exe_name(root_exe)
+    {
+        return Some(agent.to_string());
+    }
+
+    let mut queue = VecDeque::new();
+    let mut visited = HashSet::new();
+    queue.push_back((root_pid, 0u8));
+    visited.insert(root_pid);
+
+    while let Some((pid, depth)) = queue.pop_front() {
+        if visited.len() > 64 || depth >= 5 {
+            continue;
+        }
+        if let Some(kids) = children.get(&pid) {
+            for (child_pid, exe) in kids {
+                if let Some(agent) = tmate_domain::detect_agent_from_exe_name(exe) {
+                    return Some(agent.to_string());
+                }
+                if visited.insert(*child_pid) {
+                    queue.push_back((*child_pid, depth + 1));
+                }
+            }
+        }
+    }
+    None
+}
+
 #[cfg(target_os = "windows")]
 fn detect_live_agent_windows(root_pid: u32) -> Option<String> {
-    use std::collections::{BTreeMap, HashSet, VecDeque};
     use std::ffi::c_void;
 
     const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
@@ -1021,7 +1068,7 @@ fn detect_live_agent_windows(root_pid: u32) -> Option<String> {
         return None;
     }
 
-    let mut children: BTreeMap<u32, Vec<(u32, String)>> = BTreeMap::new();
+    let mut entries: Vec<(u32, u32, String)> = Vec::new();
     let mut entry = ProcessEntry32W {
         dw_size: std::mem::size_of::<ProcessEntry32W>() as u32,
         cnt_usage: 0,
@@ -1043,37 +1090,14 @@ fn detect_live_agent_windows(root_pid: u32) -> Option<String> {
             .position(|&c| c == 0)
             .unwrap_or(entry.sz_exe_file.len());
         let exe = String::from_utf16_lossy(&entry.sz_exe_file[..end]);
-        children
-            .entry(entry.th32_parent_process_id)
-            .or_default()
-            .push((entry.th32_process_id, exe));
+        entries.push((entry.th32_process_id, entry.th32_parent_process_id, exe));
         ok = unsafe { Process32NextW(snap, &mut entry) };
     }
     unsafe {
         CloseHandle(snap);
     }
 
-    let mut queue = VecDeque::new();
-    let mut visited = HashSet::new();
-    queue.push_back((root_pid, 0u8));
-    visited.insert(root_pid);
-
-    while let Some((pid, depth)) = queue.pop_front() {
-        if visited.len() > 64 || depth >= 5 {
-            continue;
-        }
-        if let Some(kids) = children.get(&pid) {
-            for (child_pid, exe) in kids {
-                if let Some(agent) = tmate_domain::detect_agent_from_exe_name(exe) {
-                    return Some(agent.to_string());
-                }
-                if visited.insert(*child_pid) {
-                    queue.push_back((*child_pid, depth + 1));
-                }
-            }
-        }
-    }
-    None
+    detect_live_agent_from_snapshot(root_pid, &entries)
 }
 
 /// Match a process's `comm` and `argv` against known coding agent CLIs.
@@ -1443,6 +1467,40 @@ mod tests {
             detect_agent_from_argv("python3", &["python3".into(), "train.py".into()]),
             None
         );
+    }
+
+    #[test]
+    fn detect_live_agent_from_snapshot_detects_root_and_descendant_agents() {
+        // Direct launch: root process itself is copilot.exe (with an MCP child).
+        let direct = vec![
+            (100, 1, "tmate-runner.exe".to_string()),
+            (200, 100, "copilot.exe".to_string()),
+            (300, 200, "computer-use-mcp.exe".to_string()),
+        ];
+        assert_eq!(
+            detect_live_agent_from_snapshot(200, &direct).as_deref(),
+            Some("Copilot")
+        );
+
+        // Shell-wrapped launch: pwsh.exe -> claude.exe.
+        let wrapped = vec![
+            (100, 1, "tmate-runner.exe".to_string()),
+            (200, 100, "pwsh.exe".to_string()),
+            (250, 200, "claude.exe".to_string()),
+        ];
+        assert_eq!(
+            detect_live_agent_from_snapshot(200, &wrapped).as_deref(),
+            Some("Claude")
+        );
+
+        // Plain shell with unrelated copilot.exe elsewhere in the snapshot.
+        let plain_shell = vec![
+            (200, 100, "pwsh.exe".to_string()),
+            (210, 200, "git.exe".to_string()),
+            (999, 1, "copilot.exe".to_string()),
+        ];
+        assert_eq!(detect_live_agent_from_snapshot(200, &plain_shell), None);
+        assert_eq!(detect_live_agent_from_snapshot(0, &direct), None);
     }
 
     #[test]
