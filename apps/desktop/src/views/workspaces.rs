@@ -2063,6 +2063,21 @@ pub(crate) fn workspace_num_label(num: Option<u32>) -> String {
     format!("w{}", num.unwrap_or(1).max(1))
 }
 
+/// Full `server/wN/tY/pZ` address searched in the Quick Switcher, built from the resolved `wN`
+/// ([`resolve_workspace_num`]) so it never disagrees with the labels and order.
+pub(crate) fn quick_switcher_pane_full_addr(
+    sess: &tmate_domain::PaneRecord,
+    ws_num: Option<u32>,
+) -> String {
+    tmate_domain::TargetAddr::pane(
+        sess.server_id.clone(),
+        ws_num.unwrap_or(1).max(1),
+        sess.tab_num.max(1),
+        sess.pane_num.max(1),
+    )
+    .to_string()
+}
+
 /// Sidebar Workspace rows under one Server, keyed by `workspace_id`.
 ///
 /// Rows are ordered by the owner-assigned `wN` (held for the Workspace's lifetime), then by the
@@ -2273,6 +2288,64 @@ mod tests {
         assert!(app.contains("crate::views::workspaces::resolve_workspace_num("));
         assert!(app.contains("&crate::views::workspaces::workspace_num_label(ws_num(sess)),"));
         assert!(!app.contains(".then_with(|| a.workspace_num.cmp(&b.workspace_num))"));
+    }
+
+    /// Quick Switcher full-address search uses the resolved `wN`: a pane whose mirror still says
+    /// `w9` while its owner record says `w1` is found by `worker/w1/t1/p1` and never outranks the
+    /// real `w9` for `worker/w9/t1/p1`.
+    #[test]
+    fn quick_switcher_full_address_search_uses_resolved_workspace_num() {
+        use super::{quick_switcher_pane_full_addr, resolve_workspace_num};
+        use crate::{QuickSwitcherAction, QuickSwitcherItem, QuickSwitcherKind};
+        let mut stale = pane("pane-stale", "ws-a", 9, 100);
+        let mut real = pane("pane-real", "ws-z", 9, 200);
+        for p in [&mut stale, &mut real] {
+            p.server_id = "worker".into();
+            p.tab_num = 1;
+            p.pane_num = 1;
+        }
+        let owner = [("ws-a", 1u32), ("ws-z", 9)];
+        let owner_num = |gid: &str| {
+            owner
+                .iter()
+                .find(|(id, _)| *id == gid)
+                .map_or(0, |(_, n)| *n)
+        };
+        let item = |p: &PaneRecord| {
+            let addr = quick_switcher_pane_full_addr(
+                p,
+                resolve_workspace_num(owner_num(&p.workspace_id), [p.workspace_num]),
+            );
+            QuickSwitcherItem {
+                id: format!("qs-pane-{}", p.id),
+                kind: QuickSwitcherKind::Pane,
+                group_label: String::new(),
+                is_active: false,
+                agent_name: None,
+                title: String::new(),
+                meta: String::new(),
+                right_label: String::new(),
+                search_text: addr,
+                action: QuickSwitcherAction::SelectSession(p.id.clone()),
+            }
+        };
+        let top = |q: &str| {
+            crate::rank_quick_switcher_items(q, vec![item(&stale), item(&real)])
+                .first()
+                .map(|i| i.id.clone())
+        };
+        assert_eq!(item(&stale).search_text, "worker/w1/t1/p1");
+        assert_eq!(
+            top("worker/w1/t1/p1").as_deref(),
+            Some("qs-pane-pane-stale")
+        );
+        assert_eq!(top("worker/w9/t1/p1").as_deref(), Some("qs-pane-pane-real"));
+
+        let app = include_str!("../app/workspaces.rs");
+        assert!(app.contains(
+            "crate::views::workspaces::quick_switcher_pane_full_addr(sess, ws_num(sess));"
+        ));
+        assert!(!app.contains("let addr = sess.addr().to_string();"));
     }
 
     #[test]

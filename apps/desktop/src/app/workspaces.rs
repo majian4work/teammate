@@ -829,7 +829,8 @@ impl TmateApp {
                 } else {
                     short_addr.clone()
                 };
-                let addr = sess.addr().to_string();
+                let addr =
+                    crate::views::workspaces::quick_switcher_pane_full_addr(sess, ws_num(sess));
                 let is_active = self.selected_pane_id.as_deref() == Some(sess.id.as_str());
 
                 items.push(QuickSwitcherItem {
