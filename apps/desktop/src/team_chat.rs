@@ -6,6 +6,7 @@
 //! - Composer bar with live inline `@` autocomplete popover + clickable `@all` / `@member` quick-mention chips
 
 use crate::gpui::prelude::FluentBuilder as _;
+use crate::views::agent_activity::AgentActivity;
 use crate::{ActiveModal, ActiveView, TmateApp, agent_icon};
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _,
@@ -234,6 +235,16 @@ impl TmateApp {
             .collect();
         matches.sort_by_key(|s| std::cmp::Reverse(s.updated_at));
         matches.into_iter().next()
+    }
+
+    /// Agent activity within the member's own binding scope: its bound pane, or every pane of
+    /// its Workspace when it is bound at Workspace level (stable IDs only).
+    pub(crate) fn member_agent_activity(&self, member: &TeamMember) -> AgentActivity {
+        let bound_pane = member.pane_id.as_deref().filter(|x| !x.is_empty());
+        self.agent_activity_of(self.snapshot.sessions.iter().filter(|s| match bound_pane {
+            Some(pid) => s.id == pid,
+            None => s.workspace_key() == member.workspace_id,
+        }))
     }
 
     /// Returns the running pane bound to `member` regardless of `team_kind`, used so clicking
@@ -2434,6 +2445,7 @@ impl TmateApp {
                     for member in &team.members {
                         let live_sess = self.member_live_pane(member, team.kind);
                         let is_live = live_sess.is_some();
+                        let member_activity = self.member_agent_activity(member);
                         let jump_sess = live_sess
                             .or_else(|| self.member_jump_pane(member))
                             .or_else(|| {
@@ -2535,14 +2547,38 @@ impl TmateApp {
                                         .min_w_0()
                                         .items_center()
                                         .gap_1p5()
+                                        // Fixed-width status cell so the label never shifts
+                                        // between dot and working glyph.
                                         .child(
-                                            div().size(px(5.0)).rounded_full().flex_shrink_0().bg(
-                                                if is_live {
-                                                    cx.theme().primary
-                                                } else {
-                                                    cx.theme().muted_foreground
-                                                },
-                                            ),
+                                            div()
+                                                .w(px(10.0))
+                                                .flex_shrink_0()
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .child(match member_activity {
+                                                    AgentActivity::Working => {
+                                                        crate::views::render_agent_working_glyph(
+                                                            gpui::SharedString::from(format!(
+                                                                "teams-sidebar-member-working-{}",
+                                                                member.id
+                                                            )),
+                                                            cx.theme().info,
+                                                            loc,
+                                                        )
+                                                    }
+                                                    activity => div()
+                                                        .size(px(5.0))
+                                                        .rounded_full()
+                                                        .bg(match activity {
+                                                            AgentActivity::NeedsApproval => {
+                                                                cx.theme().warning
+                                                            }
+                                                            _ if is_live => cx.theme().primary,
+                                                            _ => cx.theme().muted_foreground,
+                                                        })
+                                                        .into_any_element(),
+                                                }),
                                         )
                                         .child(
                                             div()

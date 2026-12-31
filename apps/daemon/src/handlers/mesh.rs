@@ -1226,12 +1226,24 @@ impl TmatedEngine {
             .join("runners")
             .join(format!("{}.json", info.runner_id));
         let _ = std::fs::remove_file(&desc_path);
-        if let Ok(Some(mut session)) = self.store.get_pane(&info.pane_id) {
-            session.status = PaneStatus::Completed;
-            session.runner_socket = None;
-            session.updated_at = Utc::now();
-            let _ = self.persist_local_pane(&session);
-            self.prune_closed_pane_from_teams(&session.id);
+        if self
+            .update_local_pane(&info.pane_id, |cur| {
+                // Only close the pane if it is still live and still bound to this runner: an
+                // already-exited pane keeps its final status (e.g. Failed), and a pane that a
+                // replacement runner now serves is left alone.
+                let bound = cur.runner_id.as_deref() == Some(info.runner_id.as_str())
+                    || cur.runner_socket.as_deref() == Some(info.endpoint.as_str());
+                if !cur.status.is_live() || !bound {
+                    return false;
+                }
+                cur.status = PaneStatus::Completed;
+                cur.runner_socket = None;
+                true
+            })
+            .updated()
+            .is_some()
+        {
+            self.prune_closed_pane_from_teams(&info.pane_id);
         }
 
         ClientResponse::Ok {

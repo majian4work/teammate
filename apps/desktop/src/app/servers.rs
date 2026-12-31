@@ -40,6 +40,33 @@ impl TmateApp {
             .is_some_and(|s| s.id == "local" || s.is_local_alias)
     }
 
+    /// True when the server owning `sess` is reachable, so its mirrored agent state is current.
+    pub(crate) fn pane_owner_online(&self, sess: &tmate_domain::PaneRecord) -> bool {
+        if self.is_local_server_id(&sess.server_id) {
+            return true;
+        }
+        let id = sess.server_id.trim();
+        self.snapshot
+            .servers
+            .iter()
+            .find(|s| {
+                s.id == id
+                    || s.server_slug.as_deref() == Some(id)
+                    || s.node_id.as_deref() == Some(id)
+            })
+            .is_some_and(|s| s.status == tmate_domain::ServerStatus::Online)
+    }
+
+    /// Owner-authoritative agent activity aggregated over `panes`.
+    pub(crate) fn agent_activity_of<'a>(
+        &self,
+        panes: impl IntoIterator<Item = &'a tmate_domain::PaneRecord>,
+    ) -> crate::views::agent_activity::AgentActivity {
+        crate::views::agent_activity::aggregate_agent_activity(
+            panes.into_iter().map(|s| (s, self.pane_owner_online(s))),
+        )
+    }
+
     pub(crate) fn server_display_label(&self, server_id: &str) -> String {
         let srv_rec = self.snapshot.servers.iter().find(|s| {
             s.id == server_id

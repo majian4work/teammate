@@ -21,6 +21,7 @@ pub(crate) use gpui_kit::*;
 pub(crate) use tmate_domain::{ApprovalStatus, PaneStatus, ServerStatus};
 pub(crate) use tmate_i18n::{Locale, TextKey, t};
 
+pub(crate) mod agent_activity;
 mod automation;
 mod chrome;
 mod debug;
@@ -218,6 +219,28 @@ pub(crate) fn render_addr_chip(
         .font_family(mono)
         .text_color(tint.opacity(0.9))
         .child(label.into())
+}
+
+/// Static "agent is working on a request" glyph shared by sidebar Workspace and Team member
+/// rows (no animation, so an idle Desktop stays at zero redraws).
+pub(crate) fn render_agent_working_glyph(
+    id: impl Into<gpui::ElementId>,
+    tint: Hsla,
+    loc: Locale,
+) -> AnyElement {
+    let tip: SharedString = t(loc, TextKey::AgentWorkingTooltip).into();
+    div()
+        .id(id)
+        .flex_shrink_0()
+        .size(px(10.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(Icon::new(IconName::Loader).size(px(10.0)).text_color(tint))
+        .tooltip(move |window, cx| {
+            gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+        })
+        .into_any_element()
 }
 
 /// Tier A — Page header text action button (`xsmall` 12px text + 24px height).

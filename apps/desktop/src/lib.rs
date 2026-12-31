@@ -2856,15 +2856,22 @@ pub(crate) enum AttentionDotKind {
     ActiveTool,
 }
 
-pub(crate) fn pane_attention_dot_kind(sess: &PaneRecord) -> Option<AttentionDotKind> {
-    if sess.status == PaneStatus::NeedsApproval {
+/// `owner_online` gates live agent states (approval / running tool): a mirror from an offline
+/// owner may be stale, so only the persisted unread-completion marker is shown for it.
+pub(crate) fn pane_attention_dot_kind(
+    sess: &PaneRecord,
+    owner_online: bool,
+) -> Option<AttentionDotKind> {
+    if owner_online && sess.status == PaneStatus::NeedsApproval {
         Some(AttentionDotKind::NeedsApproval)
     } else if sess.unread_completed {
         Some(AttentionDotKind::UnreadCompleted)
-    } else if sess
-        .active_tool
-        .as_deref()
-        .is_some_and(|t| !t.trim().is_empty())
+    } else if owner_online
+        && sess.is_agent_working()
+        && sess
+            .active_tool
+            .as_deref()
+            .is_some_and(|t| !t.trim().is_empty())
     {
         Some(AttentionDotKind::ActiveTool)
     } else {
@@ -3135,24 +3142,46 @@ mod tests {
     #[test]
     fn pane_attention_dot_prioritizes_approval_then_unread_then_active_tool() {
         let mut sess = PaneRecord::default();
-        assert_eq!(pane_attention_dot_kind(&sess), None);
+        assert_eq!(pane_attention_dot_kind(&sess, true), None);
 
+        sess.status = PaneStatus::Running;
         sess.active_tool = Some("Bash".to_string());
         assert_eq!(
-            pane_attention_dot_kind(&sess),
+            pane_attention_dot_kind(&sess, true),
+            None,
+            "a leftover tool name outside an active turn is stale"
+        );
+        sess.agent_turn_active = true;
+        assert_eq!(
+            pane_attention_dot_kind(&sess, true),
             Some(AttentionDotKind::ActiveTool)
         );
 
         sess.unread_completed = true;
         assert_eq!(
-            pane_attention_dot_kind(&sess),
+            pane_attention_dot_kind(&sess, true),
             Some(AttentionDotKind::UnreadCompleted)
         );
 
         sess.status = PaneStatus::NeedsApproval;
         assert_eq!(
-            pane_attention_dot_kind(&sess),
+            pane_attention_dot_kind(&sess, true),
             Some(AttentionDotKind::NeedsApproval)
+        );
+
+        // An offline owner's mirrored approval / running tool may be stale: only the
+        // persisted unread marker remains.
+        assert_eq!(
+            pane_attention_dot_kind(&sess, false),
+            Some(AttentionDotKind::UnreadCompleted)
+        );
+        sess.unread_completed = false;
+        assert_eq!(pane_attention_dot_kind(&sess, false), None);
+        sess.status = PaneStatus::Running;
+        assert_eq!(pane_attention_dot_kind(&sess, false), None);
+        assert_eq!(
+            pane_attention_dot_kind(&sess, true),
+            Some(AttentionDotKind::ActiveTool)
         );
 
         assert_eq!(

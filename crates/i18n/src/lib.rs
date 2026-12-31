@@ -405,6 +405,7 @@ pub enum TextKey {
     TeamDispatchMinutesUnit,
     TeamDispatchUndeliveredTooltip,
     TeamDispatchJumpToChat,
+    AgentWorkingTooltip,
     UpdateSkippedReadOnlyLabel,
     DuplicateInstallNotice,
     TeamDispatchDone,
@@ -1671,6 +1672,8 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
 
         (Locale::En, TextKey::TeamDispatchJumpToChat) => "Jump to Team Chat dispatch",
         (Locale::ZhCn, TextKey::TeamDispatchJumpToChat) => "跳转到 Team Chat 派活消息",
+        (Locale::En, TextKey::AgentWorkingTooltip) => "Agent is working on a request",
+        (Locale::ZhCn, TextKey::AgentWorkingTooltip) => "Agent 正在处理请求",
         (Locale::En, TextKey::UpdateSkippedReadOnlyLabel) => "Skipped (read-only install dir)",
         (Locale::ZhCn, TextKey::UpdateSkippedReadOnlyLabel) => "已跳过（安装目录不可写）",
         (Locale::En, TextKey::DuplicateInstallNotice) => {

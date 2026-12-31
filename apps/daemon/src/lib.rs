@@ -7,11 +7,13 @@
 //! - Two-Zone Credentials metadata, Repo-grouped PRs, Bots, Approvals CAS, Self-Evolve, Event Bus
 
 pub mod agent_control;
+mod agent_osc;
 mod artifacts;
 pub mod boot_guard;
 pub(crate) mod dispatch;
 pub(crate) mod file_watcher;
 mod handlers;
+use handlers::panes::PaneUpdate;
 pub mod logging;
 mod platform;
 mod release;
@@ -450,6 +452,14 @@ pub struct TmatedEngine {
     l1_subscriber_visible:
         Arc<Mutex<std::collections::HashMap<u64, std::collections::HashSet<String>>>>,
     pane_output_pumps: Arc<Mutex<std::collections::HashMap<String, tokio::task::JoinHandle<()>>>>,
+    /// Serializes owner-local pane read-modify-write so concurrent paths never overwrite a newer
+    /// record with a stale snapshot. Held only synchronously, never across `.await`.
+    pane_write_lock: Mutex<()>,
+    /// Pane id -> runner endpoint on which the runner scan last positively saw an agent. A scan
+    /// reporting "no agent" counts as a confirmed agent exit only on that same runner; otherwise
+    /// it is unknown (unrecognized agent, replaced runner, daemon restart). Lock order:
+    /// `pane_write_lock` first.
+    agent_scan_seen: Mutex<std::collections::HashMap<String, String>>,
     /// Active interactive approval waiters.
     pending_approval_waiters: Arc<Mutex<BTreeMap<String, tokio::sync::oneshot::Sender<bool>>>>,
     /// Per-pane FIFO Team Chat dispatch runtime.
@@ -590,6 +600,8 @@ impl TmatedEngine {
             next_l1_subscriber_id: AtomicU64::new(1),
             l1_subscriber_visible: Arc::new(Mutex::new(std::collections::HashMap::new())),
             pane_output_pumps: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            pane_write_lock: Mutex::new(()),
+            agent_scan_seen: Mutex::new(std::collections::HashMap::new()),
             pending_approval_waiters: Arc::new(Mutex::new(BTreeMap::new())),
             dispatch_runtime: Arc::new(Mutex::new(dispatch::DispatchRuntime::default())),
             agent_control: agent_control::AgentControlRuntime::default(),
@@ -771,8 +783,9 @@ impl TmatedEngine {
                 {
                     cursor = info.total_bytes_written;
                     if !info.running {
-                        engine.apply_runner_output_metadata(
+                        engine.apply_runner_output_metadata_from(
                             &pane_id,
+                            Some(endpoint),
                             (!info.working_dir.is_empty()).then_some(info.working_dir),
                             info.detected_agent,
                             true,
@@ -797,6 +810,10 @@ impl TmatedEngine {
 
             let mut backoff_ms: u64 = 100;
             let mut consecutive_unreachable: u32 = 0;
+            let mut osc = agent_osc::Osc7501Scanner::default();
+            let mut osc_socket: Option<String> = None;
+            // A rebuilt pump may have missed state changes: hooks decide until the next OSC.
+            engine.agent_control.clear_osc_turn(&pane_id);
             loop {
                 if *shutdown_rx.borrow() {
                     break;
@@ -846,6 +863,20 @@ impl TmatedEngine {
                             || chunk.total_history_lines.is_some()
                             || chunk.history_oldest_seq.is_some()
                             || chunk.history_generation.is_some();
+                        if !is_remote {
+                            // Only the owner interprets its own live stream. On a gap (evicted
+                            // ring) or a replacement runner, drop the partial sequence and the
+                            // cached OSC authority so hooks decide until the next OSC.
+                            let start = chunk.next_offset.saturating_sub(chunk.data.len() as u64);
+                            if start != cursor || osc_socket != observed_socket {
+                                osc.reset();
+                                engine.agent_control.clear_osc_turn(&pane_id);
+                                osc_socket.clone_from(&observed_socket);
+                            }
+                            if let Some(state) = osc.feed(&chunk.data) {
+                                engine.apply_copilot_osc_state(&pane_id, state);
+                            }
+                        }
                         cursor = chunk.next_offset;
                         let exited = chunk.exited;
                         // Only broadcast raw terminal chunks when at least one L1 subscriber is
@@ -992,8 +1023,14 @@ impl TmatedEngine {
                                             continue;
                                         }
                                     } else {
-                                        engine.apply_runner_output_metadata(
-                                            &pane_id, None, None, false, true, None,
+                                        engine.apply_runner_output_metadata_from(
+                                            &pane_id,
+                                            observed_socket.as_deref(),
+                                            None,
+                                            None,
+                                            false,
+                                            true,
+                                            None,
                                         );
                                     }
                                 }
@@ -1036,8 +1073,7 @@ impl TmatedEngine {
         pumps.insert(pid_key, handle);
     }
 
-    /// Apply live metadata piggybacked on an L2 `RunnerResponse::Output` frame (CWD, child
-    /// agent, exit status) and emit `pane.updated` / `pane.exited` directly without polling.
+    #[cfg(test)]
     fn apply_runner_output_metadata(
         &self,
         pane_id: &str,
@@ -1047,68 +1083,89 @@ impl TmatedEngine {
         exited: bool,
         exit_code: Option<i32>,
     ) {
-        let Ok(Some(mut sess)) = self.store.get_pane(pane_id) else {
-            return;
-        };
-        let mut dirty = false;
-        let mut cwd_changed = false;
-        let mut exited_now = false;
-        if let Some(dir) = working_dir
-            && !dir.is_empty()
-            && dir != sess.working_dir
-        {
-            sess.working_dir = dir;
-            dirty = true;
-            cwd_changed = true;
-        }
-        if detected_agent_checked && detected_agent != sess.detected_agent {
-            sess.detected_agent = detected_agent;
-            dirty = true;
-        }
-        if exited && sess.status.is_live() {
-            sess.status = if exit_code == Some(0) {
+        let socket = self
+            .store
+            .get_pane(pane_id)
+            .ok()
+            .flatten()
+            .and_then(|p| p.runner_socket);
+        self.apply_runner_output_metadata_from(
+            pane_id,
+            socket.as_deref(),
+            working_dir,
+            detected_agent,
+            detected_agent_checked,
+            exited,
+            exit_code,
+        );
+    }
+
+    /// Apply live metadata piggybacked on an L2 `RunnerResponse::Output` frame (CWD, child
+    /// agent, exit status) observed on runner `observed_socket`, and emit `pane.updated` /
+    /// `pane.exited` directly without polling. Facts from a runner the pane is no longer bound
+    /// to are dropped.
+    #[allow(clippy::too_many_arguments)]
+    fn apply_runner_output_metadata_from(
+        &self,
+        pane_id: &str,
+        observed_socket: Option<&str>,
+        working_dir: Option<String>,
+        detected_agent: Option<String>,
+        detected_agent_checked: bool,
+        exited: bool,
+        exit_code: Option<i32>,
+    ) {
+        let delta = handlers::panes::RunnerProbeDelta {
+            working_dir: working_dir.unwrap_or_default(),
+            detected_agent: detected_agent_checked.then_some(detected_agent),
+            exited_status: exited.then_some(if exit_code == Some(0) {
                 PaneStatus::Completed
             } else {
                 PaneStatus::Failed
-            };
-            sess.active_tool = None;
-            sess.detected_agent = None;
-            sess.updated_at = Utc::now();
-            dirty = true;
-            exited_now = true;
-        }
-        if dirty {
-            sess.updated_at = Utc::now();
-            sess.version = sess.version.saturating_add(1);
-            let _ = self.persist_local_pane(&sess);
-            self.emit_event(
-                if exited_now {
-                    "pane.exited"
-                } else {
-                    "pane.updated"
-                },
-                &sess.id,
-                format!("Pane {} updated", sess.title),
-                serde_json::json!({
-                    "working_dir": sess.working_dir,
-                    "detected_agent": sess.detected_agent,
-                    "status": sess.status,
-                    "exit_code": exit_code,
-                }),
-            );
+            }),
+            observed_socket: observed_socket.map(ToOwned::to_owned),
+        };
+        let mut outcome = handlers::panes::RunnerProbeOutcome::default();
+        let sess = match self.update_local_pane(pane_id, |cur| {
+            outcome = self.apply_runner_probe(cur, &delta);
+            outcome.changed
+        }) {
+            PaneUpdate::Updated(sess) => sess,
+            PaneUpdate::Failed(err) => {
+                tracing::warn!(pane_id, error = %err, "failed to persist runner output metadata");
+                return;
+            }
+            _ => return,
+        };
+        let cwd_changed = outcome.cwd_changed;
+        let exited_now = outcome.exited;
+        self.emit_event(
             if exited_now {
-                self.prune_closed_pane_from_teams(&sess.id);
-            }
-            if (cwd_changed || exited_now) && !sess.workspace_id.is_empty() {
-                self.sync_workspace_auto_name_on_owner(
-                    &sess.workspace_id,
-                    if exited_now {
-                        "lead_exited"
-                    } else {
-                        "cwd_changed"
-                    },
-                );
-            }
+                "pane.exited"
+            } else {
+                "pane.updated"
+            },
+            &sess.id,
+            format!("Pane {} updated", sess.title),
+            serde_json::json!({
+                "working_dir": sess.working_dir,
+                "detected_agent": sess.detected_agent,
+                "status": sess.status,
+                "exit_code": exit_code,
+            }),
+        );
+        if exited_now {
+            self.prune_closed_pane_from_teams(&sess.id);
+        }
+        if (cwd_changed || exited_now) && !sess.workspace_id.is_empty() {
+            self.sync_workspace_auto_name_on_owner(
+                &sess.workspace_id,
+                if exited_now {
+                    "lead_exited"
+                } else {
+                    "cwd_changed"
+                },
+            );
         }
     }
 
@@ -1617,28 +1674,77 @@ impl TmatedEngine {
                             bytes = info.total_bytes_written,
                             "re-attached live tmate-runner after daemon startup/upgrade"
                         );
-                        if info.running {
-                            live_pane_ids.insert(desc.pane_id.clone());
-                            self.attach_runner_agent_bridge(
-                                desc.runner_id.clone(),
-                                desc.pane_id.clone(),
-                                desc.endpoint.clone(),
-                            );
-                        }
-                        if let Ok(Some(mut session)) = self.store.get_pane(&desc.pane_id) {
-                            session.status = if info.running {
-                                PaneStatus::Running
-                            } else if info.exit_code == Some(0) {
-                                PaneStatus::Completed
-                            } else {
-                                PaneStatus::Failed
-                            };
-                            session.runner_id = Some(desc.runner_id.clone());
-                            session.runner_socket = Some(desc.endpoint.clone());
-                            session.updated_at = Utc::now();
-                            let _ = self.persist_local_pane(&session);
+                        // Only a still-live pane is re-bound: a pane the user closed (or that
+                        // already exited) is final and must not be revived by a leftover runner.
+                        let reattached = self.update_local_pane(&desc.pane_id, |cur| {
+                            if !cur.status.is_live() {
+                                return false;
+                            }
                             if !info.running {
-                                self.prune_closed_pane_from_teams(&session.id);
+                                cur.status = if info.exit_code == Some(0) {
+                                    PaneStatus::Completed
+                                } else {
+                                    PaneStatus::Failed
+                                };
+                            } else if cur.status == PaneStatus::Starting {
+                                cur.status = PaneStatus::Running;
+                            }
+                            cur.runner_id = Some(desc.runner_id.clone());
+                            cur.runner_socket = Some(desc.endpoint.clone());
+                            true
+                        });
+                        let reattached = match reattached {
+                            PaneUpdate::Updated(sess) => Some(sess),
+                            PaneUpdate::Failed(err) => {
+                                tracing::warn!(pane_id = %desc.pane_id, error = %err, "failed to persist runner re-attach");
+                                None
+                            }
+                            PaneUpdate::Unchanged(closed) => {
+                                // The record is final but the runner is still alive. A non-live
+                                // record alone is not evidence of an explicit close (a pane can be
+                                // misjudged as exited while its shell keeps running), so the
+                                // process is never terminated here (zero-disruption upgrades,
+                                // AGENTS.md §1) and the record is never revived: keep both and
+                                // surface the conflict.
+                                if info.running && !closed.status.is_live() {
+                                    let socket_matches = closed.runner_socket.as_deref()
+                                        == Some(desc.endpoint.as_str());
+                                    tracing::warn!(
+                                        runner_id = %desc.runner_id,
+                                        pane_id = %desc.pane_id,
+                                        record_status = ?closed.status,
+                                        socket_matches,
+                                        "live runner found for a closed pane; leaving it running"
+                                    );
+                                    self.emit_event(
+                                        "runner.conflict",
+                                        &desc.pane_id,
+                                        format!(
+                                            "Runner {} is still running but pane is {:?}; left untouched",
+                                            desc.runner_id, closed.status
+                                        ),
+                                        serde_json::json!({
+                                            "runner_id": desc.runner_id,
+                                            "record_status": closed.status,
+                                            "runner_socket_matches": socket_matches,
+                                        }),
+                                    );
+                                    continue;
+                                }
+                                None
+                            }
+                            PaneUpdate::Missing => None,
+                        };
+                        if let Some(sess) = &reattached {
+                            if info.running {
+                                live_pane_ids.insert(desc.pane_id.clone());
+                                self.attach_runner_agent_bridge(
+                                    desc.runner_id.clone(),
+                                    desc.pane_id.clone(),
+                                    desc.endpoint.clone(),
+                                );
+                            } else if !sess.status.is_live() {
+                                self.prune_closed_pane_from_teams(&desc.pane_id);
                             }
                         }
                         self.emit_event(
@@ -1703,19 +1809,24 @@ impl TmatedEngine {
         reason: &str,
         summary: String,
     ) {
-        // Re-verify the pane wasn't already closed by the user or restored by another task.
-        let Ok(Some(current)) = self.store.get_pane(&sess.id) else {
-            return;
+        // Re-verify (atomically with the write) that the pane wasn't already closed by the user
+        // or restored by another task.
+        let current = match self.update_local_pane(&sess.id, |cur| {
+            if !cur.status.is_live() || &cur.runner_socket != expected_socket {
+                return false;
+            }
+            cur.status = status;
+            cur.runner_socket = None;
+            true
+        }) {
+            PaneUpdate::Updated(current) => current,
+            PaneUpdate::Failed(err) => {
+                tracing::warn!(pane_id = %sess.id, error = %err, "failed to persist restore failure");
+                return;
+            }
+            PaneUpdate::Unchanged(_) | PaneUpdate::Missing => return,
         };
-        if !current.status.is_live() || &current.runner_socket != expected_socket {
-            return;
-        }
         *sess = current;
-        sess.status = status;
-        sess.runner_socket = None;
-        sess.updated_at = Utc::now();
-        sess.version += 1;
-        let _ = self.persist_local_pane(sess);
         self.prune_closed_pane_from_teams(&sess.id);
         self.emit_event(
             "pane.exited",
@@ -1937,28 +2048,37 @@ impl TmatedEngine {
         // Guard against race: if the user explicitly closed this pane, another task already
         // replaced the runner socket, or the daemon is shutting down while we were respawning,
         // terminate the freshly spawned runner cleanly.
-        let still_valid = !*self.shutdown_tx.borrow()
-            && self
-                .store
-                .get_pane(&sess.id)
-                .ok()
-                .flatten()
-                .is_some_and(|current| {
-                    current.status.is_live() && current.runner_socket == expected_socket
-                });
-        if !still_valid {
+        // The validity check and the write happen atomically on the latest record, so fields
+        // updated while we were respawning (title, `extra`, version) are preserved.
+        let committed = if *self.shutdown_tx.borrow() {
+            None
+        } else {
+            match self.update_local_pane(&sess.id, |cur| {
+                if !cur.status.is_live() || cur.runner_socket != expected_socket {
+                    return false;
+                }
+                cur.status = PaneStatus::Running;
+                cur.runner_id = Some(spawned.runner_id.clone());
+                cur.runner_socket = Some(spawned.runner_endpoint.clone());
+                cur.detected_agent = None;
+                cur.active_tool = None;
+                // The respawned runner starts a fresh process; no turn can be in flight.
+                cur.agent_turn_active = false;
+                true
+            }) {
+                PaneUpdate::Updated(committed) => Some(committed),
+                PaneUpdate::Failed(err) => {
+                    tracing::warn!(pane_id = %sess.id, error = %err, "failed to persist restored runner binding");
+                    None
+                }
+                PaneUpdate::Unchanged(_) | PaneUpdate::Missing => None,
+            }
+        };
+        let Some(committed) = committed else {
             let _ = send_runner_request(&spawned.runner_endpoint, &RunnerRequest::Terminate).await;
             return false;
-        }
-
-        sess.status = PaneStatus::Running;
-        sess.runner_id = Some(spawned.runner_id.clone());
-        sess.runner_socket = Some(spawned.runner_endpoint.clone());
-        sess.detected_agent = None;
-        sess.active_tool = None;
-        sess.updated_at = Utc::now();
-        sess.version += 1;
-        let _ = self.persist_local_pane(&sess);
+        };
+        sess = committed;
 
         tracing::info!(
             pane_id = %sess.id,
@@ -3842,7 +3962,7 @@ pub(crate) fn validate_local_self_evolve_ownership(
 }
 
 #[cfg(test)]
-mod env_sync_tests {
+pub(crate) mod env_sync_tests {
     use super::*;
     use crate::platform::merge_and_expand_windows_path;
 
@@ -5190,7 +5310,7 @@ mod env_sync_tests {
         let _ = srv.await;
     }
 
-    fn test_runner_ipc_endpoint(dir: &Path, label: &str) -> String {
+    pub(crate) fn test_runner_ipc_endpoint(dir: &Path, label: &str) -> String {
         #[cfg(windows)]
         {
             let _ = dir;
@@ -5206,7 +5326,7 @@ mod env_sync_tests {
         }
     }
 
-    fn test_mock_runner_info(
+    pub(crate) fn test_mock_runner_info(
         runner_id: &str,
         pane_id: &str,
         pid: u32,

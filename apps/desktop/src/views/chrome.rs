@@ -580,26 +580,29 @@ impl TmateApp {
                 let full_addr = self.pane_tab_addr_label(sess);
                 let team_memberships = pane_team_memberships(&self.snapshot.teams, sess);
 
-                let attention_indicator =
-                    crate::pane_attention_dot_kind(sess).map(|kind| match kind {
-                        crate::AttentionDotKind::NeedsApproval => (
-                            cx.theme().warning,
-                            t(self.locale, TextKey::AgentWaitingApproval).to_string(),
-                        ),
-                        crate::AttentionDotKind::UnreadCompleted => (
-                            cx.theme().primary,
-                            t(self.locale, TextKey::AgentCompletedUnread).to_string(),
-                        ),
-                        crate::AttentionDotKind::ActiveTool => {
-                            let tool = sess.active_tool.as_deref().unwrap_or("");
-                            (
-                                cx.theme().info,
-                                format!("{} {}", t(self.locale, TextKey::AgentRunningTool), tool)
-                                    .trim()
-                                    .to_string(),
-                            )
-                        }
-                    });
+                let attention_indicator = crate::pane_attention_dot_kind(
+                    sess,
+                    self.pane_owner_online(sess),
+                )
+                .map(|kind| match kind {
+                    crate::AttentionDotKind::NeedsApproval => (
+                        cx.theme().warning,
+                        t(self.locale, TextKey::AgentWaitingApproval).to_string(),
+                    ),
+                    crate::AttentionDotKind::UnreadCompleted => (
+                        cx.theme().primary,
+                        t(self.locale, TextKey::AgentCompletedUnread).to_string(),
+                    ),
+                    crate::AttentionDotKind::ActiveTool => {
+                        let tool = sess.active_tool.as_deref().unwrap_or("");
+                        (
+                            cx.theme().info,
+                            format!("{} {}", t(self.locale, TextKey::AgentRunningTool), tool)
+                                .trim()
+                                .to_string(),
+                        )
+                    }
+                });
                 let status_text = attention_indicator
                     .as_ref()
                     .map(|(_, tip)| tip.clone())
