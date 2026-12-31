@@ -2,14 +2,15 @@
 //! shapes/paints each visible row as colored text runs plus a cursor overlay, and wires up
 //! real-time (per-keystroke) keyboard input instead of the old line-buffered `Input` + "Send"
 //! composer.
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use gpui::{
-    App, Bounds, CursorStyle, FocusHandle, Font, FontFallbacks, Hsla, InteractiveElement,
-    IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    ParentElement, Pixels, Point, Rgba, ScrollEvent, SharedString, Styled, TextAlign, TextRun,
-    Window, fill, point, px, size,
+    App, Bounds, CursorStyle, FocusHandle, Font, FontFallbacks, FontId, GlyphId, Hsla,
+    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ParentElement, Pixels, Point, Rgba, ScrollEvent, SharedString, Styled, TextAlign,
+    TextRun, Window, fill, point, px, size,
 };
 
 use super::glyphs::{is_geometric_cell_glyph, paint_geometric_cell_glyph};
@@ -382,6 +383,340 @@ fn run_text_style(
     }
 }
 
+/// Places the shaped glyphs of a wide segment on the cell grid, without allocating.
+///
+/// `glyphs` yields `(byte_index, shaped_x, data)` in paint order for `text` (one char per
+/// two-column slot). Each cluster is centered in its slot by its own advance (the next cluster's
+/// x, or `line_width` for the last one); glyphs inside a cluster keep their relative offsets.
+/// `emit` receives each glyph's slot index and its x offset inside that slot.
+fn place_wide_glyphs<T>(
+    text: &str,
+    glyphs: impl Iterator<Item = (usize, Pixels, T)> + Clone,
+    line_width: Pixels,
+    cell_width: Pixels,
+    mut emit: impl FnMut(usize, Pixels, T),
+) {
+    let span = cell_width * 2.0;
+    let mut scanned = 0usize;
+    let mut chars_before = 0usize;
+    // (cluster byte index, cluster shaped x, slot index, centering offset)
+    let mut cluster: Option<(usize, Pixels, usize, Pixels)> = None;
+    let mut iter = glyphs;
+    while let Some((index, x, data)) = iter.next() {
+        let (_, start_x, slot, center) = match cluster {
+            Some(c) if c.0 == index => c,
+            _ => {
+                let idx = index.min(text.len());
+                if idx < scanned {
+                    scanned = 0;
+                    chars_before = 0;
+                }
+                chars_before += text
+                    .get(scanned..idx)
+                    .map_or(0, |between| between.chars().count());
+                scanned = idx;
+                let next_x = iter
+                    .clone()
+                    .find(|next| next.0 != index)
+                    .map_or(line_width, |next| next.1);
+                let c = (
+                    index,
+                    x,
+                    chars_before,
+                    ((span - (next_x - x)) / 2.0).max(px(0.0)),
+                );
+                cluster = Some(c);
+                c
+            }
+        };
+        emit(slot, center + (x - start_x), data);
+    }
+}
+
+/// One double-width char shaped on its own font: a single glyph already centered in its slot.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct WideGlyph {
+    font_id: FontId,
+    id: GlyphId,
+    is_emoji: bool,
+    dx: Pixels,
+    dy: Pixels,
+    ascent: Pixels,
+    descent: Pixels,
+}
+
+const WIDE_GLYPH_CACHE_CAP: usize = 4096;
+const WIDE_GLYPH_STYLE_CAP: usize = 32;
+
+/// Shaping results for double-width chars, reused across frames and panes so steady CJK output
+/// does not re-shape every newly scrolled line. Bounded: cleared wholesale once full.
+#[derive(Default)]
+struct WideGlyphCache {
+    /// (font, font size bits, cell width bits); the index is the style id used in `glyphs`.
+    styles: Vec<(Font, u32, u32)>,
+    glyphs: HashMap<(char, u32), WideGlyph>,
+    /// Per-segment scratch reused across calls: (slot, glyph, color).
+    scratch: Vec<(usize, WideGlyph, Hsla)>,
+}
+
+impl WideGlyphCache {
+    fn style_id(&mut self, font: &Font, font_size: Pixels, cell_width: Pixels) -> u32 {
+        let key = (
+            f32::from(font_size).to_bits(),
+            f32::from(cell_width).to_bits(),
+        );
+        if let Some(ix) = self
+            .styles
+            .iter()
+            .position(|(f, size, cw)| (*size, *cw) == key && f == font)
+        {
+            return ix as u32;
+        }
+        if self.styles.len() >= WIDE_GLYPH_STYLE_CAP {
+            self.styles.clear();
+            self.glyphs.clear();
+        }
+        self.styles.push((font.clone(), key.0, key.1));
+        (self.styles.len() - 1) as u32
+    }
+
+    fn insert(&mut self, ch: char, style: u32, glyph: WideGlyph) {
+        if self.glyphs.len() >= WIDE_GLYPH_CACHE_CAP {
+            self.glyphs.clear();
+        }
+        self.glyphs.insert((ch, style), glyph);
+    }
+}
+
+thread_local! {
+    static WIDE_GLYPHS: RefCell<WideGlyphCache> = RefCell::default();
+}
+
+/// The char a shaped cluster stands for, if the cluster spans exactly one char of `text`
+/// (`next_index` is where the following cluster starts). Only such clusters can be cached.
+fn single_char_cluster(text: &str, index: usize, next_index: usize) -> Option<char> {
+    let ch = text.get(index..)?.chars().next()?;
+    (index + ch.len_utf8() == next_index).then_some(ch)
+}
+
+/// Paints a run of double-width chars on two-column slots. Chars seen before are placed straight
+/// from [`WideGlyphCache`]; otherwise the segment is shaped once as a whole (never per char) and
+/// its single-glyph clusters are cached. Backgrounds and decorations span whole runs, so there are
+/// no seams between wide cells.
+#[allow(clippy::too_many_arguments)]
+fn paint_wide_segment(
+    seg_runs: &[RenderRun],
+    origin: Point<Pixels>,
+    cell_width: Pixels,
+    line_height: Pixels,
+    snapshot: &TerminalSnapshot,
+    palette_default_bg: Hsla,
+    default_bg: Hsla,
+    window: &mut Window,
+) {
+    let mut runs = Vec::with_capacity(seg_runs.len());
+    let mut decorations = Vec::with_capacity(seg_runs.len());
+    let mut col = 0usize;
+    for run in seg_runs {
+        let style = run_text_style(run, snapshot, palette_default_bg, default_bg);
+        let x0 = origin.x + cell_width * col as f32;
+        let width = cell_width * run.cols() as f32;
+        col += run.cols();
+        if let Some(bg) = style.background_color {
+            window.paint_quad(fill(
+                Bounds {
+                    origin: point(x0, origin.y),
+                    size: size(width, line_height),
+                },
+                bg,
+            ));
+        }
+        decorations.push((
+            x0,
+            width,
+            run.underline,
+            style.underline,
+            style.strikethrough,
+        ));
+        runs.push(TextRun {
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+            ..style
+        });
+    }
+    if runs.iter().all(|run| run.len == 0) {
+        return;
+    }
+
+    let font_size = snapshot.font_size;
+    WIDE_GLYPHS.with_borrow_mut(|cache| {
+        let mut scratch = std::mem::take(&mut cache.scratch);
+        scratch.clear();
+        let mut hit = true;
+        let mut slot = 0usize;
+        'runs: for (run, style) in seg_runs.iter().zip(&runs) {
+            let style_id = cache.style_id(&style.font, font_size, cell_width);
+            for ch in run.text.chars() {
+                match cache.glyphs.get(&(ch, style_id)) {
+                    Some(glyph) => scratch.push((slot, *glyph, style.color)),
+                    None => {
+                        hit = false;
+                        break 'runs;
+                    }
+                }
+                slot += 1;
+            }
+        }
+        if !hit {
+            scratch.clear();
+            shape_wide_segment(
+                seg_runs,
+                &runs,
+                font_size,
+                cell_width,
+                cache,
+                &mut scratch,
+                window,
+            );
+        }
+
+        let (ascent, descent) = scratch
+            .iter()
+            .fold((px(0.0), px(0.0)), |(a, d), (_, g, _)| {
+                (a.max(g.ascent), d.max(g.descent))
+            });
+        let padding_top = (line_height - ascent - descent) / 2.0;
+        let baseline_y = origin.y + padding_top + ascent;
+        let span = cell_width * 2.0;
+        window.paint_layer(|window| {
+            for (slot, glyph, color) in &scratch {
+                let glyph_origin = point(
+                    origin.x + span * *slot as f32 + glyph.dx,
+                    baseline_y + glyph.dy,
+                );
+                let _ = if glyph.is_emoji {
+                    window.paint_emoji(glyph_origin, glyph.font_id, glyph.id, font_size)
+                } else {
+                    window.paint_glyph(glyph_origin, glyph.font_id, glyph.id, font_size, *color)
+                };
+            }
+
+            let underline_y = origin.y + gpui::underline_y_offset(line_height, ascent, descent);
+            let strike_y = origin.y + (ascent * 0.5 + padding_top + ascent) * 0.5;
+            for (x0, width, kind, underline, strikethrough) in &decorations {
+                if let Some(underline) = underline {
+                    window.paint_underline(point(*x0, underline_y), *width, underline);
+                }
+                if *kind == UnderlineKind::Double
+                    && let Some(color) = underline.as_ref().and_then(|u| u.color)
+                {
+                    window.paint_quad(fill(
+                        Bounds {
+                            origin: point(*x0, origin.y + line_height - px(1.0)),
+                            size: size(*width, px(1.0)),
+                        },
+                        color,
+                    ));
+                }
+                if let Some(strikethrough) = strikethrough {
+                    window.paint_strikethrough(point(*x0, strike_y), *width, strikethrough);
+                }
+            }
+        });
+        cache.scratch = scratch;
+    });
+}
+
+/// Cache-miss path of [`paint_wide_segment`]: shapes the whole segment once, fills `out` with
+/// every glyph on its slot and caches the clusters that are exactly one char and one glyph.
+fn shape_wide_segment(
+    seg_runs: &[RenderRun],
+    runs: &[TextRun],
+    font_size: Pixels,
+    cell_width: Pixels,
+    cache: &mut WideGlyphCache,
+    out: &mut Vec<(usize, WideGlyph, Hsla)>,
+    window: &mut Window,
+) {
+    let mut text = String::with_capacity(seg_runs.iter().map(|r| r.text.len()).sum());
+    for run in seg_runs {
+        text.push_str(&run.text);
+    }
+    let shaped = window
+        .text_system()
+        .shape_line(text.into(), font_size, runs, None);
+    let text_system = window.text_system();
+    let glyphs = shaped.runs.iter().flat_map(|run| {
+        let font_id = run.font_id;
+        run.glyphs
+            .iter()
+            .map(move |g| (g.index, g.position.x, (font_id, g)))
+    });
+
+    let mut run_ix = 0usize;
+    let mut run_end = runs[0].len;
+    let mut metrics: Option<(FontId, Pixels, Pixels)> = None;
+    // Last emitted glyph's (byte index, run index), and whether its cluster had a single glyph.
+    let mut pending: Option<(usize, usize, bool)> = None;
+    let cache_pending = |cache: &mut WideGlyphCache,
+                         out: &[(usize, WideGlyph, Hsla)],
+                         pending: Option<(usize, usize, bool)>,
+                         next_index: usize| {
+        if let Some((index, run_ix, true)) = pending
+            && let Some(ch) = single_char_cluster(&shaped.text, index, next_index)
+            && let Some((_, glyph, _)) = out.last()
+        {
+            let style_id = cache.style_id(&runs[run_ix].font, font_size, cell_width);
+            cache.insert(ch, style_id, *glyph);
+        }
+    };
+    place_wide_glyphs(
+        &shaped.text,
+        glyphs,
+        shaped.width,
+        cell_width,
+        |slot, dx, (font_id, glyph)| {
+            while glyph.index >= run_end && run_ix + 1 < runs.len() {
+                run_ix += 1;
+                run_end += runs[run_ix].len;
+            }
+            match pending {
+                Some((index, ix, _)) if index == glyph.index => pending = Some((index, ix, false)),
+                _ => {
+                    cache_pending(cache, out, pending, glyph.index);
+                    pending = Some((glyph.index, run_ix, true));
+                }
+            }
+            let (ascent, descent) = match metrics {
+                Some((id, ascent, descent)) if id == font_id => (ascent, descent),
+                _ => {
+                    let m = (
+                        text_system.ascent(font_id, font_size),
+                        text_system.descent(font_id, font_size),
+                    );
+                    metrics = Some((font_id, m.0, m.1));
+                    m
+                }
+            };
+            out.push((
+                slot,
+                WideGlyph {
+                    font_id,
+                    id: glyph.id,
+                    is_emoji: glyph.is_emoji,
+                    dx,
+                    dy: glyph.position.y,
+                    ascent,
+                    descent,
+                },
+                runs[run_ix].color,
+            ));
+        },
+    );
+    cache_pending(cache, out, pending, shaped.text.len());
+}
+
 /// Paints the terminal and returns the window-space bounds of the cursor cell, which anchor the
 /// IME composition text and candidate window.
 fn paint_terminal(
@@ -503,54 +838,16 @@ fn paint_terminal(
             let seg_x = origin_x + cell_width * segment.start_col as f32;
             let seg_runs = &row.runs[segment.runs];
             if segment.wide {
-                let mut col = 0usize;
-                for run in seg_runs {
-                    let style = run_text_style(run, snapshot, palette_default_bg, default_bg);
-                    for ch in run.text.chars() {
-                        let cell_x = seg_x + cell_width * col as f32;
-                        let span = cell_width * 2.0;
-                        col += 2;
-                        if let Some(bg) = style.background_color {
-                            window.paint_quad(fill(
-                                Bounds {
-                                    origin: point(cell_x, y),
-                                    size: size(span, line_height),
-                                },
-                                bg,
-                            ));
-                        }
-                        let mut buf = [0u8; 4];
-                        let glyph: &str = ch.encode_utf8(&mut buf);
-                        let shaped = window.text_system().shape_line(
-                            glyph.to_string().into(),
-                            snapshot.font_size,
-                            &[TextRun {
-                                len: glyph.len(),
-                                background_color: None,
-                                ..style.clone()
-                            }],
-                            None,
-                        );
-                        let glyph_x = cell_x + ((span - shaped.width()) / 2.0).max(px(0.0));
-                        let _ = shaped.paint(
-                            point(glyph_x, y),
-                            line_height,
-                            TextAlign::Left,
-                            None,
-                            window,
-                            cx,
-                        );
-                        if run.underline == UnderlineKind::Double {
-                            window.paint_quad(fill(
-                                Bounds {
-                                    origin: point(cell_x, y + line_height - px(1.0)),
-                                    size: size(span, px(1.0)),
-                                },
-                                style.color,
-                            ));
-                        }
-                    }
-                }
+                paint_wide_segment(
+                    seg_runs,
+                    point(seg_x, y),
+                    cell_width,
+                    line_height,
+                    snapshot,
+                    palette_default_bg,
+                    default_bg,
+                    window,
+                );
                 continue;
             }
 
@@ -854,6 +1151,109 @@ mod tests {
             vec![(0, false), (1, true), (3, false), (4, true), (6, false)]
         );
         assert_eq!(cursor.col, 7);
+    }
+
+    fn placed(text: &str, glyphs: &[(usize, f32)], line_width: f32) -> Vec<f32> {
+        let mut out = Vec::new();
+        place_wide_glyphs(
+            text,
+            glyphs.iter().map(|&(i, x)| (i, px(x), ())),
+            px(line_width),
+            px(8.0),
+            |slot, dx, ()| out.push(16.0 * slot as f32 + f32::from(dx)),
+        );
+        out
+    }
+
+    // ime-caret-perf: a wide segment is shaped once; each glyph must still land centered in its
+    // own two-cell slot exactly like the old per-char shaping did.
+    #[test]
+    fn wide_glyphs_from_one_shaped_segment_land_centered_in_their_slots() {
+        // 14px CJK advance in 16px slots → 1px margin each side, no accumulated drift.
+        assert_eq!(
+            placed("中文字", &[(0, 0.0), (3, 14.0), (6, 28.0)], 42.0),
+            vec![1.0, 17.0, 33.0]
+        );
+        // A 4-byte emoji wider than its slot is left-anchored; the next char still uses slot 2.
+        assert_eq!(
+            placed("😀中", &[(0, 0.0), (4, 20.0)], 34.0),
+            vec![0.0, 17.0]
+        );
+        // Multi-glyph clusters keep their relative offsets and are centered by total advance.
+        assert_eq!(
+            placed("中文", &[(0, 0.0), (0, 6.0), (3, 14.0)], 28.0),
+            vec![1.0, 7.0, 17.0]
+        );
+    }
+
+    #[test]
+    fn wide_segments_are_not_shaped_or_painted_per_char() {
+        let src = include_str!("element.rs");
+        let body = |name: &str| {
+            src.split(&format!("fn {name}("))
+                .nth(1)
+                .and_then(|s| s.split("\nfn ").next())
+                .expect("function body")
+        };
+        let (paint, shape) = (body("paint_wide_segment"), body("shape_wide_segment"));
+        assert_eq!(
+            paint.matches("shape_line(").count() + shape.matches("shape_line(").count(),
+            1,
+            "a wide segment must be shaped at most once, as a whole"
+        );
+        assert!(
+            !shape.contains(".chars()") && !paint.contains(".paint(") && !shape.contains(".paint("),
+            "wide glyphs must come from the cache or one shaped segment, not per-char shaping"
+        );
+    }
+
+    fn glyph(id: u32) -> WideGlyph {
+        WideGlyph {
+            font_id: FontId(1),
+            id: GlyphId(id),
+            is_emoji: false,
+            dx: px(1.0),
+            dy: px(0.0),
+            ascent: px(12.0),
+            descent: px(3.0),
+        }
+    }
+
+    // ime-caret-perf: the per-char cache must stay bounded and keep styles apart.
+    #[test]
+    fn wide_glyph_cache_is_bounded_and_keyed_by_style() {
+        let mut cache = WideGlyphCache::default();
+        let font = Font::default();
+        let regular = cache.style_id(&font, px(14.0), px(8.0));
+        let bold = cache.style_id(&font.clone().bold(), px(14.0), px(8.0));
+        let zoomed = cache.style_id(&font, px(16.0), px(9.0));
+        assert_eq!(cache.style_id(&font, px(14.0), px(8.0)), regular);
+        assert!(regular != bold && regular != zoomed && bold != zoomed);
+
+        cache.insert('中', regular, glyph(1));
+        cache.insert('中', bold, glyph(2));
+        assert_eq!(cache.glyphs[&('中', regular)].id, GlyphId(1));
+        assert_eq!(cache.glyphs[&('中', bold)].id, GlyphId(2));
+
+        for (i, ch) in ('\u{4e00}'..).take(WIDE_GLYPH_CACHE_CAP * 2).enumerate() {
+            cache.insert(ch, regular, glyph(i as u32));
+            assert!(cache.glyphs.len() <= WIDE_GLYPH_CACHE_CAP);
+        }
+        for size in 0..WIDE_GLYPH_STYLE_CAP * 2 {
+            cache.style_id(&font, px(size as f32), px(8.0));
+            assert!(cache.styles.len() <= WIDE_GLYPH_STYLE_CAP);
+        }
+    }
+
+    // Only clusters that are exactly one char may be cached by char; a base char shaped together
+    // with a combining mark / variation selector must not be.
+    #[test]
+    fn only_single_char_clusters_are_cacheable() {
+        assert_eq!(single_char_cluster("中文", 0, 3), Some('中'));
+        assert_eq!(single_char_cluster("中文", 3, 6), Some('文'));
+        assert_eq!(single_char_cluster("中\u{fe0f}文", 0, 6), None);
+        assert_eq!(single_char_cluster("中", 1, 3), None);
+        assert_eq!(single_char_cluster("中", 3, 3), None);
     }
 
     #[test]
