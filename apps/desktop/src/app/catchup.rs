@@ -96,8 +96,8 @@ pub(crate) enum DeferredLive {
     Rerun,
     /// The stream may have restarted: the in-flight read was voided; read from 0 now.
     RestartFromZero,
-    /// A read from 0 is still owed but its bounded retries ran out: this frame shows the pane
-    /// is reachable again, so start a fresh bounded round from 0 now.
+    /// A read from 0 is still owed but nothing will issue it (retries ran out, or the rerun was
+    /// skipped while hidden): this frame shows the pane is reachable again, so read from 0 now.
     ResumeFromZero,
 }
 
@@ -130,14 +130,20 @@ struct PaneCatchup {
     /// from 0 can tell a replacement runner from a late frame, so until one succeeds every read
     /// starts at 0 and live frames stay deferred.
     from_zero: bool,
-    /// The read from 0 ran out of retries; the next frame or show starts a new round.
-    exhausted: bool,
     /// Another restart frame arrived while a read from 0 was in flight: its reply may be the
     /// old runner's screen (a replacement can report the same end), so the next round reads
     /// from 0 again instead of from the reply's end.
     rerun_from_zero: bool,
     failures: u32,
+    /// Set only while a backoff timer for this generation is scheduled.
     retry_seq: Option<u64>,
+}
+
+impl PaneCatchup {
+    /// A read from 0 is owed, yet no read is in flight and no retry timer will issue one.
+    fn owed_read_stalled(&self) -> bool {
+        self.from_zero && !self.in_flight && self.retry_seq.is_none()
+    }
 }
 
 /// Per-pane catch-up lifecycle. Every buffer reset (runner replaced) or removal (pane closed)
@@ -189,8 +195,8 @@ impl CatchupTracker {
     /// old stream's offset, so its reply could be appended to the wrong screen or come back empty
     /// at an equal offset) and asks for a read from 0; the frame itself never proves the restart.
     /// While a read from 0 is already owed, a repeated restart frame never voids it: an in-flight
-    /// read from 0 runs once more from 0 afterwards, a pending retry timer keeps its backoff, and
-    /// only an exhausted round is resumed.
+    /// read from 0 runs once more from 0 afterwards and a pending retry timer keeps its backoff;
+    /// with neither (retries ran out, or a rerun skipped while hidden) any frame resumes it.
     pub(crate) fn defer_live(
         &mut self,
         pane_id: &str,
@@ -208,7 +214,7 @@ impl CatchupTracker {
                     p.rerun_from_zero = true;
                     return DeferredLive::Ignore;
                 }
-                return if p.exhausted {
+                return if p.owed_read_stalled() {
                     DeferredLive::ResumeFromZero
                 } else {
                     DeferredLive::Ignore
@@ -227,12 +233,12 @@ impl CatchupTracker {
             p.needs_rerun = true;
             return DeferredLive::Rerun;
         }
-        if p.from_zero && p.exhausted {
-            // The owed read from 0 gave up. Any frame, even one with nothing new, shows the pane
-            // is reachable again and restarts it.
+        if p.owed_read_stalled() {
+            // Nothing will issue the owed read from 0. Any frame, even one with nothing new,
+            // shows the pane is reachable again and resumes it.
             return DeferredLive::ResumeFromZero;
         }
-        // The read from 0 is about to start or has a retry timer pending; it covers this frame.
+        // The read from 0 has a retry timer pending; it covers this frame.
         DeferredLive::Ignore
     }
 
@@ -259,7 +265,6 @@ impl CatchupTracker {
             return None;
         }
         p.in_flight = true;
-        p.exhausted = false;
         p.retry_seq = None;
         Some(CatchupTicket {
             pane_id: pane_id.to_string(),
@@ -292,7 +297,6 @@ impl CatchupTracker {
         p.failures = if rerun { 1 } else { p.failures + 1 };
         let Some(delay) = catchup_retry_delay(p.failures) else {
             p.failures = 0;
-            p.exhausted = p.from_zero;
             return CatchupReply::Failed { retry: None };
         };
         let generation = p.generation;
@@ -567,7 +571,11 @@ mod tests {
         assert!(t.defers_live("p"));
         let mut ahead = chunk(600, &[b'x'; 590]);
         ahead.pane_id = "p".into();
-        assert_eq!(t.defer_live("p", buffer_end, &ahead), DeferredLive::Ignore);
+        // Before the batch's one read from 0 is issued, the frame only asks for that read.
+        assert_eq!(
+            t.defer_live("p", buffer_end, &ahead),
+            DeferredLive::ResumeFromZero
+        );
         let fresh = t.begin("p").expect("the new generation reads at once");
         assert_eq!(fresh.read_offset(buffer_end), 0);
         assert!(fresh.replaces_buffer());
@@ -712,7 +720,7 @@ mod tests {
 
     /// Review probes: while a read from 0 is owed, repeated restart frames (bytes from 0 or an
     /// empty end behind ours) never void the correct in-flight read from 0 nor cancel the
-    /// pending retry backoff; only an exhausted round is resumed.
+    /// pending retry backoff; only a stalled round (no read, no timer) is resumed.
     #[test]
     fn repeated_restart_frames_keep_the_owed_read_from_zero() {
         let buffer_end = 500;
@@ -825,6 +833,70 @@ mod tests {
         assert_eq!(retries, 5);
         assert_eq!(
             t.defer_live("p", 500, &chunk(10, b"")),
+            DeferredLive::ResumeFromZero
+        );
+    }
+
+    /// Review probe: B announces end 100 while A's read from 0 (also end 100) is in flight;
+    /// the pane is hidden before A's reply lands, so the owed second read from 0 is skipped
+    /// and no retry timer exists. Showing the pane (it stays dirty) or any later frame must read
+    /// from 0 at once instead of ignoring frames forever on A's screen.
+    #[test]
+    fn rerun_from_zero_skipped_while_hidden_resumes_on_the_next_frame() {
+        let old_end = 500;
+        for frame in [chunk(100, b""), chunk(130, b"later output"), chunk(10, b"")] {
+            let mut t = CatchupTracker::default();
+            assert_eq!(
+                t.defer_live("p", old_end, &chunk(100, b"")),
+                DeferredLive::RestartFromZero
+            );
+            let a = t.begin("p").unwrap();
+            assert_eq!(
+                t.defer_live("p", old_end, &chunk(100, b"")),
+                DeferredLive::Ignore
+            );
+            assert_eq!(ok(&mut t, &a), CatchupReply::Apply { rerun: true });
+            // Hidden: the second read is not issued. Nothing may land on A's screen meanwhile.
+            assert!(t.defers_live("p"));
+            assert_eq!(
+                t.defer_live("p", 100, &frame),
+                DeferredLive::ResumeFromZero,
+                "{frame:?}"
+            );
+            let b = t.begin("p").expect("reads at once");
+            assert_eq!(b.read_offset(100), 0);
+            assert!(b.replaces_buffer());
+        }
+        // Shown again with no further frame: the dirty pane's read still starts from 0.
+        let mut t = CatchupTracker::default();
+        t.restart_from_zero("p");
+        let a = t.begin("p").unwrap();
+        t.defer_live("p", old_end, &chunk(100, b""));
+        assert_eq!(ok(&mut t, &a), CatchupReply::Apply { rerun: true });
+        let b = t.begin("p").unwrap();
+        assert_eq!(b.read_offset(100), 0);
+    }
+
+    /// A retry timer that fired while the pane was hidden (so no read was issued) no longer
+    /// holds frames back.
+    #[test]
+    fn a_retry_timer_that_fired_while_hidden_lets_the_next_frame_resume() {
+        let mut t = CatchupTracker::default();
+        t.restart_from_zero("p");
+        let r = t.begin("p").unwrap();
+        let CatchupReply::Failed {
+            retry: Some((_, timer)),
+        } = t.finish(&r, false)
+        else {
+            panic!()
+        };
+        assert_eq!(
+            t.defer_live("p", 500, &chunk(500, b"")),
+            DeferredLive::Ignore
+        );
+        assert!(t.retry_due(&timer));
+        assert_eq!(
+            t.defer_live("p", 500, &chunk(500, b"")),
             DeferredLive::ResumeFromZero
         );
     }

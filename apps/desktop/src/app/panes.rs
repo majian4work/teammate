@@ -1803,8 +1803,13 @@ impl TmateApp {
                         rerun
                     }
                 };
-                if rerun && this.last_synced_visible_panes.contains(&pane_id) {
-                    this.request_pane_catchup(pane_id, cx);
+                if rerun {
+                    if this.last_synced_visible_panes.contains(&pane_id) {
+                        this.request_pane_catchup(pane_id, cx);
+                    } else {
+                        // Hidden: the owed read runs when the pane is shown again.
+                        this.dirty_output_panes.insert(pane_id);
+                    }
                 }
             });
         })
