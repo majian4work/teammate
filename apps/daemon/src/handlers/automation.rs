@@ -97,31 +97,40 @@ impl TmatedEngine {
     }
 
     /// Mirror the owner's resolved card locally right away instead of waiting for Mesh sync,
-    /// only when it is strictly newer and still belongs to the same owner.
+    /// under the same owner-authority merge rule as replication.
     fn apply_resolved_remote_approval(&self, item: &tmate_domain::ApprovalItem, owner: &str) {
-        if item.server_id != owner {
-            return;
-        }
-        let applied = self
+        if let Ok(Some(stored)) = self
             .store
-            .upsert_approval_if_newer(item, |cur| cur.is_none_or(|c| c.server_id == owner))
-            .unwrap_or(false);
-        if applied {
-            self.emit_approval_resolved(item, false);
+            .merge_replicated_approval(item, |sid| sid == owner)
+        {
+            self.emit_approval_resolved(&stored);
         }
     }
 
-    fn emit_approval_resolved(&self, item: &tmate_domain::ApprovalItem, expired: bool) {
+    fn emit_approval_resolved(&self, item: &tmate_domain::ApprovalItem) {
         let approved = item.status == ApprovalStatus::Approved;
         self.emit_event(
             "approval.resolved",
             &item.id,
-            if expired {
+            if item.expired {
                 format!("Approval {} expired", item.id)
             } else {
                 format!("Approval {} resolved", item.id)
             },
-            serde_json::json!({ "approved": approved, "expired": expired, "kind": item.kind }),
+            serde_json::json!({ "approved": approved, "expired": item.expired, "kind": item.kind }),
+        );
+    }
+
+    pub(crate) fn emit_approval_created(&self, item: &tmate_domain::ApprovalItem) {
+        self.emit_event(
+            "approval.created",
+            &item.id,
+            item.summary.clone(),
+            serde_json::json!({
+                "kind": item.kind,
+                "server_id": item.server_id,
+                "pane_id": item.pane_id,
+            }),
         );
     }
 
@@ -177,7 +186,7 @@ impl TmatedEngine {
             &approval_id,
             if approved { "approved" } else { "rejected" },
         );
-        self.emit_approval_resolved(&item, false);
+        self.emit_approval_resolved(&item);
         ClientResponse::Approval(item)
     }
 
@@ -290,11 +299,11 @@ impl TmatedEngine {
             bot_run_id: None,
             server_id: server_id.to_string(),
             kind: kind.to_string(),
-            summary: summary.clone(),
+            summary,
             status: ApprovalStatus::Pending,
             version: 1,
             created_at: Utc::now(),
-            extra: Default::default(),
+            ..Default::default()
         };
         let rx = self.register_approval_waiter(&approval_id);
         if let Err(e) = self.store.insert_approval_and_record(&self.node_id, &item) {
@@ -304,16 +313,7 @@ impl TmatedEngine {
                 .remove(&approval_id);
             return Err(e.to_string());
         }
-        self.emit_event(
-            "approval.created",
-            &approval_id,
-            summary,
-            serde_json::json!({
-                "kind": kind,
-                "server_id": server_id,
-                "pane_id": item.pane_id,
-            }),
-        );
+        self.emit_approval_created(&item);
         self.await_approval_decision(&approval_id, rx, timeout)
             .await
     }
@@ -338,7 +338,8 @@ impl TmatedEngine {
         rx: tokio::sync::oneshot::Receiver<bool>,
         timeout: std::time::Duration,
     ) -> Result<bool, String> {
-        match tokio::time::timeout(timeout, rx).await {
+        let mut rx = rx;
+        match tokio::time::timeout(timeout, &mut rx).await {
             Ok(Ok(approved)) => Ok(approved),
             Ok(Err(_)) => match self.store.get_approval(approval_id) {
                 Ok(Some(card)) if card.status != ApprovalStatus::Pending => {
@@ -346,29 +347,61 @@ impl TmatedEngine {
                 }
                 _ => Err("approval waiter canceled".to_string()),
             },
-            Err(_) => {
-                self.pending_approval_waiters
-                    .lock()
-                    .expect("pending_approval_waiters lock")
-                    .remove(approval_id);
-                self.expire_approval(approval_id)
-            }
+            Err(_) => self.expire_approval_durably(approval_id, Some(rx)).await,
         }
     }
 
-    /// Expire a pending card (replicated and announced so no client keeps a stale card).
-    pub(crate) fn expire_approval(&self, approval_id: &str) -> Result<bool, String> {
-        match self
-            .store
-            .expire_pending_approval_and_record(&self.node_id, approval_id)
-        {
-            Ok(Ok(expired)) => {
-                self.emit_approval_resolved(&expired, true);
-                Err("approval request timed out".to_string())
+    /// Expire a pending card (replicated and announced so no client keeps a stale card). A
+    /// storage failure is retried with backoff while the waiter stays registered, so a user's
+    /// decision arriving meanwhile still wins; a timeout is reported only after the expired
+    /// state is durable.
+    pub(crate) async fn expire_approval_durably(
+        &self,
+        approval_id: &str,
+        mut rx: Option<tokio::sync::oneshot::Receiver<bool>>,
+    ) -> Result<bool, String> {
+        let mut delay = std::time::Duration::from_millis(200);
+        loop {
+            match self
+                .store
+                .expire_pending_approval_and_record(&self.node_id, approval_id)
+            {
+                Ok(Ok(expired)) => {
+                    self.drop_approval_waiter(approval_id);
+                    self.emit_approval_resolved(&expired);
+                    return Err("approval request timed out".to_string());
+                }
+                Ok(Err(decided)) => {
+                    self.drop_approval_waiter(approval_id);
+                    return Ok(decided.status == ApprovalStatus::Approved);
+                }
+                Err(tmate_storage::StorageError::NotFound(_)) => {
+                    self.drop_approval_waiter(approval_id);
+                    return Err("approval request disappeared".to_string());
+                }
+                Err(e) => tracing::warn!(
+                    error = %e,
+                    approval = %approval_id,
+                    "expiring approval failed; retrying"
+                ),
             }
-            Ok(Err(decided)) => Ok(decided.status == ApprovalStatus::Approved),
-            Err(e) => Err(e.to_string()),
+            match rx.as_mut() {
+                Some(waiter) => match tokio::time::timeout(delay, waiter).await {
+                    Ok(Ok(approved)) => return Ok(approved),
+                    Ok(Err(_)) => rx = None,
+                    Err(_) => {}
+                },
+                None => tokio::time::sleep(delay).await,
+            }
+            delay = (delay * 2).min(std::time::Duration::from_secs(60));
         }
+    }
+
+    fn drop_approval_waiter(&self, approval_id: &str) {
+        self.pending_approval_waiters
+            .lock()
+            .expect("pending_approval_waiters lock")
+            .remove(approval_id);
     }
 
     pub(crate) async fn handle_request_dynamic_cred_use(
@@ -429,11 +462,15 @@ impl TmatedEngine {
             run.summary.clone(),
             serde_json::json!({ "rule_id": rule.id, "status": run.status }),
         );
-        if let Some(apr) = build_approval_for_bot_run(rule, run)
-            && self
-                .store
-                .insert_approval_and_record(&self.node_id, &apr)
-                .is_ok()
+        // The card is decided where the run lives: stamping this node's ID routes a decision
+        // made on any other node back here, where the run is updated.
+        if let Some(apr) = build_approval_for_bot_run(rule, run).map(|mut apr| {
+            apr.server_id = self.node_id.clone();
+            apr
+        }) && self
+            .store
+            .insert_approval_and_record(&self.node_id, &apr)
+            .is_ok()
         {
             self.emit_event(
                 "approval.created",

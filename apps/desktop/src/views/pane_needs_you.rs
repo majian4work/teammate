@@ -48,6 +48,27 @@ impl PaneNeedsYouState {
     }
 }
 
+/// Keyboard focus after a sidebar attention jump selects a pane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum JumpFocus {
+    /// A terminal approval prompt is answered by typing, so the terminal takes focus.
+    Terminal,
+    /// All terminals share one focus handle and the selection moves its input target, so a
+    /// focused terminal is released: keystrokes meant for the previous pane never reach the
+    /// agent's terminal, and the previous pane keeps its draft untouched.
+    Release,
+    /// Focus is outside the terminals (e.g. a text field); the jump leaves it alone.
+    Keep,
+}
+
+pub(crate) fn attention_jump_focus(to_needs_you_card: bool, terminal_focused: bool) -> JumpFocus {
+    match (to_needs_you_card, terminal_focused) {
+        (false, _) => JumpFocus::Terminal,
+        (true, true) => JumpFocus::Release,
+        (true, false) => JumpFocus::Keep,
+    }
+}
+
 /// Where a single approval card belongs in the UI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ApprovalPlacement<'a> {
@@ -282,7 +303,7 @@ impl TmateApp {
                         .label(t(loc, TextKey::ActionReject))
                         .disabled(!can_decide)
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.resolve_approval_item(id_no.clone(), false, ver, cx);
+                            this.resolve_approval_item(id_no.clone(), false, ver, true, cx);
                         })),
                 )
                 .child(
@@ -292,7 +313,7 @@ impl TmateApp {
                         .label(t(loc, TextKey::ActionApprove))
                         .disabled(!can_decide)
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.resolve_approval_item(id_ok.clone(), true, ver, cx);
+                            this.resolve_approval_item(id_ok.clone(), true, ver, true, cx);
                         })),
                 );
             let header = h_flex()
@@ -353,8 +374,8 @@ impl TmateApp {
 #[cfg(test)]
 mod tests {
     use super::{
-        ApprovalPlacement, PaneNeedsYouState, approval_event_wants_banner, approval_placement,
-        decision_question_text, pane_needs_you_items,
+        ApprovalPlacement, JumpFocus, PaneNeedsYouState, approval_event_wants_banner,
+        approval_placement, attention_jump_focus, decision_question_text, pane_needs_you_items,
     };
     use tmate_domain::{ApprovalItem, ApprovalStatus, PaneRecord, PaneStatus};
 
@@ -436,6 +457,21 @@ mod tests {
         // Once the card is gone from the snapshot the floor is released (bounded state).
         state.prune(&[]);
         assert!(state.decided.is_empty());
+    }
+
+    #[test]
+    fn failed_approval_fetch_is_never_faked_as_an_empty_list() {
+        let src = include_str!("../lib.rs");
+        assert!(src.contains("client.list_approvals().await?"));
+        assert!(!src.contains("list_approvals().await.unwrap_or_default()"));
+    }
+
+    #[test]
+    fn needs_you_jump_never_hands_a_focused_terminal_to_the_agent_pane() {
+        assert_eq!(attention_jump_focus(true, true), JumpFocus::Release);
+        assert_eq!(attention_jump_focus(true, false), JumpFocus::Keep);
+        assert_eq!(attention_jump_focus(false, false), JumpFocus::Terminal);
+        assert_eq!(attention_jump_focus(false, true), JumpFocus::Terminal);
     }
 
     #[test]

@@ -1222,7 +1222,13 @@ impl TmateApp {
                                     .danger()
                                     .label(t(loc, TextKey::ActionReject))
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.resolve_approval_item(id_no.clone(), false, ver, cx);
+                                        this.resolve_approval_item(
+                                            id_no.clone(),
+                                            false,
+                                            ver,
+                                            false,
+                                            cx,
+                                        );
                                     })),
                             )
                             .child(
@@ -1230,7 +1236,13 @@ impl TmateApp {
                                     .primary()
                                     .label(t(loc, TextKey::ActionApprove))
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.resolve_approval_item(id_ok.clone(), true, ver, cx);
+                                        this.resolve_approval_item(
+                                            id_ok.clone(),
+                                            true,
+                                            ver,
+                                            false,
+                                            cx,
+                                        );
                                     })),
                             ),
                     );

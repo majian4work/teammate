@@ -535,21 +535,19 @@ impl TmateApp {
         .detach();
     }
 
-    /// Submit a decision. An Agent's in-pane card is locked while in flight and reports
-    /// failures on the card itself; other approvals keep the banner. A snapshot fetched later
-    /// can never revive a card this client already decided (see `PaneNeedsYouState::decided`).
+    /// Submit a decision. `in_pane` is fixed by the entry point: an Agent's in-pane card is
+    /// locked while in flight and reports failures on the card itself (never the banner, even
+    /// if the snapshot changed meanwhile); other approvals keep the banner. A snapshot fetched
+    /// later can never revive a card this client already decided (see
+    /// `PaneNeedsYouState::decided`).
     pub(crate) fn resolve_approval_item(
         &mut self,
         id: String,
         approved: bool,
         expected_version: u64,
+        in_pane: bool,
         cx: &mut Context<Self>,
     ) {
-        let in_pane = self
-            .snapshot
-            .approvals
-            .iter()
-            .any(|a| a.id == id && a.is_agent_needs_you());
         if in_pane && !self.pane_needs_you.in_flight.insert(id.clone()) {
             return;
         }

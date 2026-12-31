@@ -1529,6 +1529,10 @@ pub struct ApprovalItem {
     pub status: ApprovalStatus,
     pub version: u64,
     pub created_at: DateTime<Utc>,
+    /// Set by the owner when it rejected a pending card because nobody answered in time, so a
+    /// timeout is never reported as a user's rejection (and vice versa) after a restart.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub expired: bool,
     #[serde(flatten, default, skip_serializing_if = "serde_json::Map::is_empty")]
     pub extra: serde_json::Map<String, serde_json::Value>,
 }
@@ -1549,9 +1553,62 @@ impl ApprovalItem {
     /// owner's node ID): it is decided and replicated exclusively by that owner. Bot cards keep
     /// their local CAS.
     pub fn is_owner_routed(&self) -> bool {
+        self.is_team_gate() || self.is_owned_bot_gate()
+    }
+
+    /// A Team decision / chain gate whose waiter lives on the owner named in `server_id`.
+    pub fn is_team_gate(&self) -> bool {
         self.bot_run_id.is_none()
             && (self.kind == APPROVAL_KIND_TEAM_DECISION || self.kind == APPROVAL_KIND_TEAM_CHAIN)
     }
+
+    /// A Bot push gate stamped with the node ID of the `tmated` that holds its `BotRun`, so it
+    /// is decided there. Older cards carry a server alias (e.g. `local`) and keep local CAS.
+    pub fn is_owned_bot_gate(&self) -> bool {
+        self.bot_run_id.is_some() && self.server_id.starts_with("node-")
+    }
+
+    /// The fields that identify where a card belongs and who decides it; a replicated update
+    /// of an owner-routed card may never change them.
+    fn same_routing(&self, other: &ApprovalItem) -> bool {
+        self.kind == other.kind
+            && self.pane_id == other.pane_id
+            && self.server_id == other.server_id
+            && self.bot_run_id == other.bot_run_id
+    }
+}
+
+/// Merge a replicated (or owner-returned) approval card into the local copy. `from_owner(sid)`
+/// tells whether the sender is the authoritative owner of server `sid`.
+///
+/// Protection follows the **local** copy: once a card is owner-routed, only its owner may
+/// update it, its routing fields are immutable, and it can never be downgraded. The owner's
+/// copy also replaces a same-version local one (e.g. an N-1 viewer's offline CAS) but never
+/// rolls back to a lower version. Unknown `extra` fields of the local copy are kept.
+pub fn merge_replicated_approval(
+    existing: Option<&ApprovalItem>,
+    incoming: &ApprovalItem,
+    from_owner: impl Fn(&str) -> bool,
+) -> Option<ApprovalItem> {
+    let Some(cur) = existing else {
+        return (!incoming.is_owner_routed() || from_owner(&incoming.server_id))
+            .then(|| incoming.clone());
+    };
+    let newer = if cur.is_owner_routed() {
+        if !from_owner(&cur.server_id) || !cur.same_routing(incoming) {
+            return None;
+        }
+        incoming.version >= cur.version
+    } else if incoming.is_owner_routed() {
+        return None;
+    } else {
+        incoming.version > cur.version
+    };
+    let mut merged = incoming.clone();
+    for (k, v) in &cur.extra {
+        merged.extra.entry(k.clone()).or_insert_with(|| v.clone());
+    }
+    (newer && merged != *cur).then_some(merged)
 }
 
 impl Default for ApprovalItem {
@@ -1566,6 +1623,7 @@ impl Default for ApprovalItem {
             status: ApprovalStatus::Pending,
             version: 1,
             created_at: Utc::now(),
+            expired: false,
             extra: serde_json::Map::new(),
         }
     }

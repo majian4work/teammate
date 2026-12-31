@@ -1177,3 +1177,85 @@ async fn remote_decision_is_resolved_on_its_owner_from_another_node() {
     let _ = task_a.await;
     let _ = task_b.await;
 }
+
+#[tokio::test]
+async fn bot_approval_from_another_node_updates_the_run_where_it_executes() {
+    let tmp_a = tempdir().unwrap();
+    let tmp_b = tempdir().unwrap();
+    let start_named = |tmp: &std::path::Path, name: &str| {
+        let data = tmp.join("data");
+        let ipc = default_ipc_endpoint(&data, true);
+        DaemonConfig {
+            data_dir: data,
+            config_dir: tmp.join("config"),
+            ipc_endpoint: ipc,
+            mesh_listen_addr: "127.0.0.1:0".into(),
+            sandbox_mode: true,
+            node_name: Some(name.into()),
+            runner_binary: tmated::find_sibling_runner_binary(),
+            repo_root_hint: None,
+        }
+    };
+    let _reaper = RunnerReaper(vec![tmp_a.path().join("data"), tmp_b.path().join("data")]);
+    let cfg_a = start_named(tmp_a.path(), "server-a");
+    let cfg_b = start_named(tmp_b.path(), "server-b");
+    let client_for = |cfg: &DaemonConfig| {
+        TmateClient::new(ClientOptions {
+            ipc_endpoint: cfg.ipc_endpoint.clone(),
+            data_dir: Some(cfg.data_dir.clone()),
+            sandbox_mode: true,
+            auto_spawn: false,
+            daemon_binary: None,
+        })
+    };
+    let client_a = client_for(&cfg_a);
+    let client_b = client_for(&cfg_b);
+    let engine_a = TmatedEngine::initialize(cfg_a).await.unwrap();
+    let engine_b = TmatedEngine::initialize(cfg_b).await.unwrap();
+    let task_a = tokio::spawn(run_daemon(engine_a.clone()));
+    let task_b = tokio::spawn(run_daemon(engine_b.clone()));
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let (token, mesh_addr_a) = client_a.create_join_token().await.unwrap();
+    client_b.join_peer(mesh_addr_a, token).await.unwrap();
+
+    // server-b executes the run and holds it; server-a only sees the replicated card.
+    let rule = tmate_domain::BotRule {
+        id: "bot-gate".into(),
+        name: "gate".into(),
+        target_server_id: "local".into(),
+        require_approval_before_push: true,
+        ..Default::default()
+    };
+    client_b.upsert_bot_rule(rule.clone()).await.unwrap();
+    let run = client_b.trigger_bot_now(rule.id.clone()).await.unwrap();
+    assert_eq!(run.status, tmate_domain::BotRunStatus::NeedsApproval);
+    let bot_card = |approvals: Vec<tmate_domain::ApprovalItem>| {
+        approvals
+            .into_iter()
+            .find(|a| a.bot_run_id.as_deref() == Some(run.id.as_str()))
+    };
+    wait_until("server-a to mirror the bot card", || async {
+        let _ = client_a.sync_mesh_now().await;
+        let _ = client_b.sync_mesh_now().await;
+        bot_card(client_a.list_approvals().await.unwrap_or_default()).is_some()
+    })
+    .await;
+    let card = bot_card(client_a.list_approvals().await.unwrap()).unwrap();
+    assert_eq!(card.server_id, engine_b.node_id);
+
+    let resolved = client_a
+        .resolve_approval(card.id.clone(), true, card.version)
+        .await
+        .unwrap();
+    assert_eq!(resolved.status, tmate_domain::ApprovalStatus::Approved);
+    let (_, runs) = client_b.list_bots().await.unwrap();
+    let stored = runs.into_iter().find(|r| r.id == run.id).unwrap();
+    assert_eq!(stored.status, tmate_domain::BotRunStatus::Succeeded);
+    let on_b = bot_card(client_b.list_approvals().await.unwrap()).unwrap();
+    assert_eq!(on_b.status, tmate_domain::ApprovalStatus::Approved);
+
+    let _ = client_a.shutdown_daemon().await;
+    let _ = client_b.shutdown_daemon().await;
+    let _ = task_a.await;
+    let _ = task_b.await;
+}

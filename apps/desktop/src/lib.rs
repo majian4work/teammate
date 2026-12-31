@@ -2528,7 +2528,9 @@ async fn fetch_snapshot(
     let dotenv_config = client.get_dotenv_config().await.unwrap_or_default();
     let shared_user_settings = client.get_shared_user_settings().await.ok();
     let (bot_rules, bot_runs) = client.list_bots().await.unwrap_or_default();
-    let approvals = client.list_approvals().await.unwrap_or_default();
+    // A failed fetch fails the refresh instead of faking "no approvals": an empty list would
+    // hide live in-pane cards and drop their decided-version floors.
+    let approvals = client.list_approvals().await?;
     let audit_log = client.list_audit_log(60).await.unwrap_or_default();
     let incompatible = client
         .list_incompatible_entities()

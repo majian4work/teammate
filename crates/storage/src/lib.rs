@@ -1645,26 +1645,26 @@ impl Store {
         Ok(())
     }
 
-    /// Store a replicated approval only when it is strictly newer than the local copy and
-    /// `accept(existing)` allows it; the comparison and the write are atomic.
-    pub fn upsert_approval_if_newer(
+    /// Merge a replicated or owner-returned approval card into the local copy under
+    /// [`tmate_domain::merge_replicated_approval`]; the comparison and the write are atomic.
+    /// Returns the stored card when it changed.
+    /// `from_owner` runs while the store lock is held, so it must not call back into the store.
+    pub fn merge_replicated_approval(
         &self,
         item: &ApprovalItem,
-        accept: impl FnOnce(Option<&ApprovalItem>) -> bool,
-    ) -> Result<bool, StorageError> {
+        from_owner: impl Fn(&str) -> bool,
+    ) -> Result<Option<ApprovalItem>, StorageError> {
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction()?;
         let existing = Self::get_approval_locked(&tx, &item.id)?;
-        if existing
-            .as_ref()
-            .is_some_and(|cur| item.version <= cur.version)
-            || !accept(existing.as_ref())
-        {
-            return Ok(false);
-        }
-        Self::write_approval_locked(&tx, item)?;
+        let Some(merged) =
+            tmate_domain::merge_replicated_approval(existing.as_ref(), item, from_owner)
+        else {
+            return Ok(None);
+        };
+        Self::write_approval_locked(&tx, &merged)?;
         tx.commit()?;
-        Ok(true)
+        Ok(Some(merged))
     }
 
     /// Optimistic CAS on a **Pending** card, committed together with its replication event.
@@ -1689,7 +1689,8 @@ impl Store {
             ApprovalStatus::Rejected
         };
         if item.status != ApprovalStatus::Pending {
-            if item.status == verdict && item.version == expected_version + 1 {
+            // A timeout is never mistaken for the user's own rejection being retried.
+            if item.status == verdict && item.version == expected_version + 1 && !item.expired {
                 return Ok(ApprovalResolution::AlreadyApplied(item));
             }
             return Err(StorageError::ApprovalDecided {
@@ -1729,6 +1730,7 @@ impl Store {
             return Ok(Err(item));
         }
         item.status = ApprovalStatus::Rejected;
+        item.expired = true;
         item.version += 1;
         let json = Self::write_approval_locked(&tx, &item)?;
         Self::append_local_causal_event_locked(&tx, origin_node_id, "approval", id, &json)?;
@@ -2187,6 +2189,76 @@ impl Store {
         }
         tx.commit()?;
         Ok(changed)
+    }
+
+    /// Commit a new locally authored Team message exactly once, together with its deliveries
+    /// and an optional new approval card (each with its causal event), in one transaction.
+    /// Returns `None` and writes nothing when the message ID already exists, so concurrent
+    /// or repeated writers of a deterministic ID never duplicate it.
+    pub fn commit_new_team_message(
+        &self,
+        origin_node_id: &str,
+        message: &tmate_domain::TeamMessage,
+        deliveries: &[tmate_domain::TeamReportDelivery],
+        approval: Option<&ApprovalItem>,
+    ) -> Result<Option<Vec<tmate_domain::TeamReportDelivery>>, StorageError> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction()?;
+        let exists: Option<i64> = tx
+            .query_row(
+                "SELECT 1 FROM team_messages WHERE id = ?1",
+                params![message.id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if exists.is_some() {
+            return Ok(None);
+        }
+        let json = serde_json::to_string(message)?;
+        tx.execute(
+            "INSERT INTO team_messages (id, team_id, created_at, payload_json)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![message.id, message.team_id, message.created_at_ms, json],
+        )?;
+        Self::append_local_causal_event_locked(
+            &tx,
+            origin_node_id,
+            "team_message",
+            &message.id,
+            &json,
+        )?;
+        if let Some(item) = approval {
+            if Self::get_approval_locked(&tx, &item.id)?.is_some() {
+                return Err(StorageError::VersionConflict {
+                    entity: format!("approval:{}", item.id),
+                    expected: 0,
+                    actual: item.version,
+                });
+            }
+            let json = Self::write_approval_locked(&tx, item)?;
+            Self::append_local_causal_event_locked(
+                &tx,
+                origin_node_id,
+                "approval",
+                &item.id,
+                &json,
+            )?;
+        }
+        let mut changed = Vec::with_capacity(deliveries.len());
+        for delivery in deliveries {
+            if let Some(stored) = Self::merge_team_report_locked(&tx, delivery, false)? {
+                Self::append_local_causal_event_locked(
+                    &tx,
+                    origin_node_id,
+                    TEAM_REPORT_ENTITY_TYPE,
+                    &stored.key(),
+                    &serde_json::to_string(&stored)?,
+                )?;
+                changed.push(stored);
+            }
+        }
+        tx.commit()?;
+        Ok(Some(changed))
     }
 
     pub fn list_team_reports(&self) -> Result<Vec<tmate_domain::TeamReportDelivery>, StorageError> {
@@ -2746,29 +2818,164 @@ mod tests {
     }
 
     #[test]
-    fn approval_upsert_if_newer_is_strict_and_honors_accept() {
+    fn approval_replicated_merge_follows_local_protection_and_owner_authority() {
         let store = Store::open_in_memory().unwrap();
+        let owner = |sid: &str| sid == "node-a";
+        let nobody = |_: &str| false;
         let mut item = ApprovalItem {
             id: "apr-x".into(),
             server_id: "node-a".into(),
             kind: "team_decision".into(),
+            pane_id: Some("pane-1".into()),
             ..Default::default()
         };
-        assert!(store.upsert_approval_if_newer(&item, |_| true).unwrap());
-        // Same version never overwrites (an N-1 relay cannot clobber the owner's copy).
-        item.status = ApprovalStatus::Approved;
-        assert!(!store.upsert_approval_if_newer(&item, |_| true).unwrap());
-        item.version = 2;
-        assert!(!store.upsert_approval_if_newer(&item, |_| false).unwrap());
         assert!(
             store
-                .upsert_approval_if_newer(&item, |cur| cur.is_some_and(|c| c.version == 1))
+                .merge_replicated_approval(&item, nobody)
                 .unwrap()
+                .is_none()
         );
-        assert_eq!(
-            store.get_approval("apr-x").unwrap().unwrap().status,
-            ApprovalStatus::Approved
+        assert!(
+            store
+                .merge_replicated_approval(&item, owner)
+                .unwrap()
+                .is_some()
         );
+        // Mixed-version upgrade: an N-1 viewer decided its copy locally while the owner was
+        // offline. The owner's real same-version decision still replaces it.
+        let mut stale = item.clone();
+        stale.status = ApprovalStatus::Approved;
+        stale.version = 2;
+        stale
+            .extra
+            .insert("future".into(), serde_json::json!("kept"));
+        store.upsert_approval(&stale).unwrap();
+        item.status = ApprovalStatus::Rejected;
+        item.version = 2;
+        assert!(
+            store
+                .merge_replicated_approval(&item, nobody)
+                .unwrap()
+                .is_none()
+        );
+        let merged = store
+            .merge_replicated_approval(&item, owner)
+            .unwrap()
+            .unwrap();
+        assert_eq!(merged.status, ApprovalStatus::Rejected);
+        assert_eq!(merged.extra.get("future"), Some(&serde_json::json!("kept")));
+        // Identical replays write nothing; the owner never rolls back to a lower version.
+        assert!(
+            store
+                .merge_replicated_approval(&item, owner)
+                .unwrap()
+                .is_none()
+        );
+        let mut older = item.clone();
+        older.status = ApprovalStatus::Pending;
+        older.version = 1;
+        assert!(
+            store
+                .merge_replicated_approval(&older, owner)
+                .unwrap()
+                .is_none()
+        );
+        // A protected card's routing is immutable and it can never be downgraded.
+        for forged in [
+            ApprovalItem {
+                pane_id: Some("pane-2".into()),
+                version: 3,
+                ..item.clone()
+            },
+            ApprovalItem {
+                kind: "ssh_sign".into(),
+                version: 3,
+                ..item.clone()
+            },
+            ApprovalItem {
+                bot_run_id: Some("run-1".into()),
+                version: 3,
+                ..item.clone()
+            },
+        ] {
+            assert!(
+                store
+                    .merge_replicated_approval(&forged, |_| true)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        // Legacy unprotected cards keep strictly-newer merges and cannot be escalated.
+        let bot = ApprovalItem {
+            id: "apr-bot".into(),
+            server_id: "local".into(),
+            kind: "bot_push_gate".into(),
+            bot_run_id: Some("run-1".into()),
+            ..Default::default()
+        };
+        assert!(
+            store
+                .merge_replicated_approval(&bot, nobody)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            store
+                .merge_replicated_approval(&bot, nobody)
+                .unwrap()
+                .is_none()
+        );
+        let escalated = ApprovalItem {
+            server_id: "node-a".into(),
+            version: 2,
+            ..bot.clone()
+        };
+        assert!(
+            store
+                .merge_replicated_approval(&escalated, owner)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn expired_card_is_not_mistaken_for_a_retried_rejection() {
+        let store = Store::open_in_memory().unwrap();
+        let item = ApprovalItem {
+            id: "apr-e".into(),
+            server_id: "node-a".into(),
+            kind: "team_decision".into(),
+            ..Default::default()
+        };
+        store.insert_approval_and_record("node-a", &item).unwrap();
+        let expired = store
+            .expire_pending_approval_and_record("node-a", "apr-e")
+            .unwrap()
+            .unwrap();
+        assert!(expired.expired && expired.status == ApprovalStatus::Rejected);
+        assert!(matches!(
+            store.resolve_approval_and_record("node-a", "apr-e", false, 1),
+            Err(StorageError::ApprovalDecided {
+                approved: false,
+                ..
+            })
+        ));
+        let rejected = ApprovalItem {
+            id: "apr-r".into(),
+            ..item
+        };
+        store
+            .insert_approval_and_record("node-a", &rejected)
+            .unwrap();
+        store
+            .resolve_approval_and_record("node-a", "apr-r", false, 1)
+            .unwrap();
+        let card = store.get_approval("apr-r").unwrap().unwrap();
+        assert!(!card.expired);
+        assert!(matches!(
+            store.resolve_approval_and_record("node-a", "apr-r", false, 1),
+            Ok(ApprovalResolution::AlreadyApplied(_))
+        ));
     }
 
     #[test]

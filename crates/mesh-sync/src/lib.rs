@@ -2739,15 +2739,26 @@ impl MeshSyncEngine {
     }
 
     fn is_origin_owner(&self, origin_node_id: &str, owning_server_id: &str) -> bool {
+        let origin_alias = (origin_node_id != self.local_node_id)
+            .then(|| self.resolve_origin_server_id(origin_node_id))
+            .flatten();
+        self.is_origin_owner_given_alias(origin_node_id, origin_alias.as_deref(), owning_server_id)
+    }
+
+    /// Store-free ownership check; `origin_alias` is the origin's pre-resolved local server slug.
+    fn is_origin_owner_given_alias(
+        &self,
+        origin_node_id: &str,
+        origin_alias: Option<&str>,
+        owning_server_id: &str,
+    ) -> bool {
         if origin_node_id == self.local_node_id {
             owning_server_id == "local" || owning_server_id == self.local_node_id
         } else {
             if owning_server_id == "local" || owning_server_id == self.local_node_id {
                 return false;
             }
-            owning_server_id == origin_node_id
-                || self.resolve_origin_server_id(origin_node_id).as_deref()
-                    == Some(owning_server_id)
+            owning_server_id == origin_node_id || origin_alias == Some(owning_server_id)
         }
     }
 
@@ -2969,18 +2980,20 @@ impl MeshSyncEngine {
                     }
                     "approval" => {
                         if let Ok(apr) = serde_json::from_str::<ApprovalItem>(&ev.payload_json) {
-                            // An owner-routed card is decided only by its owner: a non-owner's
-                            // (e.g. an N-1 peer's local fallback) copy never overwrites it, and
-                            // its owner can never be reassigned by a replicated update.
-                            let from_owner = !apr.is_owner_routed()
-                                || self.is_origin_owner(&ev.origin_node_id, &apr.server_id);
-                            if from_owner {
-                                let _ = self.store.upsert_approval_if_newer(&apr, |cur| {
-                                    cur.is_none_or(|c| {
-                                        !c.is_owner_routed() || c.server_id == apr.server_id
-                                    })
-                                });
-                            }
+                            // Protection follows the local copy: an owner-routed card is
+                            // decided and updated only by its owner (never by an N-1 peer's
+                            // local fallback), and its routing can never be reassigned.
+                            // Resolve the origin alias before the merge holds the store lock.
+                            let origin_alias = (ev.origin_node_id != self.local_node_id)
+                                .then(|| self.resolve_origin_server_id(&ev.origin_node_id))
+                                .flatten();
+                            let _ = self.store.merge_replicated_approval(&apr, |sid| {
+                                self.is_origin_owner_given_alias(
+                                    &ev.origin_node_id,
+                                    origin_alias.as_deref(),
+                                    sid,
+                                )
+                            });
                         }
                     }
                     "team" => {
@@ -4663,7 +4676,7 @@ mod tests {
     }
 
     #[test]
-    fn owner_routed_approval_merges_only_strictly_newer_owner_updates() {
+    fn owner_routed_approval_merges_only_owner_updates_without_rollback() {
         use tmate_domain::ApprovalStatus;
         let store = Store::open_in_memory().unwrap();
         let id = NodeIdentity::generate_ephemeral().unwrap();
@@ -4703,13 +4716,29 @@ mod tests {
             ])
             .unwrap();
         assert_eq!(status(), Some(ApprovalStatus::Pending));
-        // The owner's decision wins; a stale same-version replay never flips it back.
+        // Mixed-version upgrade: this node (as N-1) decided its copy while the owner was
+        // offline. The owner's real same-version decision still replaces it.
+        store
+            .upsert_approval(&card(owner, ApprovalStatus::Approved, 2))
+            .unwrap();
         engine
             .apply_causal_batch(&[ev(owner, 2, &card(owner, ApprovalStatus::Rejected, 2))])
             .unwrap();
         assert_eq!(status(), Some(ApprovalStatus::Rejected));
+        // The owner's copy never rolls back to a lower version.
         engine
-            .apply_causal_batch(&[ev(owner, 3, &card(owner, ApprovalStatus::Approved, 2))])
+            .apply_causal_batch(&[ev(owner, 3, &card(owner, ApprovalStatus::Pending, 1))])
+            .unwrap();
+        assert_eq!(status(), Some(ApprovalStatus::Rejected));
+        // Protection follows the local card: a non-owner cannot downgrade it to unprotected.
+        let downgraded = ApprovalItem {
+            kind: "ssh_sign".into(),
+            status: ApprovalStatus::Approved,
+            version: 9,
+            ..card(other, ApprovalStatus::Approved, 9)
+        };
+        engine
+            .apply_causal_batch(&[ev(other, 3, &downgraded)])
             .unwrap();
         assert_eq!(status(), Some(ApprovalStatus::Rejected));
         // A card the local node owns is never decided by a remote origin.

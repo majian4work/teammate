@@ -1105,13 +1105,17 @@ impl TmateApp {
                         this.selected_pane_id.as_deref(),
                     ) {
                         this.session_context_menu = None;
-                        // A terminal approval prompt is answered by typing, so it takes focus.
-                        // An in-pane Needs You card is answered by clicking it; leave keyboard
-                        // focus where it was so a jump never lands keystrokes in the agent's draft.
-                        let wants_terminal = !needs_you.contains(&sid);
+                        let focus = crate::views::pane_needs_you::attention_jump_focus(
+                            needs_you.contains(&sid),
+                            this.term_focus_handle.is_focused(window),
+                        );
                         this.select_pane(sid, cx);
-                        if wants_terminal {
-                            window.focus(&this.term_focus_handle, cx);
+                        match focus {
+                            crate::views::pane_needs_you::JumpFocus::Terminal => {
+                                window.focus(&this.term_focus_handle, cx)
+                            }
+                            crate::views::pane_needs_you::JumpFocus::Release => window.blur(cx),
+                            crate::views::pane_needs_you::JumpFocus::Keep => {}
                         }
                     }
                 }),
