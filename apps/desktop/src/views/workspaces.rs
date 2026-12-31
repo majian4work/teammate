@@ -2100,15 +2100,92 @@ mod tests {
         }
     }
 
-    /// Switching split focus or closing the bound pane must drop the search binding and matches.
+    /// Every path that changes the selected/active pane or removes panes must funnel through
+    /// `reconcile_terminal_search`, so the binding and matches never outlive their pane.
     #[test]
-    fn terminal_search_binding_is_cleared_on_focus_switch_and_pane_close() {
-        let src = include_str!("../app/panes.rs");
-        let select = &src[src.find("fn finish_select_pane(").unwrap()..];
-        let select = &select[..select.find("\n    }\n").unwrap()];
-        assert!(select.contains("self.reset_terminal_search();"));
-        let close = &src[src.find("fn close_terminal_tab(").unwrap()..];
-        let close = &close[..close.find("// Clear client-local zoom").unwrap()];
-        assert!(close.contains("self.reset_terminal_search();"));
+    fn terminal_search_binding_is_cleared_on_every_switch_and_close_entry() {
+        use crate::TmateApp;
+        let stale = TmateApp::terminal_search_binding_stale;
+        // Split focus switch, Team Chat jump, workspace close or remote completion moving selection.
+        assert!(stale(Some("pane-b"), Some("pane-a"), true));
+        // Bound pane removed while the selection has not moved yet.
+        assert!(stale(Some("pane-b"), Some("pane-b"), false));
+        // Selection cleared (server removed) or view switched to a pane-less view.
+        assert!(stale(Some("pane-b"), None, true));
+        // Still bound to the live active pane, or nothing bound: keep as is.
+        assert!(!stale(Some("pane-b"), Some("pane-b"), true));
+        assert!(!stale(None, Some("pane-a"), true));
+
+        fn body<'a>(src: &'a str, start: &str) -> &'a str {
+            let b = &src[src.find(start).unwrap_or_else(|| panic!("{start}"))..];
+            &b[..b.find("\n    }\n").unwrap()]
+        }
+        let panes = include_str!("../app/panes.rs");
+        for entry in [
+            "fn finish_select_pane(",
+            "fn close_terminal_tab(",
+            "pub(crate) fn close_pane_group(",
+            "pub(crate) fn sync_tabs_with_snapshot(",
+        ] {
+            assert!(
+                body(panes, entry).contains("self.reconcile_terminal_search();"),
+                "{entry} must reconcile the terminal search binding"
+            );
+        }
+        let jump = body(
+            include_str!("../team_chat.rs"),
+            "pub(crate) fn jump_to_pane(",
+        );
+        assert!(jump.contains("self.reconcile_terminal_search();"));
+        let servers = include_str!("../app/servers.rs");
+        assert!(servers.contains(
+            "this.selected_pane_id = None;\n                            this.reconcile_terminal_search();"
+        ));
+        let lib = include_str!("../lib.rs");
+        let render = &lib[lib.find("impl Render for TmateApp").unwrap()..];
+        assert!(
+            render[..render.find("sync_visible_panes_if_changed").unwrap()]
+                .contains("self.reconcile_terminal_search();")
+        );
+
+        // refresh / step act on the bound pane via the binding helper, never the raw active pane.
+        for entry in [
+            "pub(crate) fn refresh_terminal_search(",
+            "pub(crate) fn step_terminal_search(",
+        ] {
+            let b = body(panes, entry);
+            assert!(b.contains("self.terminal_search_pane()"), "{entry}");
+            assert!(!b.contains("active_terminal_pane_id()"), "{entry}");
+        }
+    }
+
+    /// A late reply for the same pane + query from a closed (or superseded) search session must
+    /// never overwrite the new session's matches or move its viewport.
+    #[test]
+    fn terminal_search_drops_stale_async_reply_after_close_and_reopen() {
+        use crate::TmateApp;
+        let current = TmateApp::terminal_search_reply_current;
+        // Request sent with gen 3; search closed (gen 4), reopened on the same pane (gen 5) and
+        // the same query requested again (gen 6). The gen-3 reply lands late.
+        assert!(!current((3, "pane-a", "err"), (6, Some("pane-a"), "err")));
+        assert!(current((6, "pane-a", "err"), (6, Some("pane-a"), "err")));
+        // Same generation but the binding moved or the query changed.
+        assert!(!current((6, "pane-a", "err"), (6, Some("pane-b"), "err")));
+        assert!(!current((6, "pane-a", "err"), (6, None, "err")));
+        assert!(!current((6, "pane-a", "err"), (6, Some("pane-a"), "error")));
+
+        let panes = include_str!("../app/panes.rs");
+        let reset = &panes[panes.find("pub(crate) fn reset_terminal_search(").unwrap()..];
+        assert!(
+            reset[..reset.find("\n    }\n").unwrap()]
+                .contains("self.term_search_gen = self.term_search_gen.wrapping_add(1);")
+        );
+        let refresh = &panes[panes
+            .find("pub(crate) fn refresh_terminal_search(")
+            .unwrap()..];
+        let refresh = &refresh[..refresh.find("\n    }\n").unwrap()];
+        assert!(refresh.contains("let search_gen = self.term_search_gen;"));
+        assert!(refresh.contains("Self::terminal_search_reply_current("));
+        assert!(refresh.contains("this.term_search_gen,"));
     }
 }

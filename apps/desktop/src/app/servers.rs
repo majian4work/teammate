@@ -1672,6 +1672,7 @@ impl TmateApp {
                             .is_some_and(|s| s.server_id == server_id)
                         {
                             this.selected_pane_id = None;
+                            this.reconcile_terminal_search();
                         }
                         this.banner_message = Some(msg);
                         this.refresh_async(cx);

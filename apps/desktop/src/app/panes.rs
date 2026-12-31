@@ -379,6 +379,8 @@ impl TmateApp {
             }
         }
 
+        self.reconcile_terminal_search();
+
         Self::reconcile_pending_split_with_snapshot(
             &mut self.pending_split_root,
             &mut self.pending_split_wait_pane_id,
@@ -439,6 +441,7 @@ impl TmateApp {
             self.selected_pane_id =
                 same_server_next.or_else(|| self.open_terminal_tabs.first().cloned());
         }
+        self.reconcile_terminal_search();
 
         cx.notify();
 
@@ -548,9 +551,6 @@ impl TmateApp {
         }
         self.terminal_buffers.remove(&sid);
         self.catchup.remove(&sid);
-        if self.term_search_pane_id.as_deref() == Some(sid.as_str()) {
-            self.reset_terminal_search();
-        }
 
         // Clear client-local zoom if the zoomed pane was closed or <= 1 live pane remains in the tab.
         if self.zoomed_pane_id.as_deref() == Some(sid.as_str()) {
@@ -609,6 +609,7 @@ impl TmateApp {
             });
             self.selected_pane_id = next_sid;
         }
+        self.reconcile_terminal_search();
 
         cx.notify();
 
@@ -1918,13 +1919,7 @@ impl TmateApp {
 
     fn finish_select_pane(&mut self, sid: String, group_changed: bool, cx: &mut Context<Self>) {
         self.clear_all_scrollbar_hovers(None, true, cx);
-        if self
-            .term_search_pane_id
-            .as_ref()
-            .is_some_and(|bound| *bound != sid)
-        {
-            self.reset_terminal_search();
-        }
+        self.reconcile_terminal_search();
         self.mark_pane_read(&sid);
         if group_changed {
             self.current_files_dir.clear();
@@ -2590,13 +2585,48 @@ impl TmateApp {
         )
     }
 
+    /// Pure rule: a search binding is stale once its pane stops being the active terminal pane
+    /// (selection moved, view switched) or the pane's terminal buffer is gone (closed/completed).
+    pub(crate) fn terminal_search_binding_stale(
+        bound: Option<&str>,
+        active: Option<&str>,
+        bound_alive: bool,
+    ) -> bool {
+        bound.is_some() && (Self::terminal_search_target(bound, active).is_none() || !bound_alive)
+    }
+
+    /// Single exit point for every selection change / pane removal path: drops the search binding
+    /// and matches when they no longer belong to the active pane. Cheap and I/O-free, so `render`
+    /// also runs it as a backstop for entry points that only flip `active_view`.
+    pub(crate) fn reconcile_terminal_search(&mut self) {
+        let bound = self.term_search_pane_id.as_deref();
+        let alive = bound.is_some_and(|sid| self.terminal_buffers.contains_key(sid));
+        if Self::terminal_search_binding_stale(
+            bound,
+            self.active_terminal_pane_id().as_deref(),
+            alive,
+        ) {
+            self.reset_terminal_search();
+        }
+    }
+
+    /// Pure guard for async search replies: apply only if the reply belongs to the current search
+    /// session (`term_search_gen`), the still-bound pane, and the query still in the input.
+    pub(crate) fn terminal_search_reply_current(
+        reply: (u64, &str, &str),
+        current: (u64, Option<&str>, &str),
+    ) -> bool {
+        let (reply_gen, sid, query) = reply;
+        let (cur_gen, cur_sid, cur_query) = current;
+        reply_gen == cur_gen && cur_sid == Some(sid) && query == cur_query
+    }
+
     pub(crate) fn open_terminal_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(sid) = self.active_terminal_pane_id() else {
             return;
         };
         if self.term_search_pane_id.as_deref() != Some(sid.as_str()) {
-            self.term_search_matches.clear();
-            self.term_search_active_idx = 0;
+            self.reset_terminal_search();
         }
         self.term_search_pane_id = Some(sid);
         self.term_search_input
@@ -2613,6 +2643,7 @@ impl TmateApp {
 
     /// Drop the search binding and its matches (focus is left untouched).
     pub(crate) fn reset_terminal_search(&mut self) {
+        self.term_search_gen = self.term_search_gen.wrapping_add(1);
         self.term_search_pane_id = None;
         self.term_search_matches.clear();
         self.term_search_active_idx = 0;
@@ -2620,7 +2651,10 @@ impl TmateApp {
 
     pub(crate) fn refresh_terminal_search(&mut self, cx: &mut Context<Self>) {
         let query = self.term_search_input.read(cx).value().to_string();
-        let Some(sid) = self.active_terminal_pane_id() else {
+        // Every request starts a new search generation, so only the newest reply may land.
+        self.term_search_gen = self.term_search_gen.wrapping_add(1);
+        let search_gen = self.term_search_gen;
+        let Some(sid) = self.terminal_search_pane().map(str::to_string) else {
             self.term_search_matches.clear();
             self.term_search_active_idx = 0;
             cx.notify();
@@ -2660,9 +2694,14 @@ impl TmateApp {
                     .await;
 
                 let _ = weak.update(cx, |this, cx| {
-                    if this.terminal_search_pane() != Some(sid.as_str())
-                        || this.term_search_input.read(cx).value().as_str() != query
-                    {
+                    if !Self::terminal_search_reply_current(
+                        (search_gen, sid.as_str(), query.as_str()),
+                        (
+                            this.term_search_gen,
+                            this.terminal_search_pane(),
+                            this.term_search_input.read(cx).value().as_str(),
+                        ),
+                    ) {
                         return;
                     }
                     match res {
@@ -2728,7 +2767,7 @@ impl TmateApp {
         let next = ((self.term_search_active_idx as isize + delta).rem_euclid(len)) as usize;
         self.term_search_active_idx = next;
         let target_line = self.term_search_matches[next].line;
-        if let Some(sid) = self.active_terminal_pane_id() {
+        if let Some(sid) = self.terminal_search_pane().map(str::to_string) {
             if let Some(buf) = self.terminal_buffers.get_mut(&sid) {
                 buf.scroll_virtual_to_line(target_line);
             }

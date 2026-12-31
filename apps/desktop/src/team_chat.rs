@@ -1051,6 +1051,7 @@ impl TmateApp {
         {
             self.selected_pane_id = Some(sess.id);
             self.active_view = ActiveView::Sessions;
+            self.reconcile_terminal_search();
             self.refresh_workspace_inspector(cx);
             cx.notify();
         }

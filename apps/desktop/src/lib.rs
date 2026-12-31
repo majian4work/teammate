@@ -1247,6 +1247,9 @@ pub struct TmateApp {
     pub(crate) terminal_scrollback_lines_input: Entity<InputState>,
     /// Pane the terminal search bar is bound to; it is shown only while this pane is active.
     pub(crate) term_search_pane_id: Option<String>,
+    /// Search session generation: bumped on every request and on close/rebind so stale async
+    /// replies (same pane + same query after close/reopen) can never land.
+    pub(crate) term_search_gen: u64,
     pub(crate) term_search_input: Entity<InputState>,
     pub(crate) term_search_matches: Vec<SearchMatch>,
     pub(crate) term_search_active_idx: usize,
@@ -2137,6 +2140,7 @@ impl TmateApp {
             terminal_scrollback_lines,
             terminal_scrollback_lines_input,
             term_search_pane_id: None,
+            term_search_gen: 0,
             term_search_input,
             term_search_matches: Vec::new(),
             term_search_active_idx: 0,
@@ -2414,6 +2418,7 @@ impl Render for TmateApp {
                 }
             });
         }
+        self.reconcile_terminal_search();
         self.sync_visible_panes_if_changed(cx);
         self.sync_workspace_file_watch_if_changed(cx);
         if !window.is_window_hovered()
