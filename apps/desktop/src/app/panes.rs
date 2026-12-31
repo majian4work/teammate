@@ -1539,7 +1539,9 @@ impl TmateApp {
                     DeferredLive::RestartFromZero | DeferredLive::ResumeFromZero
                 ) {
                     self.dirty_output_panes.insert(chunk.pane_id.clone());
-                    gap_panes.push(chunk.pane_id.clone());
+                    if !gap_panes.contains(&chunk.pane_id) {
+                        gap_panes.push(chunk.pane_id.clone());
+                    }
                 }
                 continue;
             }

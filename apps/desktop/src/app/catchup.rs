@@ -184,6 +184,9 @@ impl CatchupTracker {
     /// end (bytes from 0, or an empty end announcement) voids the in-flight read (issued at the
     /// old stream's offset, so its reply could be appended to the wrong screen or come back empty
     /// at an equal offset) and asks for a read from 0; the frame itself never proves the restart.
+    /// While a read from 0 is already owed, a repeated restart frame never voids it: an in-flight
+    /// read from 0 just runs once more afterwards, a pending retry timer keeps its backoff, and
+    /// only an exhausted round is resumed.
     pub(crate) fn defer_live(
         &mut self,
         pane_id: &str,
@@ -194,6 +197,19 @@ impl CatchupTracker {
         if action == LiveChunkAction::RestartFromZero
             || (action == LiveChunkAction::Apply && chunk.next_offset < local_offset)
         {
+            if let Some(p) = self.panes.get_mut(pane_id)
+                && p.from_zero
+            {
+                if p.in_flight {
+                    p.needs_rerun = true;
+                    return DeferredLive::Ignore;
+                }
+                return if p.exhausted {
+                    DeferredLive::ResumeFromZero
+                } else {
+                    DeferredLive::Ignore
+                };
+            }
             self.restart_from_zero(pane_id);
             return DeferredLive::RestartFromZero;
         }
@@ -683,5 +699,63 @@ mod tests {
         let fresh = t.begin("p").unwrap();
         assert_eq!(fresh.read_offset(500), 0);
         assert!(fresh.replaces_buffer());
+    }
+
+    /// Review probes: while a read from 0 is owed, repeated restart frames (bytes from 0 or an
+    /// empty end behind ours) never void the correct in-flight read from 0 nor cancel the
+    /// pending retry backoff; only an exhausted round is resumed.
+    #[test]
+    fn repeated_restart_frames_keep_the_owed_read_from_zero() {
+        let buffer_end = 500;
+        for restart in [chunk(10, b"0123456789"), chunk(10, b"")] {
+            let mut t = CatchupTracker::default();
+            assert_eq!(
+                t.defer_live("p", buffer_end, &restart),
+                DeferredLive::RestartFromZero
+            );
+            let read = t.begin("p").unwrap();
+            assert!(read.replaces_buffer());
+            assert_eq!(
+                t.defer_live("p", buffer_end, &restart),
+                DeferredLive::Ignore,
+                "{restart:?}"
+            );
+            // The original ticket still lands and reads once more afterwards.
+            assert_eq!(ok(&mut t, &read), CatchupReply::Apply { rerun: true });
+
+            let mut t = CatchupTracker::default();
+            t.restart_from_zero("p");
+            let read = t.begin("p").unwrap();
+            let CatchupReply::Failed {
+                retry: Some((_, timer)),
+            } = t.finish(&read, false)
+            else {
+                panic!()
+            };
+            assert_eq!(
+                t.defer_live("p", buffer_end, &restart),
+                DeferredLive::Ignore
+            );
+            assert!(t.retry_due(&timer), "the backoff timer is not cancelled");
+            let retry = t.begin("p").unwrap();
+            assert!(retry.replaces_buffer());
+
+            let mut t = CatchupTracker::default();
+            t.restart_from_zero("p");
+            loop {
+                let r = t.begin("p").unwrap();
+                match t.finish(&r, false) {
+                    CatchupReply::Failed {
+                        retry: Some((_, timer)),
+                    } => assert!(t.retry_due(&timer)),
+                    CatchupReply::Failed { retry: None } => break,
+                    other => panic!("{other:?}"),
+                }
+            }
+            assert_eq!(
+                t.defer_live("p", buffer_end, &restart),
+                DeferredLive::ResumeFromZero
+            );
+        }
     }
 }

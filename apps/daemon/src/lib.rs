@@ -856,9 +856,11 @@ impl TmatedEngine {
                     // so viewers detect the gap and run their lossless catch-up read, and
                     // hidden subscribers get the usual "output available" mark, even when the
                     // remote pane never prints again. An end behind a viewer's cached screen
-                    // (including 0, a new runner that has printed nothing yet) tells it the
-                    // stream restarted, so it re-reads from 0 instead of keeping the old screen.
-                    if engine.active_l1_subscribers.load(Ordering::SeqCst) > 0 {
+                    // tells it the stream restarted, so it re-reads from 0 instead of keeping
+                    // the old screen. An end of 0 (a new runner with no output yet) is never
+                    // announced: 0.4.0 Desktops would blank their cached screen without reading;
+                    // the runner's first bytes (from 0) restart viewers instead.
+                    if cursor > 0 && engine.active_l1_subscribers.load(Ordering::SeqCst) > 0 {
                         let _ = engine.pane_output_tx.send(TerminalChunk {
                             pane_id: pane_id.clone(),
                             next_offset: cursor,
