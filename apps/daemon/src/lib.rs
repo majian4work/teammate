@@ -637,6 +637,10 @@ impl TmatedEngine {
         engine.reattach_existing_runners().await;
         engine.ensure_pane_output_pumps();
         engine.recover_inflight_dispatches();
+        let corrected = engine.mesh.replay_stored_approval_events();
+        if corrected > 0 {
+            tracing::info!(corrected, "replayed journaled approval events");
+        }
         engine.recover_owned_approvals();
         if let Ok(initial_servers) = engine.store.list_servers()
             && initial_servers.iter().any(|s| {

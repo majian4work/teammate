@@ -199,8 +199,8 @@ impl TmateApp {
                         ));
                         this.last_evolve_plan = Some(launched.plan);
                         let pane_id = launched.pane.id.clone();
-                        let should_select = if let Some(snap) = maybe_snap {
-                            this.sync_tabs_with_snapshot(&snap);
+                        let should_select = if let Some(mut snap) = maybe_snap {
+                            this.sync_tabs_with_snapshot(&mut snap);
                             this.snapshot = snap;
                             this.snapshot.sessions.iter().any(|s| s.id == pane_id)
                         } else {
@@ -261,8 +261,8 @@ impl TmateApp {
                     Ok((msg, maybe_snap)) => {
                         this.banner_message = Some(msg);
                         this.self_evolve_pane_id = None;
-                        if let Some(snap) = maybe_snap {
-                            this.sync_tabs_with_snapshot(&snap);
+                        if let Some(mut snap) = maybe_snap {
+                            this.sync_tabs_with_snapshot(&mut snap);
                             this.snapshot = snap;
                         }
                         // Automatically focus another running Self-Improve session if one exists.
@@ -352,8 +352,8 @@ impl TmateApp {
                         ));
                         this.last_evolve_plan = Some(launched.plan);
                         let pane_id = launched.pane.id.clone();
-                        let should_select = if let Some(snap) = maybe_snap {
-                            this.sync_tabs_with_snapshot(&snap);
+                        let should_select = if let Some(mut snap) = maybe_snap {
+                            this.sync_tabs_with_snapshot(&mut snap);
                             this.snapshot = snap;
                             this.snapshot.sessions.iter().any(|s| s.id == pane_id)
                         } else {
@@ -426,8 +426,8 @@ impl TmateApp {
                 })
                 .await;
             let _ = weak.update(cx, |this, cx| {
-                if let Some(snap) = maybe_snap {
-                    this.sync_tabs_with_snapshot(&snap);
+                if let Some(mut snap) = maybe_snap {
+                    this.sync_tabs_with_snapshot(&mut snap);
                     this.snapshot = snap;
                 }
                 cx.notify();
@@ -466,8 +466,8 @@ impl TmateApp {
                             "Bot '{name}' {}",
                             if enabled { "enabled" } else { "paused" }
                         ));
-                        if let Some(snap) = maybe_snap {
-                            this.sync_tabs_with_snapshot(&snap);
+                        if let Some(mut snap) = maybe_snap {
+                            this.sync_tabs_with_snapshot(&mut snap);
                             this.snapshot = snap;
                         }
                     }
@@ -493,8 +493,8 @@ impl TmateApp {
                 })
                 .await;
             let _ = weak.update(cx, |this, cx| {
-                if let Some(snap) = maybe_snap {
-                    this.sync_tabs_with_snapshot(&snap);
+                if let Some(mut snap) = maybe_snap {
+                    this.sync_tabs_with_snapshot(&mut snap);
                     this.snapshot = snap;
                 }
                 cx.notify();
@@ -524,8 +524,8 @@ impl TmateApp {
                 if let Ok((run, maybe_snap)) = res {
                     this.banner_message =
                         Some(format!("Bot run {:?}: {}", run.status, run.summary));
-                    if let Some(snap) = maybe_snap {
-                        this.sync_tabs_with_snapshot(&snap);
+                    if let Some(mut snap) = maybe_snap {
+                        this.sync_tabs_with_snapshot(&mut snap);
                         this.snapshot = snap;
                     }
                     cx.notify();
@@ -578,8 +578,8 @@ impl TmateApp {
                         this.pane_needs_you
                             .decided
                             .insert(item.id.clone(), item.version);
-                        if let Some(snap) = maybe_snap {
-                            this.sync_tabs_with_snapshot(&snap);
+                        if let Some(mut snap) = maybe_snap {
+                            this.sync_tabs_with_snapshot(&mut snap);
                             this.snapshot = snap;
                         }
                     }

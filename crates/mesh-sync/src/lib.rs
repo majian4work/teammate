@@ -2762,6 +2762,42 @@ impl MeshSyncEngine {
         }
     }
 
+    /// Merge one replicated approval event into the local card. Protection follows the local
+    /// copy: an owner-routed card is decided and updated only by its owner (never by an N-1
+    /// peer's local fallback), and its routing can never be reassigned. Returns whether the
+    /// local card changed.
+    fn materialize_approval_event(&self, ev: &CausalEvent) -> bool {
+        let Ok(apr) = serde_json::from_str::<ApprovalItem>(&ev.payload_json) else {
+            return false;
+        };
+        // Resolve the origin alias before the merge holds the store lock.
+        let origin_alias = (ev.origin_node_id != self.local_node_id)
+            .then(|| self.resolve_origin_server_id(&ev.origin_node_id))
+            .flatten();
+        self.store
+            .merge_replicated_approval(&apr, |sid| {
+                self.is_origin_owner_given_alias(&ev.origin_node_id, origin_alias.as_deref(), sid)
+            })
+            .ok()
+            .flatten()
+            .is_some()
+    }
+
+    /// Idempotently re-merge every stored approval event from other nodes, oldest first. An
+    /// older build may have journaled an owner's event without materializing it (or kept a
+    /// wrong local copy); since a journaled event is never applied again, this run at startup
+    /// lets the current merge rules correct such cards. Returns how many cards changed.
+    pub fn replay_stored_approval_events(&self) -> usize {
+        let Ok(events) = self.store.list_causal_events_of_type_after("approval", 0) else {
+            return 0;
+        };
+        events
+            .iter()
+            .filter(|(_, ev)| ev.origin_node_id != self.local_node_id)
+            .filter(|(_, ev)| self.materialize_approval_event(ev))
+            .count()
+    }
+
     pub fn apply_causal_batch(&self, events: &[CausalEvent]) -> Result<usize, MeshSyncError> {
         let mut applied = 0usize;
         // Apply `"server_tombstone"` first, then `"server"` events so removals and remote
@@ -2979,22 +3015,7 @@ impl MeshSyncEngine {
                         }
                     }
                     "approval" => {
-                        if let Ok(apr) = serde_json::from_str::<ApprovalItem>(&ev.payload_json) {
-                            // Protection follows the local copy: an owner-routed card is
-                            // decided and updated only by its owner (never by an N-1 peer's
-                            // local fallback), and its routing can never be reassigned.
-                            // Resolve the origin alias before the merge holds the store lock.
-                            let origin_alias = (ev.origin_node_id != self.local_node_id)
-                                .then(|| self.resolve_origin_server_id(&ev.origin_node_id))
-                                .flatten();
-                            let _ = self.store.merge_replicated_approval(&apr, |sid| {
-                                self.is_origin_owner_given_alias(
-                                    &ev.origin_node_id,
-                                    origin_alias.as_deref(),
-                                    sid,
-                                )
-                            });
-                        }
+                        self.materialize_approval_event(ev);
                     }
                     "team" => {
                         if let Ok(team) =
@@ -4757,6 +4778,74 @@ mod tests {
             store.get_approval("apr-tmsg-q2").unwrap().unwrap().status,
             ApprovalStatus::Pending
         );
+    }
+
+    #[test]
+    fn startup_replay_corrects_journaled_but_unmaterialized_owner_approvals() {
+        use tmate_domain::ApprovalStatus;
+        let store = Store::open_in_memory().unwrap();
+        let id = NodeIdentity::generate_ephemeral().unwrap();
+        let engine =
+            MeshSyncEngine::new(id, "local".into(), "0.4.0".into(), store.clone()).unwrap();
+        let owner = "node-peer-a";
+        let ev = |seq: u64, item: &ApprovalItem| CausalEvent {
+            origin_node_id: owner.into(),
+            origin_seq: seq,
+            hlc: tmate_domain::HlcTimestamp::now(owner),
+            entity_type: "approval".into(),
+            entity_id: item.id.clone(),
+            payload_json: serde_json::to_string(item).unwrap(),
+            extra: Default::default(),
+        };
+        // An older build decided its copy locally (wrong v2) and journaled the owner's real v2
+        // without materializing it; a journaled event is never applied again by sync.
+        let gate = ApprovalItem {
+            id: "apr-tmsg-q1".into(),
+            server_id: owner.into(),
+            kind: tmate_domain::APPROVAL_KIND_TEAM_DECISION.into(),
+            pane_id: Some("pane-asker".into()),
+            status: ApprovalStatus::Approved,
+            version: 2,
+            ..Default::default()
+        };
+        store.upsert_approval(&gate).unwrap();
+        let owner_gate = ApprovalItem {
+            status: ApprovalStatus::Rejected,
+            ..gate.clone()
+        };
+        // A legacy unrouted Bot copy whose owner later stamped itself as executor.
+        let bot = ApprovalItem {
+            id: "apr-bot".into(),
+            server_id: "local".into(),
+            kind: "bot_push_gate".into(),
+            bot_run_id: Some("run-1".into()),
+            ..Default::default()
+        };
+        store.upsert_approval(&bot).unwrap();
+        let owner_bot = ApprovalItem {
+            executor_node_id: Some(owner.into()),
+            status: ApprovalStatus::Approved,
+            version: 2,
+            ..bot.clone()
+        };
+        for e in [ev(1, &owner_gate), ev(2, &owner_bot)] {
+            assert!(store.apply_remote_causal_event(&e).unwrap());
+        }
+        engine.apply_causal_batch(&[ev(1, &owner_gate)]).unwrap();
+        assert_eq!(
+            store.get_approval("apr-tmsg-q1").unwrap().unwrap().status,
+            ApprovalStatus::Approved,
+            "an already-journaled event is not re-applied by sync"
+        );
+
+        assert_eq!(engine.replay_stored_approval_events(), 2);
+        assert_eq!(
+            store.get_approval("apr-tmsg-q1").unwrap().unwrap().status,
+            ApprovalStatus::Rejected
+        );
+        let bot_now = store.get_approval("apr-bot").unwrap().unwrap();
+        assert!(bot_now.is_owner_routed() && bot_now.status == ApprovalStatus::Approved);
+        assert_eq!(engine.replay_stored_approval_events(), 0, "idempotent");
     }
 
     #[test]

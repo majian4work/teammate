@@ -1533,6 +1533,10 @@ pub struct ApprovalItem {
     /// timeout is never reported as a user's rejection (and vice versa) after a restart.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub expired: bool,
+    /// Node ID of the `tmated` that holds a Bot card's `BotRun` and decides the card there.
+    /// Absent on older Bot cards, which keep local CAS.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executor_node_id: Option<String>,
     #[serde(flatten, default, skip_serializing_if = "serde_json::Map::is_empty")]
     pub extra: serde_json::Map<String, serde_json::Value>,
 }
@@ -1549,11 +1553,21 @@ impl ApprovalItem {
         self.kind == APPROVAL_KIND_TEAM_DECISION
     }
 
-    /// A live interactive card whose waiter lives only on its owner `tmated` (`server_id` is the
-    /// owner's node ID): it is decided and replicated exclusively by that owner. Bot cards keep
-    /// their local CAS.
+    /// A live interactive card whose waiter lives only on its owner `tmated` (see
+    /// [`Self::routing_owner`]): it is decided and replicated exclusively by that owner.
     pub fn is_owner_routed(&self) -> bool {
-        self.is_team_gate() || self.is_owned_bot_gate()
+        self.routing_owner().is_some()
+    }
+
+    /// The server (team gate) or node (Bot gate) that exclusively decides this card, if any.
+    pub fn routing_owner(&self) -> Option<&str> {
+        if self.is_team_gate() {
+            Some(&self.server_id)
+        } else if self.is_owned_bot_gate() {
+            self.executor_node_id.as_deref()
+        } else {
+            None
+        }
     }
 
     /// A Team decision / chain gate whose waiter lives on the owner named in `server_id`.
@@ -1562,10 +1576,14 @@ impl ApprovalItem {
             && (self.kind == APPROVAL_KIND_TEAM_DECISION || self.kind == APPROVAL_KIND_TEAM_CHAIN)
     }
 
-    /// A Bot push gate stamped with the node ID of the `tmated` that holds its `BotRun`, so it
-    /// is decided there. Older cards carry a server alias (e.g. `local`) and keep local CAS.
+    /// A Bot push gate stamped with the node ID of the `tmated` that holds its `BotRun`
+    /// (`executor_node_id`), so it is decided there. Older Bot cards keep local CAS.
     pub fn is_owned_bot_gate(&self) -> bool {
-        self.bot_run_id.is_some() && self.server_id.starts_with("node-")
+        self.bot_run_id.is_some()
+            && self
+                .executor_node_id
+                .as_deref()
+                .is_some_and(|n| !n.is_empty())
     }
 
     /// The fields that identify where a card belongs and who decides it; a replicated update
@@ -1574,6 +1592,15 @@ impl ApprovalItem {
         self.kind == other.kind
             && self.pane_id == other.pane_id
             && self.server_id == other.server_id
+            && self.bot_run_id == other.bot_run_id
+            && self.executor_node_id == other.executor_node_id
+    }
+
+    /// Same card identity except for who decides it: an owner may adopt a legacy unrouted
+    /// copy of its own card (e.g. one stored before routing existed).
+    fn same_identity(&self, other: &ApprovalItem) -> bool {
+        self.kind == other.kind
+            && self.pane_id == other.pane_id
             && self.bot_run_id == other.bot_run_id
     }
 }
@@ -1584,23 +1611,30 @@ impl ApprovalItem {
 /// Protection follows the **local** copy: once a card is owner-routed, only its owner may
 /// update it, its routing fields are immutable, and it can never be downgraded. The owner's
 /// copy also replaces a same-version local one (e.g. an N-1 viewer's offline CAS) but never
-/// rolls back to a lower version. Unknown `extra` fields of the local copy are kept.
+/// rolls back to a lower version. A local unrouted copy is upgraded to routed only by the
+/// routed copy's own owner and only for the same card identity. Unknown `extra` fields of the
+/// local copy are kept.
 pub fn merge_replicated_approval(
     existing: Option<&ApprovalItem>,
     incoming: &ApprovalItem,
     from_owner: impl Fn(&str) -> bool,
 ) -> Option<ApprovalItem> {
     let Some(cur) = existing else {
-        return (!incoming.is_owner_routed() || from_owner(&incoming.server_id))
+        return incoming
+            .routing_owner()
+            .is_none_or(&from_owner)
             .then(|| incoming.clone());
     };
-    let newer = if cur.is_owner_routed() {
-        if !from_owner(&cur.server_id) || !cur.same_routing(incoming) {
+    let newer = if let Some(owner) = cur.routing_owner() {
+        if !from_owner(owner) || !cur.same_routing(incoming) {
             return None;
         }
         incoming.version >= cur.version
-    } else if incoming.is_owner_routed() {
-        return None;
+    } else if let Some(owner) = incoming.routing_owner() {
+        if !from_owner(owner) || !cur.same_identity(incoming) {
+            return None;
+        }
+        incoming.version >= cur.version
     } else {
         incoming.version > cur.version
     };
@@ -1624,6 +1658,7 @@ impl Default for ApprovalItem {
             version: 1,
             created_at: Utc::now(),
             expired: false,
+            executor_node_id: None,
             extra: serde_json::Map::new(),
         }
     }

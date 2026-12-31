@@ -1678,6 +1678,26 @@ impl Store {
         approved: bool,
         expected_version: u64,
     ) -> Result<ApprovalResolution, StorageError> {
+        self.resolve_approval_and_record_with_run(
+            origin_node_id,
+            id,
+            approved,
+            expected_version,
+            |_| {},
+        )
+    }
+
+    /// [`Self::resolve_approval_and_record`] that also applies `update_run` to the card's local
+    /// `BotRun` (when present) in the **same** transaction, so a decided Bot card never leaves
+    /// its run stuck. `update_run` runs under the store lock and must not call back into it.
+    pub fn resolve_approval_and_record_with_run(
+        &self,
+        origin_node_id: &str,
+        id: &str,
+        approved: bool,
+        expected_version: u64,
+        update_run: impl FnOnce(&mut BotRun),
+    ) -> Result<ApprovalResolution, StorageError> {
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction()?;
         let Some(mut item) = Self::get_approval_locked(&tx, id)? else {
@@ -1709,6 +1729,23 @@ impl Store {
         item.version += 1;
         let json = Self::write_approval_locked(&tx, &item)?;
         Self::append_local_causal_event_locked(&tx, origin_node_id, "approval", id, &json)?;
+        if let Some(run_id) = item.bot_run_id.as_deref() {
+            let raw: Option<String> = tx
+                .query_row(
+                    "SELECT payload_json FROM bot_runs WHERE id = ?1",
+                    params![run_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(raw) = raw {
+                let mut run: BotRun = serde_json::from_str(&raw)?;
+                update_run(&mut run);
+                tx.execute(
+                    "UPDATE bot_runs SET payload_json = ?1 WHERE id = ?2",
+                    params![serde_json::to_string(&run)?, run_id],
+                )?;
+            }
+        }
         tx.commit()?;
         Ok(ApprovalResolution::Resolved(item))
     }
@@ -2905,7 +2942,8 @@ mod tests {
                     .is_none()
             );
         }
-        // Legacy unprotected cards keep strictly-newer merges and cannot be escalated.
+        // Legacy unprotected cards keep strictly-newer merges; only the routed copy's own
+        // owner may adopt one, and never with a different identity.
         let bot = ApprovalItem {
             id: "apr-bot".into(),
             server_id: "local".into(),
@@ -2926,13 +2964,38 @@ mod tests {
                 .is_none()
         );
         let escalated = ApprovalItem {
-            server_id: "node-a".into(),
+            executor_node_id: Some("node-a".into()),
             version: 2,
+            ..bot.clone()
+        };
+        let other_identity = ApprovalItem {
+            bot_run_id: Some("run-2".into()),
+            ..escalated.clone()
+        };
+        for (candidate, from_owner) in [
+            (&escalated, nobody as fn(&str) -> bool),
+            (&other_identity, |sid: &str| sid == "node-a"),
+        ] {
+            assert!(
+                store
+                    .merge_replicated_approval(candidate, from_owner)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        let adopted = store
+            .merge_replicated_approval(&escalated, owner)
+            .unwrap()
+            .unwrap();
+        assert!(adopted.is_owner_routed());
+        // Once routed, the old unrouted shape can never come back, even from the owner.
+        let downgraded = ApprovalItem {
+            version: 3,
             ..bot.clone()
         };
         assert!(
             store
-                .merge_replicated_approval(&escalated, owner)
+                .merge_replicated_approval(&downgraded, owner)
                 .unwrap()
                 .is_none()
         );

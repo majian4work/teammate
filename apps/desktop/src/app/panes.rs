@@ -327,7 +327,9 @@ impl TmateApp {
         .detach();
     }
 
-    pub(crate) fn sync_tabs_with_snapshot(&mut self, snap: &WorkbenchSnapshot) {
+    pub(crate) fn sync_tabs_with_snapshot(&mut self, snap: &mut WorkbenchSnapshot) {
+        self.pane_needs_you
+            .guard_approvals(&self.snapshot.approvals, snap);
         self.pane_needs_you.prune(&snap.approvals);
         // Incompatible / Foreign servers are surfaced inline on their server cards
         // rather than auto-opening a modal dialog over the current view.
@@ -1483,14 +1485,14 @@ impl TmateApp {
 
     /// Apply a freshly fetched `WorkbenchSnapshot` and react to authoritative Lead/root changes
     /// on the currently active workspace (keeping Files/Changes inspector & file watcher in sync).
-    pub(crate) fn apply_snapshot(&mut self, snap: WorkbenchSnapshot, cx: &mut Context<Self>) {
+    pub(crate) fn apply_snapshot(&mut self, mut snap: WorkbenchSnapshot, cx: &mut Context<Self>) {
         let active_gid = self.active_pane_group_id();
         let root_or_lead_changed = active_gid.as_deref().is_some_and(|gid| {
             let prev = self.snapshot.workspaces.iter().find(|w| w.id == gid);
             let next = snap.workspaces.iter().find(|w| w.id == gid);
             Self::workspace_root_or_lead_changed(prev, next)
         });
-        self.sync_tabs_with_snapshot(&snap);
+        self.sync_tabs_with_snapshot(&mut snap);
         let prev = std::mem::replace(&mut self.snapshot, snap);
         let next = std::mem::take(&mut self.snapshot.sessions);
         self.reset_replaced_runner_buffers(&prev.sessions, &next, cx);

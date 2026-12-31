@@ -128,6 +128,7 @@ pub fn build_approval_for_bot_run(rule: &BotRule, run: &BotRun) -> Option<Approv
         version: 1,
         created_at: Utc::now(),
         expired: false,
+        executor_node_id: None,
         extra: Default::default(),
     })
 }

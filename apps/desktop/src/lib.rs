@@ -1081,6 +1081,8 @@ pub struct WorkbenchSnapshot {
     pub bot_rules: Vec<BotRule>,
     pub bot_runs: Vec<BotRun>,
     pub approvals: Vec<ApprovalItem>,
+    /// When `approvals` was fetched (`0` = never); guards against out-of-order replies.
+    pub approvals_gen: u64,
     pub audit_log: Vec<AuditEntry>,
     pub incompatible: tmate_protocol::IncompatibleEntitiesReport,
     pub last_error: Option<String>,
@@ -2301,9 +2303,9 @@ impl TmateApp {
         // before first paint so switching to Workspaces or Teams never flashes an empty panel.
         let core_client = Arc::clone(&app.client);
         match app.runtime.block_on(fetch_core_snapshot(core_client)) {
-            Ok(snap) => {
+            Ok(mut snap) => {
                 app.local_protocol_mismatch = None;
-                app.sync_tabs_with_snapshot(&snap);
+                app.sync_tabs_with_snapshot(&mut snap);
                 if let Some(lines) = snap
                     .status
                     .as_ref()
@@ -2530,6 +2532,7 @@ async fn fetch_snapshot(
     let (bot_rules, bot_runs) = client.list_bots().await.unwrap_or_default();
     // A failed fetch fails the refresh instead of faking "no approvals": an empty list would
     // hide live in-pane cards and drop their decided-version floors.
+    let approvals_gen = crate::views::pane_needs_you::next_approval_fetch_gen();
     let approvals = client.list_approvals().await?;
     let audit_log = client.list_audit_log(60).await.unwrap_or_default();
     let incompatible = client
@@ -2548,6 +2551,7 @@ async fn fetch_snapshot(
         bot_rules,
         bot_runs,
         approvals,
+        approvals_gen,
         audit_log,
         incompatible,
         last_error: None,
@@ -3209,6 +3213,7 @@ mod tests {
             bot_rules: Vec::new(),
             bot_runs: Vec::new(),
             approvals: Vec::new(),
+            approvals_gen: 0,
             audit_log: Vec::new(),
             incompatible: Default::default(),
             last_error: None,

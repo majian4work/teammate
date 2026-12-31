@@ -1241,7 +1241,10 @@ async fn bot_approval_from_another_node_updates_the_run_where_it_executes() {
     })
     .await;
     let card = bot_card(client_a.list_approvals().await.unwrap()).unwrap();
-    assert_eq!(card.server_id, engine_b.node_id);
+    assert_eq!(
+        card.executor_node_id.as_deref(),
+        Some(engine_b.node_id.as_str())
+    );
 
     let resolved = client_a
         .resolve_approval(card.id.clone(), true, card.version)

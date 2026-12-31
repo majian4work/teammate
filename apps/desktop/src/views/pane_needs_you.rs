@@ -23,6 +23,15 @@ pub(crate) struct PaneNeedsYouState {
     /// Version a card reached after this client decided it: an older snapshot that still holds
     /// the card as pending must never revive it.
     pub(crate) decided: HashMap<String, u64>,
+    /// Generation of the newest approval list applied (see [`next_approval_fetch_gen`]).
+    pub(crate) approval_fetch_gen: u64,
+}
+
+static APPROVAL_FETCH_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Stamp an approval list fetch at the moment it is issued; later fetches get higher numbers.
+pub(crate) fn next_approval_fetch_gen() -> u64 {
+    APPROVAL_FETCH_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
 }
 
 impl PaneNeedsYouState {
@@ -30,6 +39,21 @@ impl PaneNeedsYouState {
         self.decided
             .get(&item.id)
             .is_some_and(|v| item.version < *v)
+    }
+
+    /// Keep the newest approval list across out-of-order snapshot replies: a snapshot whose
+    /// approval fetch was issued before the one already applied keeps the current list.
+    pub(crate) fn guard_approvals(
+        &mut self,
+        current: &[ApprovalItem],
+        snap: &mut crate::WorkbenchSnapshot,
+    ) {
+        if snap.approvals_gen < self.approval_fetch_gen {
+            snap.approvals = current.to_vec();
+            snap.approvals_gen = self.approval_fetch_gen;
+        } else {
+            self.approval_fetch_gen = snap.approvals_gen;
+        }
     }
 
     /// Drop state of cards that were decided, expired, or removed (e.g. remotely).
@@ -375,7 +399,8 @@ impl TmateApp {
 mod tests {
     use super::{
         ApprovalPlacement, JumpFocus, PaneNeedsYouState, approval_event_wants_banner,
-        approval_placement, attention_jump_focus, decision_question_text, pane_needs_you_items,
+        approval_placement, attention_jump_focus, decision_question_text, next_approval_fetch_gen,
+        pane_needs_you_items,
     };
     use tmate_domain::{ApprovalItem, ApprovalStatus, PaneRecord, PaneStatus};
 
@@ -433,6 +458,42 @@ mod tests {
         for c in [&chain, &bot] {
             assert_eq!(place(c, &panes), ApprovalPlacement::Global, "{}", c.id);
         }
+    }
+
+    #[test]
+    fn out_of_order_snapshot_never_rolls_back_the_approval_list() {
+        let panes = [pane("pane-a", PaneStatus::Running)];
+        let pending = card("apr-1", Some("pane-a"), ApprovalStatus::Pending);
+        let mut state = PaneNeedsYouState::default();
+        state.decided.insert("apr-1".into(), 2);
+        let (older, newer) = (next_approval_fetch_gen(), next_approval_fetch_gen());
+        // The newer reply (card already removed) lands first and releases the floor.
+        let mut fresh = crate::WorkbenchSnapshot {
+            approvals_gen: newer,
+            ..Default::default()
+        };
+        state.guard_approvals(&[], &mut fresh);
+        state.prune(&fresh.approvals);
+        assert!(state.decided.is_empty());
+        // The slower reply issued earlier still holds the pending card: it must not revive it.
+        let mut stale = crate::WorkbenchSnapshot {
+            approvals: vec![pending.clone()],
+            approvals_gen: older,
+            ..Default::default()
+        };
+        state.guard_approvals(&fresh.approvals, &mut stale);
+        assert!(stale.approvals.is_empty());
+        assert_eq!(stale.approvals_gen, newer);
+        assert!(pane_needs_you_items(&stale.approvals, &panes, &state, "pane-a").is_empty());
+        // A later fetch is applied as usual.
+        let mut later = crate::WorkbenchSnapshot {
+            approvals: vec![pending],
+            approvals_gen: next_approval_fetch_gen(),
+            ..Default::default()
+        };
+        state.guard_approvals(&stale.approvals, &mut later);
+        assert_eq!(later.approvals.len(), 1);
+        assert_eq!(state.approval_fetch_gen, later.approvals_gen);
     }
 
     #[test]

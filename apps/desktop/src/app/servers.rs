@@ -936,8 +936,8 @@ impl TmateApp {
                         this.add_srv_verify_state = AddServerVerifyState::Idle;
                         this.add_srv_ssh_cmd_input
                             .update(cx, |s, cx| s.set_value("", window, cx));
-                        if let Some(snap) = maybe_snap {
-                            this.sync_tabs_with_snapshot(&snap);
+                        if let Some(mut snap) = maybe_snap {
+                            this.sync_tabs_with_snapshot(&mut snap);
                             this.snapshot = snap;
                         }
                         this.active_modal = None;
@@ -1532,8 +1532,8 @@ impl TmateApp {
             let _ = this.update(cx, |this, cx| {
                 match result {
                     Ok(Ok((detail, snap))) => {
-                        if let Some(snap) = snap {
-                            this.sync_tabs_with_snapshot(&snap);
+                        if let Some(mut snap) = snap {
+                            this.sync_tabs_with_snapshot(&mut snap);
                             this.snapshot = snap;
                         }
                         this.node_update_status
@@ -1586,8 +1586,8 @@ impl TmateApp {
             cx.update(|cx| {
                 let _ = this.update(cx, |this, cx| {
                     match result {
-                        Ok(Ok((st, snap))) => {
-                            this.sync_tabs_with_snapshot(&snap);
+                        Ok(Ok((st, mut snap))) => {
+                            this.sync_tabs_with_snapshot(&mut snap);
                             this.snapshot = snap;
                             this.banner_message = Some(format!(
                                 "Local tmated restarted (v{}, pid {})",
@@ -1634,8 +1634,8 @@ impl TmateApp {
                             rep.events_pulled,
                             rep.events_pushed
                         ));
-                        if let Some(snap) = maybe_snap {
-                            this.sync_tabs_with_snapshot(&snap);
+                        if let Some(mut snap) = maybe_snap {
+                            this.sync_tabs_with_snapshot(&mut snap);
                             this.snapshot = snap;
                         }
                     }
@@ -1755,8 +1755,8 @@ impl TmateApp {
                             .update(cx, |s, cx| s.set_value("", window, cx));
                         this.banner_message = Some(msg);
                         this.active_modal = None;
-                        if let Some(snap) = maybe_snap {
-                            this.sync_tabs_with_snapshot(&snap);
+                        if let Some(mut snap) = maybe_snap {
+                            this.sync_tabs_with_snapshot(&mut snap);
                             this.snapshot = snap;
                         }
                     }

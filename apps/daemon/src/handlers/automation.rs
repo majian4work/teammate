@@ -63,8 +63,8 @@ impl TmatedEngine {
             Err(e) => return err_resp("storage", e),
         };
         let remote_owner = card
-            .filter(|c| c.is_owner_routed() && !self.is_local_server_id(&c.server_id))
-            .map(|c| c.server_id);
+            .and_then(|c| c.routing_owner().map(str::to_string))
+            .filter(|owner| !self.is_local_server_id(owner));
         let Some(owner) = remote_owner else {
             return self.handle_resolve_approval(approval_id, approved, expected_version);
         };
@@ -140,11 +140,24 @@ impl TmatedEngine {
         approved: bool,
         expected_version: u64,
     ) -> ClientResponse {
-        let item = match self.store.resolve_approval_and_record(
+        let item = match self.store.resolve_approval_and_record_with_run(
             &self.node_id,
             &approval_id,
             approved,
             expected_version,
+            |run| {
+                run.status = if approved {
+                    BotRunStatus::Succeeded
+                } else {
+                    BotRunStatus::Failed
+                };
+                run.summary = format!(
+                    "{} — {} by user",
+                    run.summary,
+                    if approved { "Approved" } else { "Rejected" }
+                );
+                run.finished_at = Some(Utc::now());
+            },
         ) {
             Ok(tmate_storage::ApprovalResolution::Resolved(item)) => item,
             // The same decision already won (e.g. a retry after a lost reply): report it as is.
@@ -156,22 +169,6 @@ impl TmatedEngine {
             }
             Err(e) => return err_resp("conflict", e),
         };
-        if let Some(run_id) = item.bot_run_id.as_deref()
-            && let Ok(Some(mut run)) = self.store.get_bot_run(run_id)
-        {
-            run.status = if approved {
-                BotRunStatus::Succeeded
-            } else {
-                BotRunStatus::Failed
-            };
-            run.summary = format!(
-                "{} — {} by user",
-                run.summary,
-                if approved { "Approved" } else { "Rejected" }
-            );
-            run.finished_at = Some(Utc::now());
-            let _ = self.store.update_bot_run(&run);
-        }
         if let Some(tx) = self
             .pending_approval_waiters
             .lock()
@@ -465,7 +462,7 @@ impl TmatedEngine {
         // The card is decided where the run lives: stamping this node's ID routes a decision
         // made on any other node back here, where the run is updated.
         if let Some(apr) = build_approval_for_bot_run(rule, run).map(|mut apr| {
-            apr.server_id = self.node_id.clone();
+            apr.executor_node_id = Some(self.node_id.clone());
             apr
         }) && self
             .store

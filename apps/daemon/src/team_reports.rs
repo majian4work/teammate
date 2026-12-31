@@ -439,8 +439,9 @@ impl TmatedEngine {
         });
     }
 
-    /// Record the answer to the asking pane, retrying storage failures. The answer keeps one
-    /// stable ID derived from the question so retries and restarts never duplicate it.
+    /// Record the answer to the asking pane, retrying storage failures (backoff capped at
+    /// `RETRY_MAX`) until it lands or the daemon shuts down; restart recovery redelivers it.
+    /// The answer keeps one stable ID derived from the question so retries never duplicate it.
     pub(crate) async fn deliver_team_decision_answer(
         &self,
         team_id: &str,
@@ -448,9 +449,31 @@ impl TmatedEngine {
         asker_pane: Option<String>,
         answer: Result<bool, String>,
     ) {
+        self.deliver_team_decision_answer_with_backoff(
+            team_id,
+            question_id,
+            asker_pane,
+            answer,
+            RETRY_BASE,
+            RETRY_MAX,
+        )
+        .await;
+    }
+
+    /// Returns the attempt that succeeded, or `None` when the daemon shut down first.
+    async fn deliver_team_decision_answer_with_backoff(
+        &self,
+        team_id: &str,
+        question_id: &str,
+        asker_pane: Option<String>,
+        answer: Result<bool, String>,
+        base: Duration,
+        max: Duration,
+    ) -> Option<u64> {
         let answer_id = decision_answer_id(question_id);
-        let mut delay = RETRY_BASE;
-        for attempt in 1..=20u32 {
+        let mut delay = base;
+        let mut shutdown = self.subscribe_shutdown();
+        for attempt in 1u64.. {
             match self.record_team_decision_answer(
                 team_id,
                 question_id,
@@ -458,7 +481,7 @@ impl TmatedEngine {
                 asker_pane.clone(),
                 &answer,
             ) {
-                Ok(()) => return,
+                Ok(()) => return Some(attempt),
                 Err(e) => tracing::warn!(
                     error = %e,
                     question = %question_id,
@@ -466,10 +489,16 @@ impl TmatedEngine {
                     "recording team decision answer failed; retrying"
                 ),
             }
-            tokio::time::sleep(delay).await;
-            delay = (delay * 2).min(RETRY_MAX);
+            if *shutdown.borrow() {
+                return None;
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(delay) => {}
+                _ = shutdown.changed() => return None,
+            }
+            delay = (delay * 2).min(max);
         }
-        tracing::error!(question = %question_id, "gave up recording team decision answer");
+        None
     }
 
     /// After a restart no waiter survives: re-arm every decision card this node owns for its
@@ -2117,7 +2146,8 @@ mod tests {
         // A card stamped by another node is never decided here, so its run is not orphaned.
         let remote = tmate_domain::ApprovalItem {
             id: "apr-bot-remote".into(),
-            server_id: "node-peer-a".into(),
+            server_id: "local".into(),
+            executor_node_id: Some("node-peer-a".into()),
             kind: "bot_push_gate".into(),
             bot_run_id: Some("run-remote".into()),
             ..Default::default()
@@ -2154,7 +2184,11 @@ mod tests {
             .into_iter()
             .find(|a| a.bot_run_id.as_deref() == Some(run.id.as_str()))
             .unwrap();
-        assert_eq!(card.server_id, engine.node_id);
+        assert_eq!(card.server_id, "local", "server_id stays the rule's target");
+        assert_eq!(
+            card.executor_node_id.as_deref(),
+            Some(engine.node_id.as_str())
+        );
         assert!(card.is_owner_routed() && !card.is_team_gate());
         // A forwarded request (from the node where the user clicked) is decided here.
         let resp = engine
@@ -2165,22 +2199,28 @@ mod tests {
             engine.store.get_bot_run(&run.id).unwrap().unwrap().status,
             tmate_domain::BotRunStatus::Succeeded
         );
-        // A legacy card carrying a server alias keeps its local CAS.
-        let legacy = tmate_domain::ApprovalItem {
-            id: "apr-bot-legacy".into(),
-            server_id: "local".into(),
-            kind: "bot_push_gate".into(),
-            bot_run_id: Some("run-1".into()),
-            ..Default::default()
-        };
-        engine
-            .store
-            .insert_approval_and_record(&engine.node_id, &legacy)
-            .unwrap();
-        let resp = engine
-            .handle_resolve_approval_routed(legacy.id.clone(), true, 1, false)
-            .await;
-        assert!(matches!(resp, ClientResponse::Approval(_)), "{resp:?}");
+        // Legacy cards without an executor keep their local CAS, even when the rule's target
+        // happens to be a peer's node ID.
+        for (id, server_id) in [("apr-bot-legacy", "local"), ("apr-bot-node", "node-peer-a")] {
+            let legacy = tmate_domain::ApprovalItem {
+                id: id.into(),
+                server_id: server_id.into(),
+                kind: "bot_push_gate".into(),
+                bot_run_id: Some("run-1".into()),
+                ..Default::default()
+            };
+            engine
+                .store
+                .insert_approval_and_record(&engine.node_id, &legacy)
+                .unwrap();
+            let resp = engine
+                .handle_resolve_approval_routed(legacy.id.clone(), true, 1, false)
+                .await;
+            assert!(
+                matches!(resp, ClientResponse::Approval(_)),
+                "{id}: {resp:?}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -2213,6 +2253,71 @@ mod tests {
             "a question without its card must never be committed"
         );
         assert!(engine.pending_approval_waiters.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn bot_decision_and_its_run_commit_together_or_not_at_all() {
+        let (dir, engine, _) = fault_fixture().await;
+        let rule = tmate_domain::BotRule {
+            id: "bot-atomic".into(),
+            name: "atomic".into(),
+            target_server_id: "local".into(),
+            require_approval_before_push: true,
+            ..Default::default()
+        };
+        let run = crate::evaluate_bot_rule(
+            &rule,
+            &engine.node_id,
+            "manual-atomic",
+            &std::env::temp_dir(),
+            true,
+        )
+        .unwrap();
+        assert!(engine.record_bot_run_and_approval(&rule, &run));
+        let card = engine
+            .store
+            .list_approvals()
+            .unwrap()
+            .into_iter()
+            .find(|a| a.bot_run_id.as_deref() == Some(run.id.as_str()))
+            .unwrap();
+        let events_before = engine
+            .store
+            .list_causal_events_of_type_after("approval", 0)
+            .unwrap()
+            .len();
+        let db = sqlite(&dir);
+        db.execute_batch(
+            "CREATE TRIGGER fail_bot_runs BEFORE UPDATE ON bot_runs
+             BEGIN SELECT RAISE(ABORT, 'injected'); END;",
+        )
+        .unwrap();
+        let resp = engine
+            .handle_resolve_approval_routed(card.id.clone(), true, 1, false)
+            .await;
+        assert!(matches!(resp, ClientResponse::Error { .. }), "{resp:?}");
+        assert_eq!(
+            engine.store.get_approval(&card.id).unwrap().unwrap().status,
+            ApprovalStatus::Pending,
+            "a card is never decided while its run stays stuck"
+        );
+        assert_eq!(
+            engine
+                .store
+                .list_causal_events_of_type_after("approval", 0)
+                .unwrap()
+                .len(),
+            events_before
+        );
+        db.execute_batch("DROP TRIGGER fail_bot_runs").unwrap();
+        let resp = engine
+            .handle_resolve_approval_routed(card.id.clone(), true, 1, false)
+            .await;
+        assert!(matches!(resp, ClientResponse::Approval(_)), "{resp:?}");
+        assert_eq!(
+            engine.store.get_bot_run(&run.id).unwrap().unwrap().status,
+            tmate_domain::BotRunStatus::Succeeded
+        );
     }
 
     #[tokio::test]
@@ -2309,6 +2414,15 @@ mod tests {
             decided.expired = expired;
             engine.store.upsert_approval(&decided).unwrap();
         }
+        // A pre-`expired` build stored timeouts as plain overdue rejections under random card
+        // IDs that never map to a question, so recovery can't misreport one as the user's.
+        let legacy = tmate_domain::ApprovalItem {
+            id: "apr-0123456789ab".into(),
+            status: ApprovalStatus::Rejected,
+            version: 2,
+            ..card("unused", TEAM_DECISION_TIMEOUT * 2)
+        };
+        engine.store.upsert_approval(&legacy).unwrap();
 
         engine.recover_owned_approvals();
 
@@ -2343,6 +2457,16 @@ mod tests {
         engine.handle_resolve_approval(live, true, 1);
         let answer = wait_for_answer(&engine, "tmsg-live").await;
         assert!(answer.body.contains("APPROVED"), "{}", answer.body);
+        assert!(
+            engine
+                .store
+                .list_team_messages("team-f", 100, None)
+                .unwrap()
+                .iter()
+                .all(|m| !m.body.contains("0123456789ab")),
+            "a legacy row is never answered"
+        );
+        assert_eq!(engine.store.get_approval(&legacy.id).unwrap(), Some(legacy));
     }
 
     #[tokio::test]
@@ -2386,6 +2510,63 @@ mod tests {
         assert_eq!(reports[0].recipient_pane_id, alpha.id);
         assert!(reports[0].body.contains("APPROVED"));
         assert_eq!(report_events(&engine).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn decision_answer_retries_past_long_outages_and_stops_on_shutdown() {
+        let (dir, engine, [alpha, ..]) = fault_fixture().await;
+        let db = sqlite(&dir);
+        db.execute_batch(FAIL_REPORT_ROWS).unwrap();
+        let tick = Duration::from_millis(1);
+        let eng = Arc::clone(&engine);
+        let pane = alpha.id.clone();
+        let task = tokio::spawn(async move {
+            eng.deliver_team_decision_answer_with_backoff(
+                "team-f",
+                "tmsg-q",
+                Some(pane),
+                Ok(true),
+                tick,
+                tick,
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            !task.is_finished(),
+            "an answer is never dropped while storage fails"
+        );
+        db.execute_batch("DROP TRIGGER fail_report_rows;").unwrap();
+        let attempt = task.await.unwrap().expect("delivered");
+        assert!(attempt > 20, "kept retrying past the old cap: {attempt}");
+        assert!(
+            engine
+                .store
+                .get_team_message(&decision_answer_id("tmsg-q"))
+                .unwrap()
+                .is_some()
+        );
+        db.execute_batch(FAIL_REPORT_ROWS).unwrap();
+        let eng = Arc::clone(&engine);
+        let pane = alpha.id.clone();
+        let task = tokio::spawn(async move {
+            eng.deliver_team_decision_answer_with_backoff(
+                "team-f",
+                "tmsg-q2",
+                Some(pane),
+                Ok(false),
+                RETRY_BASE,
+                RETRY_MAX,
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        engine.shutdown_tx.send_replace(true);
+        let stopped = tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("stops promptly on shutdown")
+            .unwrap();
+        assert_eq!(stopped, None);
     }
 
     fn peer_report(

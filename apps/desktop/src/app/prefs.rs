@@ -114,8 +114,8 @@ impl TmateApp {
                 })
                 .await;
             let _ = weak.update(cx, |this, cx| {
-                if let Some(snap) = maybe_snap {
-                    this.sync_tabs_with_snapshot(&snap);
+                if let Some(mut snap) = maybe_snap {
+                    this.sync_tabs_with_snapshot(&mut snap);
                     this.snapshot = snap;
                 }
                 cx.notify();
