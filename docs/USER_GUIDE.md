@@ -30,6 +30,7 @@ Server  ->  Workspace (w1, w2, ...)  ->  Tab (t1, t2, ...)  ->  Pane (p1, p2, ..
 - From the CLI (`tmate shell` / `tmate run`), pass `--new-workspace` to always create a new Workspace, `--workspace <wN|ws-*>` to open a Tab inside an existing Workspace, or omit both to join an existing Workspace whose live `root_path` matches `cwd` (preferring the one with the most recently active Lead pane if multiple match, or creating a new Workspace if none match).
 - Offline servers display a **Reconnect** button with a red status dot; clicking it attempts direct Mesh mTLS reconnection first and falls back to SSH bootstrap if needed.
 - Servers that need an update keep their server header row in the Workspaces sidebar with a warning status dot and a **Needs update** tooltip (or **Newer version — update this machine** when the remote server is newer); their workspaces stay hidden and clicking the header row jumps to **Servers** and highlights that server card.
+- The current Workspace row in the sidebar is marked with the theme's selection tint and a thin accent line on its left edge, so it stays distinct from the neutral hover tint and from the status dots; the row layout and its `wN` chip do not move.
 
 ### How Workspace Path (`root_path`) Follows and Locks
 Teammate automatically injects **OSC 7** directory reporting into launched Login Shells (PowerShell `pwsh`/`powershell` and `bash`) without breaking custom prompts (Starship, Oh-My-Posh, etc.).

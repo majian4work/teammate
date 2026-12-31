@@ -605,6 +605,7 @@ impl TmateApp {
 
                     let session_block = v_flex().pl_3().gap(px(2.0)).child(
                         div()
+                            .relative()
                             .w_full()
                             .on_mouse_down(
                                 MouseButton::Right,
@@ -623,6 +624,7 @@ impl TmateApp {
                                     .small()
                                     .w_full()
                                     .selected(selected)
+                                    .when(selected, |b| b.bg(cx.theme().list_active))
                                     .tooltip(ws_row_tooltip)
                                     .child(
                                         h_flex()
@@ -771,7 +773,19 @@ impl TmateApp {
                                         this.select_pane(target_sid.clone(), cx);
                                         window.focus(&this.term_focus_handle, cx);
                                     })),
-                            ),
+                            )
+                            .when(selected, |el| {
+                                el.child(
+                                    div()
+                                        .absolute()
+                                        .left_0()
+                                        .top(px(4.0))
+                                        .bottom(px(4.0))
+                                        .w(px(2.0))
+                                        .rounded_full()
+                                        .bg(cx.theme().list_active_border),
+                                )
+                            }),
                     );
 
                     session_list = session_list.child(session_block);

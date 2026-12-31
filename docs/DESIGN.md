@@ -21,7 +21,8 @@ Feature views MUST NEVER hardcode hex/RGB colors. GPUI views read `cx.theme()`; 
 | **Title / Tab Bar Surface** | `#181b20` | `title_bar` / `tab_bar` | `--tm-surface-chrome` | Window chrome, terminal tab strip |
 | **Sidebar / List Surface** | `#1c2026` | `sidebar` / `list` | `--tm-surface-sidebar` | Left sidebars, composer bar, secondary rails |
 | **Primary Canvas / Popover** | `#21252b` | `background` / `popover` | `--tm-surface-base` | Main terminal/chat canvas, modals, menus |
-| **Elevated / Hover / Active Pill** | `#2c313c` | `secondary` | `--tm-surface-elevated` | Selected sidebar row, hover state, member chips |
+| **Elevated / Hover / Active Pill** | `#2c313c` | `secondary` | `--tm-surface-elevated` | Hover state, member chips, other selected rows |
+| **Current Workspace Row** | `indigo-500/20` + `indigo-500` | `list_active` / `list_active_border` | `--tm-surface-selected` / `--tm-accent` | Selected Workspaces-sidebar row: selection tint plus a 2px absolute left accent line (no layout shift) |
 | **Hairline Border** | `#2d323b` | `border` | `--tm-border-subtle` | Panel dividers, popover outlines |
 | **Input Border** | `#363c48` | `input` | `--tm-border-input` | Text fields, auto-growing textareas |
 | **Primary Accent** | `indigo-500` | `primary` / `ring` | `--tm-accent` | Primary CTA, focus ring, live session dot, links |
