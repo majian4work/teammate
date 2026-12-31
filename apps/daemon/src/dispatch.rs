@@ -1641,6 +1641,41 @@ impl TmatedEngine {
                     }
                 }
                 Ok(done_pid) = turn_done_rx.recv(), if !job.is_shell_target => {
+                    // When `TurnStarted` and `TurnCompleted` arrive back-to-back (fast turn or
+                    // delayed task scheduling on a busy host), `tokio::select!` may pick
+                    // `turn_done_rx` before `turn_started_rx` due to random branch ordering.
+                    // Drain any already-queued `TurnStarted` for `pane_id` first so causal order
+                    // (`TurnStarted` -> `TurnCompleted`) is preserved and we never drop a real
+                    // completion, while still ignoring a stale `TurnCompleted` from an earlier
+                    // turn when no `TurnStarted` has been emitted yet.
+                    if done_pid == pane_id
+                        && matches!(
+                            current_status,
+                            DispatchStatus::Sent | DispatchStatus::Undelivered
+                        )
+                    {
+                        loop {
+                            match turn_started_rx.try_recv() {
+                                Ok(started_pid) if started_pid == pane_id => {
+                                    current_status = DispatchStatus::Running;
+                                    let ack_now = Utc::now().timestamp_millis();
+                                    self.update_dispatch_record(&dispatch_id, |d| {
+                                        d.status = DispatchStatus::Running;
+                                        d.acked_at_ms = Some(ack_now);
+                                        d.last_activity_ms = Some(ack_now);
+                                        d.error_code = None;
+                                        d.error_message = None;
+                                    });
+                                    break;
+                                }
+                                Ok(_)
+                                | Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => {
+                                    continue;
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                    }
                     // Only complete when this dispatch has already been acknowledged as `Running`.
                     // A `TurnCompleted` arriving while still `Sent` / `Undelivered` belongs to an
                     // earlier turn and must NOT prematurely mark this dispatch `Done`.
@@ -3305,6 +3340,76 @@ mod tests {
             after_drop.error_code.as_deref(),
             Some("owner_lost_dispatch")
         );
+
+        state.stop.store(true, Ordering::Relaxed);
+        mock_task.abort();
+    }
+
+    #[tokio::test]
+    async fn fast_turn_started_and_completed_back_to_back_never_drops_completion() {
+        let (_dir, engine, state, mock_task) =
+            setup_engine_with_mock_pane("pane-fast-turn", RuntimeKind::CopilotCli, Some("copilot"))
+                .await;
+
+        // Repeat 16 times with 0ms gap between TurnStarted and TurnCompleted: before draining
+        // `turn_started_rx` inside the `turn_done_rx` select! arm, random branch ordering dropped
+        // `TurnCompleted` ~50% of the time (failure probability 1 - 0.5^16 = 99.998%).
+        for i in 0..16 {
+            let resp = engine
+                .handle_create_dispatch(
+                    CreateDispatchParams {
+                        target_pane_id: "pane-fast-turn".into(),
+                        payload: format!("fast turn #{i}"),
+                        mode: DispatchMode::Pty,
+                        origin: DispatchOrigin::Cli,
+                        deadline_s: None,
+                        parent_dispatch_id: None,
+                        dispatch_id: None,
+                    },
+                    None,
+                )
+                .await;
+            let dispatch = match resp {
+                ClientResponse::Dispatch(d) => *d,
+                other => panic!("expected Dispatch response, got {other:?}"),
+            };
+            wait_dispatch_status(
+                &engine,
+                &dispatch.id,
+                DispatchStatus::Sent,
+                Duration::from_secs(2),
+            )
+            .await;
+
+            // A stale TurnCompleted without any preceding TurnStarted must still be ignored.
+            if i == 0 {
+                engine.agent_control.notify_turn_completed("pane-fast-turn");
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                assert_eq!(
+                    engine
+                        .store
+                        .get_dispatch(&dispatch.id)
+                        .unwrap()
+                        .unwrap()
+                        .status,
+                    DispatchStatus::Sent,
+                    "stale TurnCompleted before TurnStarted must be ignored"
+                );
+            }
+
+            engine.agent_control.notify_turn_started("pane-fast-turn");
+            engine.agent_control.notify_turn_completed("pane-fast-turn");
+
+            let done = wait_dispatch_status(
+                &engine,
+                &dispatch.id,
+                DispatchStatus::Done,
+                Duration::from_secs(2),
+            )
+            .await;
+            assert!(done.acked_at_ms.is_some());
+            assert!(done.finished_at_ms.is_some());
+        }
 
         state.stop.store(true, Ordering::Relaxed);
         mock_task.abort();
