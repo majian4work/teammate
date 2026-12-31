@@ -949,6 +949,39 @@ impl TmatedEngine {
     }
 
     /// Live pre-send check against the target pane and its live `tmate-runner` process tree.
+    /// Close a pane whose runner a dispatch found dead, but only if the pane is still bound to
+    /// that same runner (`observed_socket`; `None` = no runner bound) and no restore is in flight.
+    /// A delayed failure from a replaced runner must not close the pane its successor now serves.
+    /// Team membership is pruned only when this call actually closed the pane.
+    pub(crate) fn close_pane_after_dead_runner(
+        &self,
+        pane_id: &str,
+        observed_socket: Option<&str>,
+    ) -> bool {
+        let restoring = self
+            .restoring_sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(pane_id);
+        if restoring {
+            return false;
+        }
+        let closed = self
+            .update_local_pane(pane_id, |cur| {
+                if !cur.status.is_live() || cur.runner_socket.as_deref() != observed_socket {
+                    return false;
+                }
+                cur.status = PaneStatus::Completed;
+                true
+            })
+            .updated()
+            .is_some();
+        if closed {
+            self.prune_closed_pane_from_teams(pane_id);
+        }
+        closed
+    }
+
     async fn verify_live_target(
         &self,
         pane: &PaneRecord,
@@ -1431,11 +1464,7 @@ impl TmatedEngine {
                 .await
             {
                 if code == "runner_offline" || code == "pane_not_running" {
-                    let mut dead_sess = pane;
-                    dead_sess.status = PaneStatus::Completed;
-                    dead_sess.updated_at = Utc::now();
-                    let _ = self.persist_local_pane(&dead_sess);
-                    self.prune_closed_pane_from_teams(&pane_id);
+                    self.close_pane_after_dead_runner(&pane_id, pane.runner_socket.as_deref());
                 }
                 self.mark_dispatch_terminal(
                     &dispatch_id,
@@ -1482,13 +1511,8 @@ impl TmatedEngine {
                     )
                     .await
                     {
-                        if message.contains("has no live runner")
-                            && let Ok(Some(mut dead_sess)) = self.store.get_pane(&pane_id)
-                        {
-                            dead_sess.status = PaneStatus::Completed;
-                            dead_sess.updated_at = Utc::now();
-                            let _ = self.persist_local_pane(&dead_sess);
-                            self.prune_closed_pane_from_teams(&pane_id);
+                        if message.contains("has no live runner") {
+                            self.close_pane_after_dead_runner(&pane_id, None);
                         }
                         self.mark_dispatch_terminal(
                             &dispatch_id,

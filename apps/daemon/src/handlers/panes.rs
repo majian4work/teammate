@@ -1,5 +1,84 @@
 use crate::*;
 
+/// Runner-observed facts (live CWD, foreground agent, exit) to merge into the latest stored
+/// pane record. Built from a runner probe or L2 output metadata; never carries a full record.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct RunnerProbeDelta {
+    /// Empty means "unknown"; never overwrites a known directory.
+    pub working_dir: String,
+    /// `None` means the probe did not check the foreground process.
+    pub detected_agent: Option<Option<String>>,
+    /// `Some(status)` when the runner reports its child exited.
+    pub exited_status: Option<PaneStatus>,
+    /// Runner endpoint that produced these facts. When set, the delta is dropped unless the
+    /// pane is still bound to that runner, so a stale observation from a replaced runner can
+    /// neither close the pane nor overwrite the new runner's metadata.
+    pub observed_socket: Option<String>,
+}
+
+/// Result of [`TmatedEngine::update_local_pane`].
+#[derive(Debug, Clone)]
+pub(crate) enum PaneUpdate {
+    /// The mutation changed the record; carries the exact persisted (normalized) record.
+    Updated(PaneRecord),
+    /// Nothing changed; carries the latest stored record (nothing written).
+    Unchanged(PaneRecord),
+    Missing,
+    /// Storage read or write failed; nothing may be assumed persisted.
+    Failed(String),
+}
+
+impl PaneUpdate {
+    pub(crate) fn updated(self) -> Option<PaneRecord> {
+        match self {
+            PaneUpdate::Updated(sess) => Some(sess),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct RunnerProbeOutcome {
+    pub changed: bool,
+    pub cwd_changed: bool,
+    pub exited: bool,
+}
+
+impl RunnerProbeDelta {
+    pub(crate) fn apply(&self, cur: &mut PaneRecord) -> RunnerProbeOutcome {
+        let mut out = RunnerProbeOutcome::default();
+        if self.observed_socket.is_some() && self.observed_socket != cur.runner_socket {
+            return out;
+        }
+        if !self.working_dir.is_empty() && self.working_dir != cur.working_dir {
+            cur.working_dir = self.working_dir.clone();
+            out.changed = true;
+            out.cwd_changed = true;
+        }
+        if let Some(detected) = &self.detected_agent
+            && *detected != cur.detected_agent
+        {
+            cur.detected_agent = detected.clone();
+            out.changed = true;
+        }
+        // Only a still-live pane can exit; an explicit close that landed meanwhile wins.
+        if let Some(status) = self.exited_status
+            && cur.status.is_live()
+        {
+            cur.status = status;
+            cur.active_tool = None;
+            cur.detected_agent = None;
+            cur.agent_turn_active = false;
+            out.changed = true;
+            out.exited = true;
+        }
+        if out.changed {
+            cur.clear_stale_agent_turn();
+        }
+        out
+    }
+}
+
 /// Strip transient/machine-local runner diagnostic fields so they are neither replicated over
 /// Mesh causal logs nor treated as semantic changes that trigger redundant `pane` events.
 fn strip_pane_transient_fields(p: &PaneRecord) -> PaneRecord {
@@ -29,12 +108,110 @@ impl TmatedEngine {
     ///
     /// All owner-side pane writes in `apps/daemon/src` MUST route through this helper so Mesh
     /// peers never drift out of sync. Remote mirror writes must use `persist_remote_pane_mirror`.
+    ///
+    /// Prefer [`Self::update_local_pane`] whenever the record was read before an `.await` or the
+    /// write only changes a few fields: a whole-record write from a stale snapshot would revert
+    /// concurrent updates (turn state, version, unknown `extra` fields).
     pub(crate) fn persist_local_pane(
         &self,
         sess: &PaneRecord,
     ) -> Result<(), tmate_storage::StorageError> {
+        let _guard = self
+            .pane_write_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.persist_local_pane_locked(sess)
+    }
+
+    /// Merge a runner observation into `cur` (called inside [`Self::update_local_pane`]).
+    /// A complete scan reporting "no agent" clears the agent (and therefore its turn) only when
+    /// an agent was positively seen on the same runner; otherwise absence is unknown.
+    pub(crate) fn apply_runner_probe(
+        &self,
+        cur: &mut PaneRecord,
+        delta: &RunnerProbeDelta,
+    ) -> RunnerProbeOutcome {
+        if delta.observed_socket.is_some() && delta.observed_socket != cur.runner_socket {
+            return RunnerProbeOutcome::default();
+        }
+        let socket = cur.runner_socket.clone().unwrap_or_default();
+        let mut seen = self
+            .agent_scan_seen
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut delta = delta.clone();
+        match &delta.detected_agent {
+            Some(Some(_)) => {
+                seen.insert(cur.id.clone(), socket);
+            }
+            Some(None) => {
+                if seen.get(&cur.id) == Some(&socket) {
+                    seen.remove(&cur.id);
+                } else {
+                    delta.detected_agent = None;
+                }
+            }
+            None => {}
+        }
+        let out = delta.apply(cur);
+        if out.exited {
+            seen.remove(&cur.id);
+        }
+        out
+    }
+
+    /// Atomic owner-local read-modify-write: re-read the latest stored record, apply `mutate`,
+    /// and persist only if it reports a change (bumping `updated_at` and `version`). Runs under
+    /// `pane_write_lock`, so `mutate` must be synchronous and must not persist panes itself.
+    /// The returned record is exactly what was persisted (owner invariants applied).
+    pub(crate) fn update_local_pane(
+        &self,
+        pane_id: &str,
+        mutate: impl FnOnce(&mut PaneRecord) -> bool,
+    ) -> PaneUpdate {
+        let _guard = self
+            .pane_write_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut sess = match self.store.get_pane(pane_id) {
+            Ok(Some(sess)) => sess,
+            Ok(None) => return PaneUpdate::Missing,
+            Err(e) => return PaneUpdate::Failed(e.to_string()),
+        };
+        if !mutate(&mut sess) {
+            return PaneUpdate::Unchanged(sess);
+        }
+        sess.updated_at = Utc::now();
+        sess.version = sess.version.saturating_add(1);
+        sess.clear_stale_agent_turn();
+        match self.persist_local_pane_locked(&sess) {
+            Ok(()) => PaneUpdate::Updated(sess),
+            Err(e) => PaneUpdate::Failed(e.to_string()),
+        }
+    }
+
+    fn persist_local_pane_locked(
+        &self,
+        sess: &PaneRecord,
+    ) -> Result<(), tmate_storage::StorageError> {
+        // Owner invariant: a pane that exited or whose agent left the shell is never "working"
+        // and has no active tool, whichever lifecycle path produced this write.
+        let mut normalized = sess.clone();
+        let sess = if normalized.clear_stale_agent_turn() {
+            &normalized
+        } else {
+            sess
+        };
         let prev = self.store.get_pane(&sess.id).ok().flatten();
         self.store.upsert_pane(sess)?;
+        if !sess.status.is_live() {
+            // A closed/exited pane keeps no machine-local runtime tracking.
+            self.agent_scan_seen
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&sess.id);
+            self.agent_control.forget_pane(&sess.id);
+        }
         let is_owner = self.is_local_server_id(&sess.server_id);
         if is_owner
             && prev
@@ -110,46 +287,61 @@ impl TmatedEngine {
                 }
                 for (idx, sess) in sessions.iter_mut().enumerate() {
                     if let Some(info) = live_infos.remove(&idx) {
-                        let mut dirty = false;
-                        if !info.working_dir.is_empty() && info.working_dir != sess.working_dir {
-                            sess.working_dir = info.working_dir;
-                            dirty = true;
-                        }
                         #[allow(unused_mut)]
-                        let mut detected = info.detected_agent;
+                        let mut detected = info.detected_agent.clone();
                         #[cfg(target_os = "windows")]
                         if detected.is_none() && info.running && info.pid > 0 {
                             detected = detect_live_agent_windows(info.pid);
                         }
-                        if detected != sess.detected_agent {
-                            sess.detected_agent = detected;
-                            dirty = true;
+                        let probe = RunnerProbeDelta {
+                            working_dir: info.working_dir.clone(),
+                            // `GetInfo` cannot say whether its scan was complete, so only a
+                            // positive detection is a fact; absence stays unknown.
+                            detected_agent: detected.map(Some),
+                            exited_status: (!info.running).then(|| {
+                                if info.exit_code == Some(0) {
+                                    PaneStatus::Completed
+                                } else {
+                                    PaneStatus::Failed
+                                }
+                            }),
+                            observed_socket: sess.runner_socket.clone(),
+                        };
+                        // `sess` is a snapshot taken before the probe `.await`s; apply only the
+                        // probe's deltas onto the latest stored record so a concurrent hook
+                        // update (turn start/end, version, `extra`) is never reverted, and
+                        // always return the latest record rather than the stale snapshot.
+                        let mut exited_now = false;
+                        match self.update_local_pane(&sess.id, |cur| {
+                            let outcome = self.apply_runner_probe(cur, &probe);
+                            exited_now = outcome.exited;
+                            outcome.changed
+                        }) {
+                            PaneUpdate::Updated(fresh) => {
+                                *sess = fresh;
+                                if exited_now {
+                                    self.prune_closed_pane_from_teams(&sess.id);
+                                }
+                                if !sess.workspace_id.is_empty() {
+                                    self.sync_workspace_auto_name_on_owner(
+                                        &sess.workspace_id,
+                                        "pane_info_refresh",
+                                    );
+                                }
+                            }
+                            PaneUpdate::Unchanged(latest) => *sess = latest,
+                            PaneUpdate::Missing => {}
+                            PaneUpdate::Failed(err) => {
+                                tracing::warn!(pane_id = %sess.id, error = %err, "failed to persist runner probe");
+                            }
                         }
-                        if !info.running {
-                            sess.status = if info.exit_code == Some(0) {
-                                PaneStatus::Completed
-                            } else {
-                                PaneStatus::Failed
-                            };
-                            sess.updated_at = Utc::now();
-                            dirty = true;
-                            self.prune_closed_pane_from_teams(&sess.id);
-                        }
-                        // Populate transient runner diagnostics for the Self-Improve & Debug panel.
+                        // Transient runner diagnostics for the Self-Improve & Debug panel; they
+                        // are display-only and never persisted from this read path.
                         sess.runner_version = info.runner_version;
                         sess.runner_pid = (info.pid > 0).then_some(info.pid);
                         sess.runner_vt_snapshot = Some(info.vt_snapshot_supported);
                         sess.runner_started_at = info.started_at;
                         sess.runner_build_mtime = info.build_mtime;
-                        if dirty {
-                            let _ = self.persist_local_pane(sess);
-                            if !sess.workspace_id.is_empty() {
-                                self.sync_workspace_auto_name_on_owner(
-                                    &sess.workspace_id,
-                                    "pane_info_refresh",
-                                );
-                            }
-                        }
                     }
                 }
                 ClientResponse::Panes(sessions)
@@ -192,17 +384,17 @@ impl TmatedEngine {
         pane_id: String,
         is_forwarded: bool,
     ) -> ClientResponse {
-        if let Ok(Some(mut sess)) = self.store.get_pane(&pane_id) {
+        if let Ok(Some(sess)) = self.store.get_pane(&pane_id) {
             if !is_forwarded && let Some(peer_addr) = self.peer_mesh_addr(&sess.server_id) {
                 return self
                     .forward_request_to_peer(&peer_addr, ClientRequest::MarkPaneRead { pane_id })
                     .await;
             }
-            if sess.unread_completed {
-                sess.unread_completed = false;
-                sess.updated_at = Utc::now();
-                sess.version = sess.version.saturating_add(1);
-                let _ = self.persist_local_pane(&sess);
+            if sess.unread_completed
+                && let PaneUpdate::Failed(err) = self
+                    .update_local_pane(&pane_id, |cur| std::mem::take(&mut cur.unread_completed))
+            {
+                return err_resp("storage", err);
             }
         }
         ClientResponse::Ok {
@@ -566,6 +758,7 @@ impl TmatedEngine {
             runner_build_mtime: None,
             active_tool: None,
             unread_completed: false,
+            agent_turn_active: false,
             extra: Default::default(),
         };
 
@@ -878,11 +1071,24 @@ impl TmatedEngine {
         }
         // Persist Completed + clear runner_socket BEFORE terminating the runner so the always-on
         // L2 pump or ListPanes cannot mistake an explicit user close for a runner crash.
-        let old_endpoint = sess.runner_socket.take();
-        sess.status = PaneStatus::Completed;
-        sess.updated_at = Utc::now();
-        sess.version += 1;
-        let _ = self.persist_local_pane(&sess);
+        let mut old_endpoint = None;
+        match self.update_local_pane(&pane_id, |cur| {
+            old_endpoint = cur.runner_socket.take();
+            cur.status = PaneStatus::Completed;
+            true
+        }) {
+            // The response carries exactly the persisted, normalized record (no turn/tool).
+            PaneUpdate::Updated(updated) | PaneUpdate::Unchanged(updated) => sess = updated,
+            PaneUpdate::Missing => {
+                return ClientResponse::Error {
+                    code: "not_found".into(),
+                    message: format!("pane {pane_id} not found"),
+                };
+            }
+            // Nothing persisted: keep the runner alive so the pane is not left live in storage
+            // with a dead runner, and report the failure instead of a false success.
+            PaneUpdate::Failed(err) => return err_resp("storage", err),
+        }
         self.prune_closed_pane_from_teams(&sess.id);
         self.sync_workspace_auto_name_on_owner(&sess.workspace_id, "pane_stopped");
         if let Some(endpoint) = old_endpoint.as_deref() {
@@ -995,8 +1201,9 @@ impl TmatedEngine {
                             || detected_agent_checked
                             || working_dir.is_some()
                         {
-                            self.apply_runner_output_metadata(
+                            self.apply_runner_output_metadata_from(
                                 &pane_id,
+                                Some(endpoint),
                                 working_dir,
                                 detected_agent,
                                 detected_agent_checked,
@@ -1609,5 +1816,780 @@ mod fu68_pane_causal_tests {
                 .all(|h| h.starts_with("handlers/workspaces.rs:")),
             "Raw .upsert_workspace( calls must live only inside handlers/workspaces.rs helpers, found: {ws_hits:?}"
         );
+    }
+
+    /// Whole-record owner writes are reserved for brand-new panes. Every update must use
+    /// `update_local_pane` so a snapshot read before an `.await` (runner probe, dispatch
+    /// verify, respawn) can never revert a concurrent turn/version/`extra` change.
+    #[test]
+    fn owner_pane_updates_use_atomic_read_modify_write() {
+        let src_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        collect_rs_files(&src_dir, &mut files);
+        let mut hits = Vec::new();
+        for file in files {
+            let text = std::fs::read_to_string(&file).unwrap();
+            let rel = file
+                .strip_prefix(&src_dir)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            for (line_no, line) in strip_cfg_test_items(&text) {
+                if line.contains(".persist_local_pane(") {
+                    hits.push(format!("{rel}:{line_no}"));
+                }
+            }
+        }
+        assert_eq!(
+            hits.len(),
+            1,
+            "only handle_create_pane may write a whole owner pane record; use \
+             update_local_pane for updates. Found .persist_local_pane( at: {hits:?}"
+        );
+        assert!(hits[0].starts_with("handlers/panes.rs:"), "{hits:?}");
+    }
+}
+
+/// Deterministic interleaving regressions: a `ListPanes` runner probe snapshots the pane, then
+/// awaits `GetInfo`; an agent hook persists meanwhile; the probe result must merge onto the
+/// latest record instead of reverting it.
+#[cfg(test)]
+mod probe_interleave_tests {
+    use super::*;
+    use std::time::Duration;
+    use tmate_protocol::{RunnerInfo, RunnerRequest, RunnerResponse};
+    use tokio::sync::oneshot;
+
+    async fn engine(dir: &std::path::Path) -> std::sync::Arc<TmatedEngine> {
+        TmatedEngine::initialize(crate::DaemonConfig {
+            data_dir: dir.join("data"),
+            config_dir: dir.join("config"),
+            ipc_endpoint: dir.join("tm.sock").to_string_lossy().into_owned(),
+            mesh_listen_addr: "127.0.0.1:0".into(),
+            sandbox_mode: true,
+            node_name: Some("probe-interleave".into()),
+            runner_binary: None,
+            repo_root_hint: None,
+        })
+        .await
+        .expect("engine")
+    }
+
+    fn runner_endpoint(dir: &std::path::Path, tag: &str) -> String {
+        #[cfg(unix)]
+        {
+            dir.join(format!("{tag}.sock"))
+                .to_string_lossy()
+                .into_owned()
+        }
+        #[cfg(windows)]
+        {
+            let _ = dir;
+            format!(
+                r"\\.\pipe\tmate-probe-interleave-{}-{tag}",
+                std::process::id()
+            )
+        }
+    }
+
+    /// Serve exactly one `GetInfo`: signal `arrived`, then answer only after `release` fires.
+    fn spawn_gated_runner(
+        endpoint: String,
+        pane_id: String,
+        working_dir: String,
+    ) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (arrived_tx, arrived_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel::<()>();
+        #[cfg(unix)]
+        let listener = tokio::net::UnixListener::bind(&endpoint).expect("bind gated runner");
+        #[cfg(windows)]
+        let server = tokio::net::windows::named_pipe::ServerOptions::new()
+            .first_pipe_instance(true)
+            .create(&endpoint)
+            .expect("create gated runner pipe");
+        tokio::spawn(async move {
+            #[cfg(unix)]
+            let mut stream = listener.accept().await.expect("accept").0;
+            #[cfg(windows)]
+            let mut stream = {
+                server.connect().await.expect("connect");
+                server
+            };
+            let req: RunnerRequest = read_frame(&mut stream).await.expect("read request");
+            assert!(matches!(req, RunnerRequest::GetInfo));
+            let _ = arrived_tx.send(());
+            let _ = release_rx.await;
+            let info = RunnerInfo {
+                runner_id: format!("run-{pane_id}"),
+                pane_id,
+                pid: std::process::id(),
+                command: "copilot".into(),
+                working_dir,
+                running: true,
+                exit_code: None,
+                total_bytes_written: 0,
+                ring_start_offset: 0,
+                detected_agent: Some("Copilot".into()),
+                runner_version: None,
+                executable_path: None,
+                build_mtime: None,
+                vt_snapshot_supported: false,
+                started_at: None,
+                agent_http_addr: None,
+                agent_token: None,
+                scrollback_limit: 0,
+                total_history_lines: 0,
+                history_oldest_seq: 0,
+                history_generation: 0,
+            };
+            let _ = write_frame(&mut stream, &RunnerResponse::Info(info)).await;
+        });
+        (arrived_rx, release_tx)
+    }
+
+    fn hook(engine: &TmatedEngine, pane: &str, raw: &str) {
+        engine.process_agent_hook_event(&tmate_protocol::AgentHookEvent {
+            pane_id: pane.to_string(),
+            agent_kind: "copilot".to_string(),
+            kind: tmate_agent_adapters::hooks::map_vendor_event_name(raw),
+            raw_event_name: Some(raw.to_string()),
+            ..Default::default()
+        });
+    }
+
+    /// Seed a busy/idle shell-launched Copilot pane, start `ListPanes`, fire `hook_event` while
+    /// the probe is parked, then release the probe (which reports a CWD change).
+    async fn run_interleave(turn_active_before: bool, hook_event: &str) -> PaneRecord {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = engine(dir.path()).await;
+        let pane_id = "pane-interleave";
+        let endpoint = runner_endpoint(dir.path(), if turn_active_before { "b" } else { "i" });
+        let (arrived, release) =
+            spawn_gated_runner(endpoint.clone(), pane_id.into(), "/probe/new-cwd".into());
+        let mut extra = serde_json::Map::new();
+        extra.insert("future_field".into(), serde_json::json!("keep-me"));
+        engine
+            .persist_local_pane(&PaneRecord {
+                id: pane_id.into(),
+                server_id: "local".into(),
+                workspace_id: "ws-interleave".into(),
+                runtime: tmate_domain::RuntimeKind::LoginShell,
+                status: if turn_active_before {
+                    PaneStatus::Running
+                } else {
+                    PaneStatus::Idle
+                },
+                detected_agent: Some("Copilot".into()),
+                agent_turn_active: turn_active_before,
+                working_dir: "/old".into(),
+                runner_socket: Some(endpoint),
+                version: 1,
+                extra,
+                ..Default::default()
+            })
+            .unwrap();
+
+        let list = tokio::spawn({
+            let engine = engine.clone();
+            async move { engine.handle_list_panes().await }
+        });
+        tokio::time::timeout(Duration::from_secs(10), arrived)
+            .await
+            .expect("probe reached runner")
+            .unwrap();
+        hook(&engine, pane_id, hook_event);
+        let after_hook = engine.store.get_pane(pane_id).unwrap().unwrap();
+        assert_eq!(after_hook.agent_turn_active, !turn_active_before);
+        release.send(()).unwrap();
+        let resp = tokio::time::timeout(Duration::from_secs(10), list)
+            .await
+            .expect("list finished")
+            .unwrap();
+
+        let stored = engine.store.get_pane(pane_id).unwrap().unwrap();
+        assert_eq!(stored.working_dir, "/probe/new-cwd", "probe delta applied");
+        assert!(stored.version > after_hook.version, "version moves forward");
+        assert_eq!(
+            stored.extra.get("future_field"),
+            Some(&serde_json::json!("keep-me")),
+            "unknown fields survive the probe write"
+        );
+        let ClientResponse::Panes(panes) = resp else {
+            panic!("unexpected list response");
+        };
+        let listed = panes.iter().find(|p| p.id == pane_id).unwrap();
+        assert_eq!(listed.agent_turn_active, stored.agent_turn_active);
+        stored
+    }
+
+    #[tokio::test]
+    async fn probe_does_not_revive_turn_completed_during_await() {
+        let stored = run_interleave(true, "agentStop").await;
+        assert!(
+            !stored.agent_turn_active,
+            "stale busy snapshot must not win"
+        );
+        assert_eq!(stored.status, PaneStatus::Idle);
+        assert!(stored.unread_completed);
+    }
+
+    #[tokio::test]
+    async fn probe_does_not_drop_turn_started_during_await() {
+        let stored = run_interleave(false, "userPromptSubmitted").await;
+        assert!(stored.agent_turn_active, "stale idle snapshot must not win");
+        assert_eq!(stored.status, PaneStatus::Running);
+    }
+
+    #[test]
+    fn probe_delta_exit_never_overrides_explicit_close() {
+        let mut closed = PaneRecord {
+            status: PaneStatus::Completed,
+            ..Default::default()
+        };
+        let out = RunnerProbeDelta {
+            exited_status: Some(PaneStatus::Failed),
+            ..Default::default()
+        }
+        .apply(&mut closed);
+        assert!(!out.exited && !out.changed);
+        assert_eq!(closed.status, PaneStatus::Completed);
+
+        let mut busy = PaneRecord {
+            status: PaneStatus::Running,
+            runtime: tmate_domain::RuntimeKind::LoginShell,
+            detected_agent: Some("Copilot".into()),
+            agent_turn_active: true,
+            active_tool: Some("bash".into()),
+            ..Default::default()
+        };
+        let out = RunnerProbeDelta {
+            exited_status: Some(PaneStatus::Failed),
+            ..Default::default()
+        }
+        .apply(&mut busy);
+        assert!(out.exited);
+        assert!(!busy.agent_turn_active && busy.active_tool.is_none());
+    }
+
+    fn seed(engine: &TmatedEngine, pane: PaneRecord) -> PaneRecord {
+        engine.persist_local_pane(&pane).unwrap();
+        engine.store.get_pane(&pane.id).unwrap().unwrap()
+    }
+
+    fn busy_shell_copilot(id: &str, socket: Option<String>) -> PaneRecord {
+        PaneRecord {
+            id: id.into(),
+            server_id: "local".into(),
+            workspace_id: format!("ws-{id}"),
+            runtime: tmate_domain::RuntimeKind::LoginShell,
+            status: PaneStatus::Running,
+            detected_agent: Some("Copilot".into()),
+            agent_turn_active: true,
+            active_tool: Some("bash".into()),
+            working_dir: "/old".into(),
+            runner_socket: socket,
+            version: 1,
+            ..Default::default()
+        }
+    }
+
+    fn team_with_member(engine: &TmatedEngine, pane_id: &str) {
+        engine
+            .store
+            .upsert_team(&tmate_domain::Team {
+                id: "team-t".into(),
+                name: "t".into(),
+                members: vec![tmate_domain::TeamMember {
+                    id: "m1".into(),
+                    server_id: "local".into(),
+                    workspace_id: format!("ws-{pane_id}"),
+                    pane_id: Some(pane_id.into()),
+                    alias: "a".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+            .unwrap();
+    }
+
+    fn team_member_count(engine: &TmatedEngine) -> usize {
+        engine
+            .store
+            .list_teams()
+            .unwrap()
+            .into_iter()
+            .find(|t| t.id == "team-t")
+            .map(|t| t.members.len())
+            .unwrap_or(0)
+    }
+
+    /// Lead finding A: a probe that changes nothing must still answer with the latest record,
+    /// not the snapshot taken before its `.await`.
+    #[tokio::test]
+    async fn no_change_probe_lists_latest_record_after_interleaved_turn_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = engine(dir.path()).await;
+        let pane_id = "pane-nochange";
+        let endpoint = runner_endpoint(dir.path(), "nc");
+        let (arrived, release) =
+            spawn_gated_runner(endpoint.clone(), pane_id.into(), "/old".into());
+        let mut pane = busy_shell_copilot(pane_id, Some(endpoint));
+        pane.active_tool = None;
+        seed(&engine, pane);
+
+        let list = tokio::spawn({
+            let engine = engine.clone();
+            async move { engine.handle_list_panes().await }
+        });
+        tokio::time::timeout(Duration::from_secs(10), arrived)
+            .await
+            .unwrap()
+            .unwrap();
+        hook(&engine, pane_id, "agentStop");
+        let after_hook = engine.store.get_pane(pane_id).unwrap().unwrap();
+        release.send(()).unwrap();
+        let ClientResponse::Panes(panes) = tokio::time::timeout(Duration::from_secs(10), list)
+            .await
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("unexpected list response");
+        };
+        let listed = panes.iter().find(|p| p.id == pane_id).unwrap();
+        assert!(
+            !listed.agent_turn_active,
+            "stale busy snapshot leaked into ListPanes"
+        );
+        assert_eq!(listed.status, PaneStatus::Idle);
+        assert_eq!(
+            listed.version, after_hook.version,
+            "no-change probe must not write"
+        );
+        assert_eq!(
+            engine.store.get_pane(pane_id).unwrap().unwrap().version,
+            after_hook.version
+        );
+    }
+
+    /// Lead finding B / review P3-3: observations from a replaced runner A (output metadata,
+    /// delayed exit, dispatch verify failure) never close or alter the pane runner B now serves.
+    #[tokio::test]
+    async fn stale_runner_observations_never_close_a_pane_served_by_its_successor() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = engine(dir.path()).await;
+        let pane_id = "pane-successor";
+        let before = seed(
+            &engine,
+            busy_shell_copilot(pane_id, Some("/run/b.sock".into())),
+        );
+        team_with_member(&engine, pane_id);
+
+        engine.apply_runner_output_metadata_from(
+            pane_id,
+            Some("/run/a.sock"),
+            Some("/a/cwd".into()),
+            None,
+            true,
+            true,
+            Some(1),
+        );
+        assert!(!engine.close_pane_after_dead_runner(pane_id, Some("/run/a.sock")));
+        assert!(!engine.close_pane_after_dead_runner(pane_id, None));
+
+        let after = engine.store.get_pane(pane_id).unwrap().unwrap();
+        assert_eq!(after.status, PaneStatus::Running);
+        assert_eq!(after.version, before.version);
+        assert_eq!(after.working_dir, "/old");
+        assert!(after.agent_turn_active);
+        assert_eq!(team_member_count(&engine), 1, "member must not be pruned");
+
+        // The same failure observed on the runner the pane is actually bound to does close it.
+        assert!(engine.close_pane_after_dead_runner(pane_id, Some("/run/b.sock")));
+        let closed = engine.store.get_pane(pane_id).unwrap().unwrap();
+        assert_eq!(closed.status, PaneStatus::Completed);
+        assert!(!closed.agent_turn_active && closed.active_tool.is_none());
+        assert_eq!(team_member_count(&engine), 0);
+        // ...and a second, delayed failure is a no-op.
+        assert!(!engine.close_pane_after_dead_runner(pane_id, Some("/run/b.sock")));
+    }
+
+    /// Review P2-A: stopping a busy pane answers with exactly the persisted, normalized record.
+    #[tokio::test]
+    async fn stop_busy_pane_returns_the_normalized_persisted_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = engine(dir.path()).await;
+        let pane_id = "pane-stop-busy";
+        seed(&engine, busy_shell_copilot(pane_id, None));
+        let ClientResponse::Pane(resp) = engine.handle_stop_pane(pane_id.into(), false).await
+        else {
+            panic!("stop failed");
+        };
+        let stored = engine.store.get_pane(pane_id).unwrap().unwrap();
+        assert_eq!(resp.status, PaneStatus::Completed);
+        assert!(!resp.agent_turn_active && resp.active_tool.is_none());
+        assert_eq!(resp, stored, "L1 response must equal the persisted record");
+        let ClientResponse::Error { code, .. } =
+            engine.handle_stop_pane("pane-missing".into(), false).await
+        else {
+            panic!("missing pane must not report success");
+        };
+        assert_eq!(code, "not_found");
+    }
+
+    /// Review P1-3: a scan that finds no agent is a confirmed exit only after an agent was seen
+    /// on the same runner; incomplete scans and unseen runners are unknown and change nothing.
+    #[tokio::test]
+    async fn agent_scan_absence_clears_turn_only_when_confirmed_on_same_runner() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = engine(dir.path()).await;
+        let pane_id = "pane-scan";
+        let sock = Some("/run/s.sock");
+        // Agent known only from hooks (never seen by the scanner on this runner).
+        let before = seed(&engine, busy_shell_copilot(pane_id, sock.map(Into::into)));
+        engine.apply_runner_output_metadata_from(pane_id, sock, None, None, true, false, None);
+        let p = engine.store.get_pane(pane_id).unwrap().unwrap();
+        assert!(
+            p.agent_turn_active && p.detected_agent.is_some(),
+            "unknown absence"
+        );
+        assert_eq!(p.version, before.version);
+
+        // Incomplete scan (reported as unchecked) after the agent was seen: still unknown.
+        engine.apply_runner_output_metadata_from(
+            pane_id,
+            sock,
+            None,
+            Some("Copilot".into()),
+            true,
+            false,
+            None,
+        );
+        engine.apply_runner_output_metadata_from(pane_id, sock, None, None, false, false, None);
+        let p = engine.store.get_pane(pane_id).unwrap().unwrap();
+        assert!(
+            p.agent_turn_active,
+            "a transient miss must not end the turn"
+        );
+
+        // Seen on another runner does not count for this one.
+        engine.apply_runner_output_metadata_from(
+            pane_id,
+            Some("/run/other.sock"),
+            None,
+            None,
+            true,
+            false,
+            None,
+        );
+        assert!(
+            engine
+                .store
+                .get_pane(pane_id)
+                .unwrap()
+                .unwrap()
+                .agent_turn_active
+        );
+
+        // Complete scan on the same runner after a positive sighting: confirmed agent exit.
+        engine.apply_runner_output_metadata_from(pane_id, sock, None, None, true, false, None);
+        let p = engine.store.get_pane(pane_id).unwrap().unwrap();
+        assert!(!p.agent_turn_active && p.active_tool.is_none());
+        assert!(p.detected_agent.is_none());
+        assert_eq!(
+            p.status,
+            PaneStatus::Running,
+            "the shell pane itself stays live"
+        );
+    }
+
+    /// Review P3-1: a storage failure is distinguishable from "nothing changed"; no cleanup
+    /// (team prune) runs and stop reports an error instead of a false success.
+    #[tokio::test]
+    async fn storage_failure_is_reported_and_skips_cleanup() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = engine(dir.path()).await;
+        let pane_id = "pane-storage-fail";
+        seed(
+            &engine,
+            busy_shell_copilot(pane_id, Some("/run/s.sock".into())),
+        );
+        team_with_member(&engine, pane_id);
+        let db = engine
+            .store
+            .db_path()
+            .expect("file-backed store")
+            .to_path_buf();
+        let side = rusqlite::Connection::open(&db).unwrap();
+        side.execute_batch(
+            "CREATE TRIGGER inject_pane_write_failure BEFORE INSERT ON panes \
+             BEGIN SELECT RAISE(ABORT, 'injected'); END;",
+        )
+        .unwrap();
+
+        assert!(matches!(
+            engine.update_local_pane(pane_id, |cur| {
+                cur.title = "x".into();
+                true
+            }),
+            PaneUpdate::Failed(_)
+        ));
+        assert!(matches!(
+            engine.update_local_pane(pane_id, |_| false),
+            PaneUpdate::Unchanged(_)
+        ));
+        assert!(matches!(
+            engine.update_local_pane("pane-nope", |_| true),
+            PaneUpdate::Missing
+        ));
+
+        assert!(!engine.close_pane_after_dead_runner(pane_id, Some("/run/s.sock")));
+        engine.apply_runner_output_metadata_from(
+            pane_id,
+            Some("/run/s.sock"),
+            None,
+            None,
+            false,
+            true,
+            Some(1),
+        );
+        let ClientResponse::Error { code, .. } =
+            engine.handle_stop_pane(pane_id.into(), false).await
+        else {
+            panic!("stop must not report success when nothing was persisted");
+        };
+        assert_eq!(code, "storage");
+        assert_eq!(
+            team_member_count(&engine),
+            1,
+            "no cleanup after a failed write"
+        );
+        let stored = engine.store.get_pane(pane_id).unwrap().unwrap();
+        assert_eq!(stored.status, PaneStatus::Running);
+        assert_eq!(stored.runner_socket.as_deref(), Some("/run/s.sock"));
+
+        side.execute_batch("DROP TRIGGER inject_pane_write_failure;")
+            .unwrap();
+    }
+}
+
+/// Review round 3 (P2): a live runner whose pane record is final must be neither terminated nor
+/// revived on daemon reattach (zero-disruption upgrades, AGENTS.md §1).
+#[cfg(test)]
+mod reattach_conflict_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use tmate_protocol::{
+        EPOCH, L0_SUPPORTED, L0_VERSION, PROTOCOL_VERSION, RunnerDescriptor, RunnerInfo,
+        RunnerRequest, RunnerResponse,
+    };
+
+    async fn engine(dir: &std::path::Path) -> std::sync::Arc<TmatedEngine> {
+        TmatedEngine::initialize(crate::DaemonConfig {
+            data_dir: dir.join("data"),
+            config_dir: dir.join("config"),
+            ipc_endpoint: dir.join("tm.sock").to_string_lossy().into_owned(),
+            mesh_listen_addr: "127.0.0.1:0".into(),
+            sandbox_mode: true,
+            node_name: Some("reattach-conflict".into()),
+            runner_binary: None,
+            repo_root_hint: None,
+        })
+        .await
+        .expect("engine")
+    }
+
+    fn runner_endpoint(dir: &std::path::Path, tag: &str) -> String {
+        #[cfg(unix)]
+        {
+            dir.join(format!("{tag}.sock"))
+                .to_string_lossy()
+                .into_owned()
+        }
+        #[cfg(windows)]
+        {
+            let _ = dir;
+            format!(
+                r"\\.\pipe\tmate-reattach-conflict-{}-{tag}",
+                std::process::id()
+            )
+        }
+    }
+
+    struct FakeRunner {
+        terminated: Arc<AtomicBool>,
+        requests: Arc<AtomicUsize>,
+    }
+
+    /// A still-running runner answering `Hello` / `GetInfo` and recording any `Terminate`.
+    fn spawn_live_runner(endpoint: String, pane_id: String) -> FakeRunner {
+        let terminated = Arc::new(AtomicBool::new(false));
+        let requests = Arc::new(AtomicUsize::new(0));
+        let (term, reqs) = (terminated.clone(), requests.clone());
+        #[cfg(unix)]
+        let listener = tokio::net::UnixListener::bind(&endpoint).expect("bind fake runner");
+        #[cfg(windows)]
+        let mut server = tokio::net::windows::named_pipe::ServerOptions::new()
+            .first_pipe_instance(true)
+            .create(&endpoint)
+            .expect("create fake runner pipe");
+        tokio::spawn(async move {
+            loop {
+                #[cfg(unix)]
+                let mut stream = match listener.accept().await {
+                    Ok((s, _)) => s,
+                    Err(_) => return,
+                };
+                #[cfg(windows)]
+                let mut stream = {
+                    if server.connect().await.is_err() {
+                        return;
+                    }
+                    let next = tokio::net::windows::named_pipe::ServerOptions::new()
+                        .create(&endpoint)
+                        .expect("next pipe instance");
+                    std::mem::replace(&mut server, next)
+                };
+                let Ok(req) = read_frame::<_, RunnerRequest>(&mut stream).await else {
+                    continue;
+                };
+                reqs.fetch_add(1, Ordering::SeqCst);
+                let resp = match req {
+                    RunnerRequest::Hello { .. } => RunnerResponse::HelloAck {
+                        epoch: EPOCH,
+                        l0_version: L0_VERSION,
+                        l0_supported: L0_SUPPORTED,
+                        protocol_version: PROTOCOL_VERSION,
+                        min_supported_protocol: PROTOCOL_VERSION,
+                        app_version: String::new(),
+                        control_capabilities: Vec::new(),
+                        runner_id: format!("run-{pane_id}"),
+                    },
+                    RunnerRequest::Terminate => {
+                        term.store(true, Ordering::SeqCst);
+                        RunnerResponse::Ok
+                    }
+                    _ => RunnerResponse::Info(RunnerInfo {
+                        runner_id: format!("run-{pane_id}"),
+                        pane_id: pane_id.clone(),
+                        pid: std::process::id(),
+                        command: "bash".into(),
+                        working_dir: "/".into(),
+                        running: true,
+                        exit_code: None,
+                        total_bytes_written: 0,
+                        ring_start_offset: 0,
+                        detected_agent: None,
+                        runner_version: None,
+                        executable_path: None,
+                        build_mtime: None,
+                        vt_snapshot_supported: false,
+                        started_at: None,
+                        agent_http_addr: None,
+                        agent_token: None,
+                        scrollback_limit: 0,
+                        total_history_lines: 0,
+                        history_oldest_seq: 0,
+                        history_generation: 0,
+                    }),
+                };
+                let _ = write_frame(&mut stream, &resp).await;
+            }
+        });
+        FakeRunner {
+            terminated,
+            requests,
+        }
+    }
+
+    /// Restart a daemon over a final pane record whose runner is still alive.
+    async fn restart_over_closed_record(
+        tag: &str,
+        record_socket_matches: bool,
+    ) -> (PaneRecord, FakeRunner, Vec<DaemonEvent>) {
+        let dir = tempfile::tempdir().unwrap();
+        let pane_id = format!("pane-{tag}");
+        let endpoint = runner_endpoint(dir.path(), tag);
+        {
+            let first = engine(dir.path()).await;
+            first
+                .persist_local_pane(&PaneRecord {
+                    id: pane_id.clone(),
+                    server_id: "local".into(),
+                    workspace_id: "ws-conflict".into(),
+                    runtime: tmate_domain::RuntimeKind::LoginShell,
+                    status: PaneStatus::Completed,
+                    runner_id: Some(format!("run-{pane_id}")),
+                    // Misjudged exit keeps the socket; an explicit StopPane clears it.
+                    runner_socket: record_socket_matches.then(|| endpoint.clone()),
+                    version: 3,
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        let runners = dir.path().join("data").join("runners");
+        std::fs::create_dir_all(&runners).unwrap();
+        std::fs::write(
+            runners.join(format!("run-{pane_id}.json")),
+            serde_json::to_string(&RunnerDescriptor {
+                runner_id: format!("run-{pane_id}"),
+                pane_id: pane_id.clone(),
+                endpoint: endpoint.clone(),
+                pid: std::process::id(),
+                command: "bash".into(),
+                working_dir: "/".into(),
+                agent_http_addr: None,
+                agent_token: None,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let runner = spawn_live_runner(endpoint, pane_id.clone());
+
+        let restarted = engine(dir.path()).await;
+        let stored = restarted.store.get_pane(&pane_id).unwrap().unwrap();
+        let events = restarted
+            .event_history
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| e.entity_id == pane_id)
+            .cloned()
+            .collect();
+        (stored, runner, events)
+    }
+
+    #[tokio::test]
+    async fn misjudged_exit_keeps_runner_alive_and_records_conflict() {
+        let (stored, runner, events) = restart_over_closed_record("misjudged", true).await;
+        assert!(
+            runner.requests.load(Ordering::SeqCst) >= 2,
+            "Hello + GetInfo"
+        );
+        assert!(
+            !runner.terminated.load(Ordering::SeqCst),
+            "a non-live record alone must never terminate a running runner"
+        );
+        assert_eq!(stored.status, PaneStatus::Completed, "record not revived");
+        assert_eq!(stored.version, 3);
+        let conflict = events
+            .iter()
+            .find(|e| e.event_type == "runner.conflict")
+            .expect("conflict surfaced");
+        assert_eq!(conflict.payload["runner_socket_matches"], true);
+        assert!(!events.iter().any(|e| e.event_type == "runner.reattached"));
+    }
+
+    #[tokio::test]
+    async fn explicitly_closed_pane_is_not_revived_by_leftover_runner() {
+        let (stored, runner, events) = restart_over_closed_record("closed", false).await;
+        assert!(!runner.terminated.load(Ordering::SeqCst));
+        assert_eq!(stored.status, PaneStatus::Completed);
+        assert_eq!(stored.runner_socket, None);
+        assert_eq!(stored.version, 3);
+        let conflict = events
+            .iter()
+            .find(|e| e.event_type == "runner.conflict")
+            .expect("conflict surfaced");
+        assert_eq!(conflict.payload["runner_socket_matches"], false);
     }
 }

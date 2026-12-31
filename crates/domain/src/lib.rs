@@ -1173,6 +1173,11 @@ pub struct PaneRecord {
     /// True when an agent finished a turn while the pane was unfocused (powers Attention Flow).
     #[serde(default)]
     pub unread_completed: bool,
+    /// True while an agent in this pane is handling a request (owner-authoritative: set on hook
+    /// `TurnStarted`, cleared on turn/session end, agent exit, runner restart, or pane exit).
+    /// N-1 owners never set it, so clients show no working indicator for their panes.
+    #[serde(default)]
+    pub agent_turn_active: bool,
     #[serde(flatten, default, skip_serializing_if = "serde_json::Map::is_empty")]
     pub extra: serde_json::Map<String, serde_json::Value>,
 }
@@ -1239,6 +1244,30 @@ impl PaneRecord {
                     | RuntimeKind::GeminiCli
             )
             || detect_agent_from_title(&self.title).is_some()
+    }
+
+    /// Clear `agent_turn_active` and `active_tool` when they can no longer be true: the pane is
+    /// not live, or a Login Shell pane no longer hosts a detected agent (the agent exited back
+    /// to the shell). Returns `true` if anything was cleared.
+    pub fn clear_stale_agent_turn(&mut self) -> bool {
+        let agent_gone = self.runtime == RuntimeKind::LoginShell
+            && self
+                .detected_agent
+                .as_deref()
+                .is_none_or(|a| a.trim().is_empty());
+        if (self.agent_turn_active || self.active_tool.is_some())
+            && (!self.status.is_live() || agent_gone)
+        {
+            self.agent_turn_active = false;
+            self.active_tool = None;
+            return true;
+        }
+        false
+    }
+
+    /// True while an agent in this live pane is handling a request.
+    pub fn is_agent_working(&self) -> bool {
+        self.agent_turn_active && self.status.is_live()
     }
 
     pub fn team_kind(&self) -> TeamKind {
@@ -1353,6 +1382,7 @@ impl Default for PaneRecord {
             runner_build_mtime: None,
             active_tool: None,
             unread_completed: false,
+            agent_turn_active: false,
             extra: serde_json::Map::new(),
         }
     }
@@ -2152,6 +2182,61 @@ pub fn team_report_key(message_id: &str, recipient_pane_id: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agent_turn_active_defaults_false_and_round_trips_with_unknown_fields() {
+        // N-1 owner payload: no `agent_turn_active`, plus a future unknown field.
+        let old = r#"{"id":"pane-a","status":"running","future_field":7}"#;
+        let pane: PaneRecord = serde_json::from_str(old).unwrap();
+        assert!(!pane.agent_turn_active);
+        assert!(!pane.is_agent_working());
+        assert_eq!(pane.extra.get("future_field"), Some(&serde_json::json!(7)));
+
+        let mut busy = pane.clone();
+        busy.agent_turn_active = true;
+        let json = serde_json::to_value(&busy).unwrap();
+        assert_eq!(json["agent_turn_active"], true);
+        assert_eq!(json["future_field"], 7);
+        let back: PaneRecord = serde_json::from_value(json).unwrap();
+        assert!(back.is_agent_working());
+        assert_eq!(back, busy);
+    }
+
+    #[test]
+    fn clear_stale_agent_turn_only_when_exited_or_agent_gone() {
+        let busy = PaneRecord {
+            runtime: RuntimeKind::LoginShell,
+            status: PaneStatus::Running,
+            detected_agent: Some("Copilot".into()),
+            agent_turn_active: true,
+            ..Default::default()
+        };
+        let mut live = busy.clone();
+        assert!(!live.clear_stale_agent_turn());
+        assert!(live.agent_turn_active);
+
+        let mut exited = busy.clone();
+        exited.status = PaneStatus::Completed;
+        assert!(exited.clear_stale_agent_turn());
+
+        let mut back_to_shell = busy.clone();
+        back_to_shell.detected_agent = None;
+        assert!(back_to_shell.clear_stale_agent_turn());
+
+        // A leftover tool name is stale too, even when the turn flag is already false.
+        let mut stale_tool = busy.clone();
+        stale_tool.agent_turn_active = false;
+        stale_tool.active_tool = Some("bash".into());
+        stale_tool.status = PaneStatus::Failed;
+        assert!(stale_tool.clear_stale_agent_turn());
+        assert!(stale_tool.active_tool.is_none());
+
+        // Dedicated agent runtimes keep the flag while the pane is live.
+        let mut agent_pane = busy;
+        agent_pane.runtime = RuntimeKind::CopilotCli;
+        agent_pane.detected_agent = None;
+        assert!(!agent_pane.clear_stale_agent_turn());
+    }
 
     #[test]
     fn pane_status_is_live_matches_interactive_states() {

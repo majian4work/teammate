@@ -184,6 +184,24 @@ impl RunnerAgentBridge {
         let _ = self.shutdown_tx.send(true);
     }
 
+    /// Install `tx` as the active daemon bridge and enqueue the queued-hook replay (FIFO; tmated
+    /// replies with `HookAck`) under the same lock, so a live hook arriving right after the bridge
+    /// is installed can never overtake older replayed hooks.
+    fn install_daemon_bridge(&self, id: u64, tx: mpsc::UnboundedSender<AgentBridgeRunnerFrame>) {
+        let mut st = self.state.lock().expect("agent bridge state lock");
+        for hook in st.hook_queue.iter() {
+            let _ = tx.send(AgentBridgeRunnerFrame::HookEvent {
+                seq: hook.seq,
+                query: hook.query.clone(),
+                headers: hook.headers.clone(),
+                body: hook.body.clone(),
+                queued_at_ms: hook.queued_at_ms,
+                expects_response: false,
+            });
+        }
+        st.daemon = Some(ActiveDaemonBridge { id, tx });
+    }
+
     /// Attach a `tmated` L2 IPC stream to serve transparent MCP forwarding and drain queued hooks.
     pub async fn serve_bridge_stream<S>(&self, stream: S)
     where
@@ -192,30 +210,10 @@ impl RunnerAgentBridge {
         let bridge_id = self.next_bridge_id.fetch_add(1, Ordering::Relaxed);
         let (tx, mut rx) = mpsc::unbounded_channel::<AgentBridgeRunnerFrame>();
 
-        // Install this connection as the active daemon bridge and snapshot queued hooks to drain.
-        let queued_hooks: Vec<QueuedHook> = {
-            let mut st = self.state.lock().expect("agent bridge state lock");
-            st.daemon = Some(ActiveDaemonBridge {
-                id: bridge_id,
-                tx: tx.clone(),
-            });
-            st.hook_queue.iter().cloned().collect()
-        };
+        self.install_daemon_bridge(bridge_id, tx.clone());
 
         // Wake any MCP requests waiting for `tmated` to re-attach.
         self.daemon_attached.notify_waiters();
-
-        // Drain queued hooks in FIFO order (async replay; tmated replies with `HookAck`).
-        for hook in queued_hooks {
-            let _ = tx.send(AgentBridgeRunnerFrame::HookEvent {
-                seq: hook.seq,
-                query: hook.query,
-                headers: hook.headers,
-                body: hook.body,
-                queued_at_ms: hook.queued_at_ms,
-                expects_response: false,
-            });
-        }
 
         let (mut reader, mut writer) = tokio::io::split(stream);
 
@@ -1441,6 +1439,56 @@ mod tests {
 
         drop(daemon);
         let _ = task.await;
+        bridge.shutdown();
+    }
+
+    #[tokio::test]
+    async fn bridge_install_enqueues_replay_before_any_live_hook() {
+        let bridge = RunnerAgentBridge::start(AgentBridgeConfig {
+            hook_queue_capacity: 8,
+            hook_sync_timeout: Duration::from_millis(200),
+            mcp_wait_timeout: Duration::from_millis(200),
+        })
+        .unwrap();
+        let addr = bridge.addr();
+        let tok = bridge.token().to_string();
+        for i in 1..=2 {
+            let (status, _) = raw_http_post(
+                addr,
+                "/hook?agent=copilot",
+                Some(&tok),
+                &[],
+                &format!(r#"{{"n":{i}}}"#),
+            )
+            .await;
+            assert_eq!(status, 200);
+        }
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        bridge.install_daemon_bridge(1, tx);
+        // The replay must already be in the channel the instant the bridge becomes visible to
+        // live hooks; nothing can be interleaved ahead of it.
+        let mut replayed = Vec::new();
+        while let Ok(frame) = rx.try_recv() {
+            match frame {
+                AgentBridgeRunnerFrame::HookEvent { body, .. } => {
+                    replayed.push(String::from_utf8(body).unwrap());
+                }
+                other => panic!("expected HookEvent, got {other:?}"),
+            }
+        }
+        assert_eq!(replayed, vec![r#"{"n":1}"#, r#"{"n":2}"#]);
+
+        let live = tokio::spawn(async move {
+            raw_http_post(addr, "/hook?agent=copilot", Some(&tok), &[], r#"{"n":3}"#).await
+        });
+        match rx.recv().await.expect("live hook frame") {
+            AgentBridgeRunnerFrame::HookEvent { body, .. } => {
+                assert_eq!(String::from_utf8(body).unwrap(), r#"{"n":3}"#);
+            }
+            other => panic!("expected HookEvent, got {other:?}"),
+        }
+        let _ = live.await;
         bridge.shutdown();
     }
 

@@ -644,13 +644,18 @@ impl PtyPaneHost {
                     {
                         st.working_dir = os_cwd;
                     }
-                    let agent = if st.running && st.child_pid > 0 {
-                        detect_live_agent(st.child_pid)
+                    let scan = if st.running && st.child_pid > 0 {
+                        scan_live_agent(st.child_pid)
                     } else {
-                        None
+                        AgentScan::Absent
                     };
                     let cwd = (!st.working_dir.is_empty()).then(|| st.working_dir.clone());
-                    (cwd, agent, true)
+                    match scan {
+                        AgentScan::Found(agent) => (cwd, Some(agent), true),
+                        AgentScan::Absent => (cwd, None, true),
+                        // An incomplete scan is "not checked", never "no agent".
+                        AgentScan::Incomplete => (cwd, None, false),
+                    }
                 } else {
                     if st.trailing_probe_due.is_none()
                         && let Some(last) = st.last_os_probe
@@ -925,16 +930,48 @@ fn live_process_cwd(pid: u32) -> Option<String> {
 /// coding agent CLI (`copilot`, `opencode`, `claude`, `codex`, `gemini`, `aider`, etc.) is
 /// currently running directly or inside a shell.
 pub fn detect_live_agent(root_pid: u32) -> Option<String> {
+    match scan_live_agent(root_pid) {
+        AgentScan::Found(agent) => Some(agent),
+        AgentScan::Absent | AgentScan::Incomplete => None,
+    }
+}
+
+/// Result of scanning a PTY's descendant process tree for a coding agent CLI.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AgentScan {
+    Found(String),
+    /// The whole descendant tree was inspected and no agent is running.
+    Absent,
+    /// The scan hit its size/depth bound or could not read the process table, so the absence of
+    /// an agent is unknown (reported to the daemon as "not checked").
+    Incomplete,
+}
+
+const AGENT_SCAN_MAX_PROCS: usize = 64;
+const AGENT_SCAN_MAX_DEPTH: u8 = 5;
+
+pub fn scan_live_agent(root_pid: u32) -> AgentScan {
     #[cfg(target_os = "linux")]
     {
+        let read_children = |pid: u32| -> Vec<u32> {
+            let mut out = Vec::new();
+            if let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) {
+                for task in tasks.flatten() {
+                    if let Ok(raw) = std::fs::read_to_string(task.path().join("children")) {
+                        out.extend(raw.split_whitespace().filter_map(|t| t.parse::<u32>().ok()));
+                    }
+                }
+            }
+            out
+        };
         let mut queue = std::collections::VecDeque::new();
         let mut visited = std::collections::HashSet::new();
         queue.push_back((root_pid, 0u8));
         visited.insert(root_pid);
 
         while let Some((pid, depth)) = queue.pop_front() {
-            if visited.len() > 64 {
-                break;
+            if visited.len() > AGENT_SCAN_MAX_PROCS {
+                return AgentScan::Incomplete;
             }
             let comm = std::fs::read_to_string(format!("/proc/{pid}/comm"))
                 .unwrap_or_default()
@@ -947,49 +984,51 @@ pub fn detect_live_agent(root_pid: u32) -> Option<String> {
                 .map(|s| String::from_utf8_lossy(s).into_owned())
                 .collect();
             if let Some(agent) = detect_agent_from_argv(&comm, &argv) {
-                return Some(agent.to_string());
+                return AgentScan::Found(agent.to_string());
             }
-            if depth >= 5 {
+            let children = read_children(pid);
+            if depth >= AGENT_SCAN_MAX_DEPTH {
+                if !children.is_empty() {
+                    return AgentScan::Incomplete;
+                }
                 continue;
             }
-            // Fast O(children) traversal via `/proc/<pid>/task/*/children`.
-            if let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) {
-                for task in tasks.flatten() {
-                    let children_path = task.path().join("children");
-                    if let Ok(raw) = std::fs::read_to_string(children_path) {
-                        for tok in raw.split_whitespace() {
-                            if let Ok(child_pid) = tok.parse::<u32>()
-                                && visited.insert(child_pid)
-                            {
-                                queue.push_back((child_pid, depth + 1));
-                            }
-                        }
-                    }
+            for child_pid in children {
+                if visited.insert(child_pid) {
+                    queue.push_back((child_pid, depth + 1));
                 }
             }
         }
-        None
+        AgentScan::Absent
     }
     #[cfg(target_os = "windows")]
     {
-        detect_live_agent_windows(root_pid)
+        scan_live_agent_windows(root_pid)
     }
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
         let _ = root_pid;
-        None
+        AgentScan::Incomplete
     }
 }
 
-#[cfg(any(target_os = "windows", test))]
+#[cfg(test)]
 fn detect_live_agent_from_snapshot(
     root_pid: u32,
     entries: &[(u32, u32, String)],
 ) -> Option<String> {
+    match scan_live_agent_from_snapshot(root_pid, entries) {
+        AgentScan::Found(agent) => Some(agent),
+        AgentScan::Absent | AgentScan::Incomplete => None,
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn scan_live_agent_from_snapshot(root_pid: u32, entries: &[(u32, u32, String)]) -> AgentScan {
     use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
     if root_pid == 0 {
-        return None;
+        return AgentScan::Absent;
     }
 
     let mut exe_by_pid: HashMap<u32, &str> = HashMap::with_capacity(entries.len());
@@ -1005,7 +1044,7 @@ fn detect_live_agent_from_snapshot(
     if let Some(root_exe) = exe_by_pid.get(&root_pid)
         && let Some(agent) = tmate_domain::detect_agent_from_exe_name(root_exe)
     {
-        return Some(agent.to_string());
+        return AgentScan::Found(agent.to_string());
     }
 
     let mut queue = VecDeque::new();
@@ -1014,25 +1053,26 @@ fn detect_live_agent_from_snapshot(
     visited.insert(root_pid);
 
     while let Some((pid, depth)) = queue.pop_front() {
-        if visited.len() > 64 || depth >= 5 {
+        let Some(kids) = children.get(&pid) else {
             continue;
+        };
+        if visited.len() > AGENT_SCAN_MAX_PROCS || depth >= AGENT_SCAN_MAX_DEPTH {
+            return AgentScan::Incomplete;
         }
-        if let Some(kids) = children.get(&pid) {
-            for (child_pid, exe) in kids {
-                if let Some(agent) = tmate_domain::detect_agent_from_exe_name(exe) {
-                    return Some(agent.to_string());
-                }
-                if visited.insert(*child_pid) {
-                    queue.push_back((*child_pid, depth + 1));
-                }
+        for (child_pid, exe) in kids {
+            if let Some(agent) = tmate_domain::detect_agent_from_exe_name(exe) {
+                return AgentScan::Found(agent.to_string());
+            }
+            if visited.insert(*child_pid) {
+                queue.push_back((*child_pid, depth + 1));
             }
         }
     }
-    None
+    AgentScan::Absent
 }
 
 #[cfg(target_os = "windows")]
-fn detect_live_agent_windows(root_pid: u32) -> Option<String> {
+fn scan_live_agent_windows(root_pid: u32) -> AgentScan {
     use std::ffi::c_void;
 
     const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
@@ -1060,12 +1100,12 @@ fn detect_live_agent_windows(root_pid: u32) -> Option<String> {
     }
 
     if root_pid == 0 {
-        return None;
+        return AgentScan::Absent;
     }
 
     let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     if snap.is_null() || snap == INVALID_HANDLE_VALUE {
-        return None;
+        return AgentScan::Incomplete;
     }
 
     let mut entries: Vec<(u32, u32, String)> = Vec::new();
@@ -1097,7 +1137,7 @@ fn detect_live_agent_windows(root_pid: u32) -> Option<String> {
         CloseHandle(snap);
     }
 
-    detect_live_agent_from_snapshot(root_pid, &entries)
+    scan_live_agent_from_snapshot(root_pid, &entries)
 }
 
 /// Match a process's `comm` and `argv` against known coding agent CLIs.
@@ -1233,15 +1273,19 @@ impl PtyPaneHost {
         if budget == 0 {
             return resp;
         }
+        // Long-poll only an empty frame that carries no observation; a frame from a trailing
+        // probe (even with an incomplete agent scan) returns now so its cwd is not dropped.
         if let RunnerResponse::Output {
             ref data,
             exited,
             detected_agent_checked,
+            ref working_dir,
             ..
         } = resp
             && data.is_empty()
             && !exited
             && !detected_agent_checked
+            && working_dir.is_none()
         {
             let mut wait_dur = std::time::Duration::from_millis(budget);
             if let Some(due) = self
@@ -1504,6 +1548,73 @@ mod tests {
     }
 
     #[test]
+    fn agent_scan_reports_incomplete_instead_of_absent_when_bounded() {
+        let plain = vec![
+            (200, 100, "pwsh.exe".to_string()),
+            (210, 200, "git.exe".to_string()),
+        ];
+        assert_eq!(
+            scan_live_agent_from_snapshot(200, &plain),
+            AgentScan::Absent
+        );
+
+        // Agent below the depth bound: absence is unknown, not confirmed.
+        let mut deep = vec![(200, 100, "pwsh.exe".to_string())];
+        for depth in 1..=7u32 {
+            deep.push((200 + depth, 199 + depth, "pwsh.exe".to_string()));
+        }
+        deep.push((300, 207, "copilot.exe".to_string()));
+        assert_eq!(
+            scan_live_agent_from_snapshot(200, &deep),
+            AgentScan::Incomplete
+        );
+
+        // More descendants than the scan budget: unknown.
+        let mut wide = vec![(200, 100, "pwsh.exe".to_string())];
+        for i in 0..100u32 {
+            wide.push((1000 + i, 200, "node.exe".to_string()));
+            wide.push((5000 + i, 1000 + i, "node.exe".to_string()));
+        }
+        assert_eq!(
+            scan_live_agent_from_snapshot(200, &wide),
+            AgentScan::Incomplete
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_agent_scan_distinguishes_absent_from_incomplete() {
+        use std::os::unix::process::CommandExt;
+        let mut flat = std::process::Command::new("sh")
+            .args(["-c", "sleep 30 & wait"])
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert_eq!(scan_live_agent(flat.id()), AgentScan::Absent);
+        let _ = std::process::Command::new("kill")
+            .args(["-TERM", "--", &format!("-{}", flat.id())])
+            .status();
+        let _ = flat.wait();
+
+        // Seven nested shells (each waits, so none is exec-optimized away) exceed the depth bound.
+        let nest = r#"n=${N:-0}; if [ "$n" -lt 7 ]; then N=$((n+1)) sh -c "$S" & wait; else sleep 30 & wait; fi"#;
+        let mut deep = std::process::Command::new("sh")
+            .args(["-c", nest])
+            .env("S", nest)
+            .env_remove("N")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        assert_eq!(scan_live_agent(deep.id()), AgentScan::Incomplete);
+        let _ = std::process::Command::new("kill")
+            .args(["-TERM", "--", &format!("-{}", deep.id())])
+            .status();
+        let _ = deep.wait();
+    }
+
+    #[test]
     fn ring_buffer_tracks_monotonic_offsets_under_eviction() {
         let mut ring = OutputRingBuffer::new(1024);
         ring.push(&vec![b'a'; 1000]);
@@ -1596,6 +1707,71 @@ mod tests {
             "unexpected pty output: {last_text:?}"
         );
         assert!(last_offset > 0);
+    }
+
+    /// Review round 3 (P3): a trailing probe whose agent scan is incomplete still reports the
+    /// live cwd instead of long-polling it away.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn incomplete_agent_scan_still_reports_cwd_on_long_poll() {
+        let dir = tempdir().unwrap();
+        let host = PtyPaneHost::spawn(SpawnSpec {
+            runner_id: "run-incomplete".into(),
+            pane_id: "pane-incomplete".into(),
+            program: "/bin/sh".into(),
+            args: vec![
+                "-c".into(),
+                format!(
+                    "i=0; while [ $i -lt {} ]; do sleep 30 & i=$((i+1)); done; echo ready; wait",
+                    AGENT_SCAN_MAX_PROCS + 8
+                ),
+            ],
+            working_dir: dir.path().to_path_buf(),
+            env: BTreeMap::new(),
+            cols: 80,
+            rows: 24,
+            scrollback_lines: None,
+        })
+        .unwrap();
+        let mut offset = 0;
+        for _ in 0..100 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            if let RunnerResponse::Output {
+                data, next_offset, ..
+            } = host.read_output(0)
+            {
+                offset = next_offset;
+                if String::from_utf8_lossy(&data).contains("ready") {
+                    break;
+                }
+            }
+        }
+        let pid = host.state.lock().unwrap().child_pid;
+        assert!(matches!(scan_live_agent(pid), AgentScan::Incomplete));
+        {
+            let mut st = host.state.lock().unwrap();
+            let now = std::time::Instant::now();
+            st.working_dir.clear();
+            st.last_os_probe = Some(now - Duration::from_secs(1));
+            st.trailing_probe_due = Some(now - Duration::from_millis(1));
+        }
+        match host.read_output_async(offset, Some(300)).await {
+            RunnerResponse::Output {
+                data,
+                working_dir,
+                detected_agent_checked,
+                ..
+            } => {
+                assert!(data.is_empty());
+                assert!(!detected_agent_checked, "incomplete scan is not a check");
+                assert!(
+                    working_dir.is_some(),
+                    "cwd from the trailing probe was dropped"
+                );
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
+        host.terminate();
     }
 
     #[tokio::test]

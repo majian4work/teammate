@@ -472,7 +472,19 @@ pub fn parse_raw_agent_hook_payload(
     let kind = raw
         .get("kind")
         .and_then(|v| serde_json::from_value::<AgentHookEventKind>(v.clone()).ok())
-        .or_else(|| raw_event_name.as_deref().and_then(map_vendor_event_name));
+        .or_else(|| {
+            raw_event_name
+                .as_deref()
+                .and_then(map_vendor_event_name)
+                .map(|kind| match kind {
+                    // Vendors also fire SessionStart inside a running session (e.g. Claude after
+                    // context compaction); only a genuinely new session resets turn state.
+                    AgentHookEventKind::SessionStarted if !vendor_session_start_is_new(raw) => {
+                        AgentHookEventKind::Notification
+                    }
+                    other => other,
+                })
+        });
 
     let agent_session_id = raw
         .get("agent_session_id")
@@ -521,6 +533,17 @@ pub fn parse_raw_agent_hook_payload(
     }
 }
 
+/// True when a vendor `SessionStart` payload opens a new agent session that cannot be inside a
+/// running turn: Copilot `source: new|resume`, Claude `startup|resume|clear`, Codex
+/// `startup|resume`, Gemini `startup|resume|clear`. Claude's `compact` (which can fire mid-turn),
+/// a missing source, or an unknown value are not treated as a new session.
+fn vendor_session_start_is_new(raw: &Value) -> bool {
+    raw.get("source")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .is_some_and(|s| matches!(s.as_str(), "new" | "startup" | "resume" | "clear"))
+}
+
 /// Map vendor-specific hook event names across Copilot, Claude, Codex, and Gemini to canonical kinds.
 pub fn map_vendor_event_name(name: &str) -> Option<AgentHookEventKind> {
     let norm = name.trim().to_ascii_lowercase().replace(['_', '-'], "");
@@ -532,9 +555,11 @@ pub fn map_vendor_event_name(name: &str) -> Option<AgentHookEventKind> {
         "pretooluse" | "beforetool" | "toolstarted" => Some(AgentHookEventKind::ToolStarted),
         "posttooluse" | "aftertool" | "toolfinished" => Some(AgentHookEventKind::ToolFinished),
         "permissionrequest" | "approvalrequested" => Some(AgentHookEventKind::ApprovalRequested),
-        "stop" | "subagentstop" | "agentstop" | "afteragent" | "turncompleted" => {
+        "stop" | "agentstop" | "afteragent" | "turncompleted" => {
             Some(AgentHookEventKind::TurnCompleted)
         }
+        // A subagent finishing is not the end of the main agent's turn.
+        "subagentstop" => None,
         "sessionend" | "sessionended" => Some(AgentHookEventKind::SessionEnded),
         "notification" => Some(AgentHookEventKind::Notification),
         _ => None,
@@ -937,5 +962,50 @@ mod tests {
             "gemini",
             Some(AgentHookEventKind::TurnStarted)
         ));
+    }
+
+    #[test]
+    fn subagent_stop_does_not_complete_main_turn() {
+        for main_stop in ["Stop", "agentStop", "AfterAgent"] {
+            assert_eq!(
+                map_vendor_event_name(main_stop),
+                Some(AgentHookEventKind::TurnCompleted)
+            );
+        }
+        assert_eq!(map_vendor_event_name("SubagentStop"), None);
+        assert_eq!(map_vendor_event_name("subagentStop"), None);
+    }
+
+    #[test]
+    fn only_a_genuinely_new_session_start_resets_turn_state() {
+        let kind =
+            |raw: serde_json::Value| parse_raw_agent_hook_payload(None, Some("p"), &raw).kind;
+        for source in ["new", "startup", "resume", "clear", "Startup"] {
+            assert_eq!(
+                kind(serde_json::json!({ "hook_event_name": "SessionStart", "source": source })),
+                Some(AgentHookEventKind::SessionStarted),
+                "source {source}"
+            );
+        }
+        // Copilot camelCase payload as captured from Copilot CLI 1.0.129.
+        assert_eq!(
+            kind(serde_json::json!({ "hookEventName": "sessionStart", "source": "new" })),
+            Some(AgentHookEventKind::SessionStarted)
+        );
+        // Mid-session SessionStart (Claude after compaction), missing or unknown source: no reset.
+        for raw in [
+            serde_json::json!({ "hook_event_name": "SessionStart", "source": "compact" }),
+            serde_json::json!({ "hook_event_name": "SessionStart" }),
+            serde_json::json!({ "hook_event_name": "SessionStart", "source": "future" }),
+        ] {
+            let ev = parse_raw_agent_hook_payload(None, Some("p"), &raw);
+            assert_eq!(ev.kind, Some(AgentHookEventKind::Notification), "{raw}");
+            assert_eq!(ev.raw_event_name.as_deref(), Some("SessionStart"));
+        }
+        // An explicit canonical kind is trusted as-is.
+        assert_eq!(
+            kind(serde_json::json!({ "kind": "session_started" })),
+            Some(AgentHookEventKind::SessionStarted)
+        );
     }
 }

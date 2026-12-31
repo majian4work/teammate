@@ -571,36 +571,50 @@ impl TmateApp {
                     let ws_num_label = first_tab.workspace_label();
                     let ws_pane_ids: Vec<&str> = tabs.iter().map(|(_, s)| s.id.as_str()).collect();
                     let ws_dispatch_dot = self.sidebar_dispatch_dot_for_workspace(&ws_pane_ids, cx);
-                    let ws_attention_badge: Option<(Hsla, Option<String>)> = if tabs
-                        .iter()
-                        .any(|(_, s)| s.status == PaneStatus::NeedsApproval)
-                    {
-                        Some((
-                            cx.theme().warning,
-                            Some(t(loc, TextKey::NeedsYouJump).to_string()),
-                        ))
-                    } else if let Some(tool) = tabs.iter().find_map(|(_, s)| {
-                        s.active_tool.as_deref().filter(|t| !t.trim().is_empty())
-                    }) {
-                        Some((cx.theme().info, Some(crate::format_short_tool_label(tool))))
-                    } else if let Some(n) = crate::team_chat::pending_reports_for_panes(
-                        &self.pending_team_reports,
-                        &ws_pane_ids,
-                    ) {
-                        let label = t(loc, TextKey::TeamReportBadge);
-                        Some((
-                            cx.theme().primary,
-                            Some(if n > 1 {
-                                format!("{label} {n}")
-                            } else {
-                                label.to_string()
-                            }),
-                        ))
-                    } else if tabs.iter().any(|(_, s)| s.unread_completed) {
-                        Some((cx.theme().primary, None))
-                    } else {
-                        None
-                    };
+                    let ws_working = self.agent_activity_of(tabs.iter().map(|(_, s)| *s))
+                        == crate::views::agent_activity::AgentActivity::Working;
+                    // Single attention slot: (color, micro label, is_working_glyph).
+                    let ws_attention_badge: Option<(Hsla, Option<String>, bool)> =
+                        if tabs.iter().any(|(_, s)| {
+                            s.status == PaneStatus::NeedsApproval && self.pane_owner_online(s)
+                        }) {
+                            Some((
+                                cx.theme().warning,
+                                Some(t(loc, TextKey::NeedsYouJump).to_string()),
+                                false,
+                            ))
+                        } else if let Some(tool) = tabs.iter().find_map(|(_, s)| {
+                            crate::views::agent_activity::working_tool_label(
+                                s,
+                                self.pane_owner_online(s),
+                            )
+                        }) {
+                            Some((
+                                cx.theme().info,
+                                Some(crate::format_short_tool_label(tool)),
+                                true,
+                            ))
+                        } else if ws_working {
+                            Some((cx.theme().info, None, true))
+                        } else if let Some(n) = crate::team_chat::pending_reports_for_panes(
+                            &self.pending_team_reports,
+                            &ws_pane_ids,
+                        ) {
+                            let label = t(loc, TextKey::TeamReportBadge);
+                            Some((
+                                cx.theme().primary,
+                                Some(if n > 1 {
+                                    format!("{label} {n}")
+                                } else {
+                                    label.to_string()
+                                }),
+                                false,
+                            ))
+                        } else if tabs.iter().any(|(_, s)| s.unread_completed) {
+                            Some((cx.theme().primary, None, false))
+                        } else {
+                            None
+                        };
                     let ctx_group_id = first_tab.workspace_key().to_string();
 
                     let session_block = v_flex().pl_3().gap(px(2.0)).child(
@@ -729,18 +743,25 @@ impl TmateApp {
                                                     )
                                                     .when_some(
                                                         ws_attention_badge,
-                                                        |el, (dot_color, micro_label)| {
+                                                        |el, (dot_color, micro_label, working)| {
                                                             el.child(
                                                                 h_flex()
                                                                     .items_center()
                                                                     .gap(px(3.0))
-                                                                    .child(
+                                                                    .child(if working {
+                                                                        render_agent_working_glyph(
+                                                                            ("ws-working", first_idx),
+                                                                            dot_color,
+                                                                            loc,
+                                                                        )
+                                                                    } else {
                                                                         div()
                                                                             .flex_shrink_0()
                                                                             .size(px(6.0))
                                                                             .rounded_full()
-                                                                            .bg(dot_color),
-                                                                    )
+                                                                            .bg(dot_color)
+                                                                            .into_any_element()
+                                                                    })
                                                                     .when_some(
                                                                         micro_label,
                                                                         |inner, lbl| {

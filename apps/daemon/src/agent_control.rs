@@ -8,6 +8,7 @@
 //! - Pane identity is strictly bound to the L2 runner connection (`bound_pane_id`); forgeable
 //!   `X-Tmate-Pane-Id` / `?pane=` values are never trusted.
 
+use crate::handlers::panes::PaneUpdate;
 use crate::team_reports::TeamReportLease;
 use crate::{DAEMON_VERSION, TmatedEngine};
 use chrono::Utc;
@@ -85,6 +86,9 @@ pub struct AgentControlRuntime {
     seen_hooks: Mutex<HashMap<String, SeenHookWindow>>,
     /// Panes currently inside an active agent turn (`TurnStarted` without `TurnCompleted`).
     in_turn_panes: Mutex<HashSet<String>>,
+    /// Serializes "dedupe mark + apply" of runner-delivered hooks across bridges so a duplicate
+    /// delivery can never observe the mark before the first delivery has been applied.
+    hook_apply_lock: Mutex<()>,
     diagnostics: Mutex<DiagnosticsState>,
     turn_event_tx: broadcast::Sender<TurnEvent>,
 }
@@ -97,6 +101,7 @@ impl Default for AgentControlRuntime {
             bootstrapped_panes: Mutex::new(HashSet::new()),
             seen_hooks: Mutex::new(HashMap::new()),
             in_turn_panes: Mutex::new(HashSet::new()),
+            hook_apply_lock: Mutex::new(()),
             diagnostics: Mutex::new(DiagnosticsState::default()),
             turn_event_tx,
         }
@@ -204,6 +209,14 @@ impl AgentControlRuntime {
         let _ = self
             .turn_event_tx
             .send(TurnEvent::Completed(pane_id.to_string()));
+    }
+
+    /// Drop per-pane in-memory turn tracking once the pane is no longer live.
+    pub fn forget_pane(&self, pane_id: &str) {
+        self.in_turn_panes
+            .lock()
+            .expect("agent_control in_turn_panes lock")
+            .remove(pane_id);
     }
 
     pub fn subscribe_turn_events(&self) -> broadcast::Receiver<TurnEvent> {
@@ -431,6 +444,13 @@ pub async fn run_runner_agent_bridge(
                     expects_response,
                     ..
                 } => {
+                    // Hold the apply lock across "mark seen + apply" so a replayed duplicate on a
+                    // reconnected bridge waits until the first delivery is applied (sync section).
+                    let apply_guard = engine
+                        .agent_control
+                        .hook_apply_lock
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
                     let reply: BridgeOut = if !engine.agent_control.mark_hook_seen(&runner_id, seq)
                     {
                         // Duplicate snapshot replay for an already-applied (runner_id, seq).
@@ -479,6 +499,7 @@ pub async fn run_runner_agent_bridge(
                             AgentBridgeDaemonFrame::HookAck { seq }.into()
                         }
                     };
+                    drop(apply_guard);
                     if tx.send(reply).is_err() {
                         break;
                     }
@@ -1074,6 +1095,127 @@ pub async fn handle_runner_http_request(
     }
 }
 
+/// Pure owner-side hook state machine for one pane. Returns whether the record changed.
+///
+/// A tool event outside an active turn re-arms the turn only when the persisted record shows
+/// the turn was *not* explicitly closed (see [`pane_turn_closed`]), so late tool events after an
+/// explicit end never revive it, even across a daemon restart.
+fn apply_hook_event_to_pane(sess: &mut PaneRecord, event: &AgentHookEvent) -> bool {
+    // An exited/closed pane is final: late or replayed hooks must not revive it.
+    if !sess.status.is_live() {
+        return false;
+    }
+    let turn_closed = pane_turn_closed(sess);
+    let mut changed = false;
+    if sess.detected_agent.is_none()
+        && !event.agent_kind.is_empty()
+        && event.agent_kind != "unknown"
+    {
+        sess.detected_agent = Some(display_agent_name(&event.agent_kind).to_string());
+        changed = true;
+    }
+
+    match event.kind {
+        Some(AgentHookEventKind::SessionStarted) => {
+            // Only genuinely new sessions reach here (mid-session SessionStart such as
+            // compaction is mapped to Notification). A new session waits for input; pending
+            // approval / credential states are left to their own resolution events.
+            if sess.status == PaneStatus::Starting || sess.status == PaneStatus::Running {
+                sess.status = PaneStatus::Idle;
+            }
+            sess.active_tool = None;
+            sess.agent_turn_active = false;
+            changed = true;
+        }
+        Some(AgentHookEventKind::TurnStarted) => {
+            sess.status = PaneStatus::Running;
+            sess.unread_completed = false;
+            sess.agent_turn_active = true;
+            changed = true;
+        }
+        Some(AgentHookEventKind::ToolStarted) => {
+            if sess.agent_turn_active || !turn_closed {
+                sess.status = PaneStatus::Running;
+                sess.agent_turn_active = true;
+                sess.active_tool = event.tool_name.clone();
+                changed = true;
+            }
+        }
+        Some(AgentHookEventKind::ToolFinished) => {
+            if sess.agent_turn_active {
+                sess.status = PaneStatus::Running;
+            }
+            sess.active_tool = None;
+            changed = true;
+        }
+        Some(AgentHookEventKind::ApprovalRequested) => {
+            sess.status = PaneStatus::NeedsApproval;
+            if event.tool_name.is_some() {
+                sess.active_tool = event.tool_name.clone();
+            }
+            changed = true;
+        }
+        Some(AgentHookEventKind::TurnCompleted) => {
+            sess.status = PaneStatus::Idle;
+            sess.active_tool = None;
+            sess.unread_completed = true;
+            sess.agent_turn_active = false;
+            changed = true;
+        }
+        Some(AgentHookEventKind::SessionEnded) => {
+            if sess.runtime == tmate_domain::RuntimeKind::LoginShell {
+                // A manually launched agent exited back to the Login Shell; keep the
+                // shell pane running and clear `detected_agent`.
+                sess.detected_agent = None;
+                sess.status = PaneStatus::Running;
+            } else {
+                sess.status = PaneStatus::Completed;
+            }
+            sess.active_tool = None;
+            sess.agent_turn_active = false;
+            changed = true;
+        }
+        Some(AgentHookEventKind::Notification) => {
+            // A SessionStart demoted to Notification (compaction / missing source) never touches
+            // an in-flight turn, but a pane still `Starting` has no turn yet: the agent is up and
+            // waiting for input, as with a genuinely new session.
+            let is_session_start = event
+                .raw_event_name
+                .as_deref()
+                .and_then(tmate_agent_adapters::hooks::map_vendor_event_name)
+                == Some(AgentHookEventKind::SessionStarted);
+            if is_session_start && sess.status == PaneStatus::Starting && !sess.agent_turn_active {
+                sess.status = PaneStatus::Idle;
+                changed = true;
+            }
+        }
+        None => {}
+    }
+
+    changed
+}
+
+/// Whether the persisted record shows the last turn boundary was an explicit end. Derived only
+/// from owner-persisted fields so it survives a daemon restart:
+/// - `TurnCompleted` and a genuinely new `SessionStarted` leave the pane `Idle` (or keep a
+///   pending approval / credential state);
+/// - `SessionEnded` back to a Login Shell (or a confirmed process exit) clears `detected_agent`.
+///
+/// A record still `Starting`/`Running` with a detected agent but no active turn (e.g. upgraded
+/// mid-turn from a daemon that never persisted the flag) is *not* closed, so a tool event may
+/// re-arm it.
+fn pane_turn_closed(sess: &PaneRecord) -> bool {
+    if sess.agent_turn_active {
+        return false;
+    }
+    let agent_present = sess
+        .detected_agent
+        .as_deref()
+        .is_some_and(|a| !a.trim().is_empty());
+    let busy_status = sess.status == PaneStatus::Starting || sess.status == PaneStatus::Running;
+    !(busy_status && agent_present)
+}
+
 impl TmatedEngine {
     /// Apply a normalized Layer 1 [`AgentHookEvent`] to session state, event bus,
     /// deterministic Team Chat turn completion, and invisible `additionalContext` draining.
@@ -1101,88 +1243,23 @@ impl TmatedEngine {
             ..Default::default()
         };
 
-        if !event.pane_id.is_empty()
-            && let Ok(Some(mut sess)) = self.store.get_pane(&event.pane_id)
-        {
-            let mut changed = false;
-
-            if sess.detected_agent.is_none()
-                && !event.agent_kind.is_empty()
-                && event.agent_kind != "unknown"
+        if !event.pane_id.is_empty() {
+            // Atomic read-modify-write on the latest record (serialized with runner probes and
+            // output metadata) so a concurrent whole-record write can never revert this turn.
+            if let PaneUpdate::Failed(err) =
+                self.update_local_pane(&event.pane_id, |sess| apply_hook_event_to_pane(sess, event))
             {
-                sess.detected_agent = Some(display_agent_name(&event.agent_kind).to_string());
-                changed = true;
+                tracing::warn!(pane_id = %event.pane_id, error = %err, "failed to persist agent hook state");
             }
-
             match event.kind {
-                Some(AgentHookEventKind::SessionStarted) => {
-                    if sess.status == PaneStatus::Starting {
-                        sess.status = PaneStatus::Idle;
-                    }
-                    sess.active_tool = None;
-                    changed = true;
-                }
                 Some(AgentHookEventKind::TurnStarted) => {
-                    sess.status = PaneStatus::Running;
-                    sess.unread_completed = false;
-                    changed = true;
                     self.agent_control.notify_turn_started(&event.pane_id);
                 }
-                Some(AgentHookEventKind::ToolStarted) => {
-                    sess.status = PaneStatus::Running;
-                    sess.active_tool = event.tool_name.clone();
-                    changed = true;
-                }
-                Some(AgentHookEventKind::ToolFinished) => {
-                    sess.status = PaneStatus::Running;
-                    sess.active_tool = None;
-                    changed = true;
-                }
-                Some(AgentHookEventKind::ApprovalRequested) => {
-                    sess.status = PaneStatus::NeedsApproval;
-                    if event.tool_name.is_some() {
-                        sess.active_tool = event.tool_name.clone();
-                    }
-                    changed = true;
-                }
-                Some(AgentHookEventKind::TurnCompleted) => {
-                    sess.status = PaneStatus::Idle;
-                    sess.active_tool = None;
-                    sess.unread_completed = true;
-                    changed = true;
+                Some(AgentHookEventKind::TurnCompleted | AgentHookEventKind::SessionEnded) => {
                     self.agent_control.notify_turn_completed(&event.pane_id);
                 }
-                Some(AgentHookEventKind::SessionEnded) => {
-                    if sess.runtime == tmate_domain::RuntimeKind::LoginShell {
-                        // A manually launched agent exited back to the Login Shell; keep the
-                        // shell pane running and clear `detected_agent`.
-                        sess.detected_agent = None;
-                        sess.status = PaneStatus::Running;
-                    } else {
-                        sess.status = PaneStatus::Completed;
-                    }
-                    sess.active_tool = None;
-                    changed = true;
-                    self.agent_control.notify_turn_completed(&event.pane_id);
-                }
-                Some(AgentHookEventKind::Notification) | None => {}
+                _ => {}
             }
-
-            if changed {
-                sess.updated_at = Utc::now();
-                sess.version = sess.version.saturating_add(1);
-                let _ = self.persist_local_pane(&sess);
-            }
-        } else if matches!(event.kind, Some(AgentHookEventKind::TurnStarted))
-            && !event.pane_id.is_empty()
-        {
-            self.agent_control.notify_turn_started(&event.pane_id);
-        } else if matches!(
-            event.kind,
-            Some(AgentHookEventKind::TurnCompleted | AgentHookEventKind::SessionEnded)
-        ) && !event.pane_id.is_empty()
-        {
-            self.agent_control.notify_turn_completed(&event.pane_id);
         }
 
         if !event.pane_id.is_empty()
@@ -2419,6 +2496,346 @@ fn hex_val(b: u8) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod agent_turn_active {
+        use super::*;
+        use tmate_domain::RuntimeKind;
+
+        async fn engine() -> (tempfile::TempDir, std::sync::Arc<TmatedEngine>) {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let cfg = crate::DaemonConfig {
+                data_dir: dir.path().to_path_buf(),
+                config_dir: dir.path().to_path_buf(),
+                ipc_endpoint: dir.path().join("tm.sock").to_string_lossy().into_owned(),
+                mesh_listen_addr: "127.0.0.1:0".to_string(),
+                sandbox_mode: true,
+                node_name: Some("turn-test".to_string()),
+                runner_binary: None,
+                repo_root_hint: None,
+            };
+            let engine = TmatedEngine::initialize(cfg).await.expect("engine");
+            (dir, engine)
+        }
+
+        fn seed(engine: &TmatedEngine, id: &str, runtime: RuntimeKind) {
+            let pane = PaneRecord {
+                id: id.to_string(),
+                workspace_id: "ws-turn".to_string(),
+                server_id: "local".to_string(),
+                runtime,
+                detected_agent: Some("Copilot".to_string()),
+                status: PaneStatus::Running,
+                ..Default::default()
+            };
+            engine.persist_local_pane(&pane).unwrap();
+        }
+
+        fn hook(engine: &TmatedEngine, pane: &str, raw: &str) {
+            engine.process_agent_hook_event(&AgentHookEvent {
+                pane_id: pane.to_string(),
+                agent_kind: "copilot".to_string(),
+                kind: tmate_agent_adapters::hooks::map_vendor_event_name(raw),
+                raw_event_name: Some(raw.to_string()),
+                tool_name: Some("bash".to_string()),
+                ..Default::default()
+            });
+        }
+
+        fn get(engine: &TmatedEngine, pane: &str) -> PaneRecord {
+            engine.store.get_pane(pane).unwrap().unwrap()
+        }
+
+        #[tokio::test]
+        async fn turn_lifecycle_sets_and_clears_without_late_or_subagent_revival() {
+            let (_dir, engine) = engine().await;
+            seed(&engine, "pane-turn", RuntimeKind::LoginShell);
+            assert!(!get(&engine, "pane-turn").agent_turn_active);
+
+            hook(&engine, "pane-turn", "userPromptSubmitted");
+            let p = get(&engine, "pane-turn");
+            assert!(p.agent_turn_active && p.status == PaneStatus::Running);
+
+            hook(&engine, "pane-turn", "permissionRequest");
+            let p = get(&engine, "pane-turn");
+            assert!(p.agent_turn_active, "approval is still inside the turn");
+            assert_eq!(p.status, PaneStatus::NeedsApproval);
+
+            hook(&engine, "pane-turn", "subagentStop");
+            assert!(
+                get(&engine, "pane-turn").agent_turn_active,
+                "a subagent stop must not end the main turn"
+            );
+
+            hook(&engine, "pane-turn", "agentStop");
+            let p = get(&engine, "pane-turn");
+            assert!(!p.agent_turn_active);
+            assert_eq!(p.status, PaneStatus::Idle);
+
+            // Late tool events after the turn ended must not revive it.
+            hook(&engine, "pane-turn", "preToolUse");
+            hook(&engine, "pane-turn", "postToolUse");
+            let p = get(&engine, "pane-turn");
+            assert!(!p.agent_turn_active);
+            assert_eq!(p.status, PaneStatus::Idle);
+            assert_eq!(p.active_tool, None);
+
+            // A new agent session after a crash mid-turn starts idle.
+            hook(&engine, "pane-turn", "userPromptSubmitted");
+            hook(&engine, "pane-turn", "sessionStart");
+            let p = get(&engine, "pane-turn");
+            assert!(!p.agent_turn_active);
+            assert_eq!(p.status, PaneStatus::Idle);
+
+            // Session end back to the Login Shell clears it.
+            hook(&engine, "pane-turn", "userPromptSubmitted");
+            hook(&engine, "pane-turn", "sessionEnd");
+            let p = get(&engine, "pane-turn");
+            assert!(!p.agent_turn_active);
+            assert_eq!(p.detected_agent, None);
+        }
+
+        #[tokio::test]
+        async fn owner_persist_clears_flag_on_exit_or_agent_gone() {
+            let (_dir, engine) = engine().await;
+            seed(&engine, "pane-exit", RuntimeKind::CopilotCli);
+            seed(&engine, "pane-shell", RuntimeKind::LoginShell);
+            hook(&engine, "pane-exit", "userPromptSubmitted");
+            hook(&engine, "pane-shell", "userPromptSubmitted");
+
+            let mut exited = get(&engine, "pane-exit");
+            exited.status = PaneStatus::Failed;
+            engine.persist_local_pane(&exited).unwrap();
+            assert!(!get(&engine, "pane-exit").agent_turn_active);
+
+            // Process scan: the agent left the Login Shell without a SessionEnded hook.
+            let mut shell = get(&engine, "pane-shell");
+            shell.detected_agent = None;
+            engine.persist_local_pane(&shell).unwrap();
+            let p = get(&engine, "pane-shell");
+            assert!(!p.agent_turn_active);
+            assert_eq!(p.status, PaneStatus::Running);
+        }
+
+        fn raw_hook(engine: &TmatedEngine, pane: &str, raw: serde_json::Value) {
+            let event = tmate_agent_adapters::hooks::parse_raw_agent_hook_payload(
+                Some("copilot"),
+                Some(pane),
+                &raw,
+            );
+            engine.process_agent_hook_event(&event);
+        }
+
+        /// Review P1-2: a mid-turn SessionStart (compaction, missing/unknown source) keeps the
+        /// turn, tool and approval; a genuinely new session never clears a pending approval.
+        #[tokio::test]
+        async fn mid_session_start_keeps_turn_and_new_session_keeps_approval() {
+            let (_dir, engine) = engine().await;
+            seed(&engine, "pane-ss", RuntimeKind::LoginShell);
+            hook(&engine, "pane-ss", "userPromptSubmitted");
+            hook(&engine, "pane-ss", "preToolUse");
+            for raw in [
+                json!({ "hook_event_name": "SessionStart", "source": "compact" }),
+                json!({ "hook_event_name": "SessionStart" }),
+            ] {
+                raw_hook(&engine, "pane-ss", raw);
+                let p = get(&engine, "pane-ss");
+                assert!(
+                    p.agent_turn_active,
+                    "mid-turn SessionStart must not end the turn"
+                );
+                assert_eq!(p.active_tool.as_deref(), Some("bash"));
+                assert_eq!(p.status, PaneStatus::Running);
+            }
+            // Tool events keep refining the still-open turn.
+            hook(&engine, "pane-ss", "postToolUse");
+            hook(&engine, "pane-ss", "preToolUse");
+            assert_eq!(get(&engine, "pane-ss").active_tool.as_deref(), Some("bash"));
+
+            hook(&engine, "pane-ss", "permissionRequest");
+            raw_hook(
+                &engine,
+                "pane-ss",
+                json!({ "hook_event_name": "SessionStart", "source": "compact" }),
+            );
+            assert_eq!(get(&engine, "pane-ss").status, PaneStatus::NeedsApproval);
+            raw_hook(
+                &engine,
+                "pane-ss",
+                json!({ "hookEventName": "sessionStart", "source": "new" }),
+            );
+            let p = get(&engine, "pane-ss");
+            assert!(!p.agent_turn_active && p.active_tool.is_none());
+            assert_eq!(
+                p.status,
+                PaneStatus::NeedsApproval,
+                "approval is never silently dropped"
+            );
+        }
+
+        /// Review P3-2 / P1-3 recovery: a tool event re-arms a turn whose start this daemon never
+        /// saw (upgrade or conservative clear mid-turn), but never after an explicit turn end.
+        #[tokio::test]
+        async fn tool_event_rearms_unclosed_turn_but_not_after_explicit_end() {
+            let (_dir, engine) = engine().await;
+            seed(&engine, "pane-rearm", RuntimeKind::LoginShell);
+            // Fresh daemon (e.g. upgraded mid-turn): no TurnStarted seen, tool event arrives.
+            hook(&engine, "pane-rearm", "preToolUse");
+            let p = get(&engine, "pane-rearm");
+            assert!(p.agent_turn_active && p.status == PaneStatus::Running);
+            assert_eq!(p.active_tool.as_deref(), Some("bash"));
+
+            hook(&engine, "pane-rearm", "agentStop");
+            hook(&engine, "pane-rearm", "preToolUse");
+            let p = get(&engine, "pane-rearm");
+            assert!(!p.agent_turn_active, "late tool event after agentStop");
+            assert_eq!(p.status, PaneStatus::Idle);
+
+            raw_hook(
+                &engine,
+                "pane-rearm",
+                json!({ "hookEventName": "sessionStart", "source": "new" }),
+            );
+            hook(&engine, "pane-rearm", "preToolUse");
+            assert!(
+                !get(&engine, "pane-rearm").agent_turn_active,
+                "after a new session"
+            );
+
+            hook(&engine, "pane-rearm", "userPromptSubmitted");
+            hook(&engine, "pane-rearm", "preToolUse");
+            assert!(get(&engine, "pane-rearm").agent_turn_active);
+        }
+
+        /// Review round 3 (P2): the turn-closed guard lives in the persisted record, so a daemon
+        /// restart (fresh memory, same record) after a normal turn end never lets a late
+        /// ToolStarted light the pane, while a genuinely in-flight turn stays protected.
+        #[tokio::test]
+        async fn turn_closed_guard_survives_daemon_restart() {
+            let (_dir, before) = engine().await;
+            seed(&before, "pane-done", RuntimeKind::LoginShell);
+            seed(&before, "pane-busy", RuntimeKind::LoginShell);
+            hook(&before, "pane-done", "userPromptSubmitted");
+            hook(&before, "pane-done", "agentStop");
+            hook(&before, "pane-busy", "userPromptSubmitted");
+            let done = get(&before, "pane-done");
+            let busy = get(&before, "pane-busy");
+            assert!(!done.agent_turn_active && busy.agent_turn_active);
+
+            // Restarted daemon: same persisted records, no in-memory hook history.
+            let (_dir2, after) = engine().await;
+            after.persist_local_pane(&done).unwrap();
+            after.persist_local_pane(&busy).unwrap();
+
+            hook(&after, "pane-done", "preToolUse");
+            let p = get(&after, "pane-done");
+            assert!(!p.agent_turn_active, "late ToolStarted after restart");
+            assert!(p.active_tool.is_none());
+            assert_eq!(p.status, PaneStatus::Idle);
+
+            hook(&after, "pane-busy", "preToolUse");
+            let p = get(&after, "pane-busy");
+            assert!(p.agent_turn_active, "in-flight turn survives restart");
+            assert_eq!(p.active_tool.as_deref(), Some("bash"));
+            hook(&after, "pane-busy", "agentStop");
+            assert!(!get(&after, "pane-busy").agent_turn_active);
+
+            // Agent left the Login Shell before the restart: a late tool event stays dark.
+            hook(&after, "pane-busy", "userPromptSubmitted");
+            hook(&after, "pane-busy", "sessionEnd");
+            hook(&after, "pane-busy", "preToolUse");
+            assert!(!get(&after, "pane-busy").agent_turn_active);
+        }
+
+        /// Review round 3 (P3): a SessionStart without a recognised source still moves a pane
+        /// that is `Starting` to `Idle` (agent up, waiting for input) without opening a turn.
+        #[tokio::test]
+        async fn sourceless_session_start_settles_starting_pane() {
+            let (_dir, engine) = engine().await;
+            let mut pane = PaneRecord {
+                id: "pane-start".to_string(),
+                workspace_id: "ws-turn".to_string(),
+                server_id: "local".to_string(),
+                runtime: RuntimeKind::CopilotCli,
+                status: PaneStatus::Starting,
+                ..Default::default()
+            };
+            engine.persist_local_pane(&pane).unwrap();
+            raw_hook(
+                &engine,
+                "pane-start",
+                json!({ "hook_event_name": "SessionStart" }),
+            );
+            let p = get(&engine, "pane-start");
+            assert_eq!(p.status, PaneStatus::Idle);
+            assert!(!p.agent_turn_active);
+
+            pane.id = "pane-approve".to_string();
+            pane.status = PaneStatus::NeedsApproval;
+            engine.persist_local_pane(&pane).unwrap();
+            raw_hook(
+                &engine,
+                "pane-approve",
+                json!({ "hook_event_name": "SessionStart" }),
+            );
+            assert_eq!(
+                get(&engine, "pane-approve").status,
+                PaneStatus::NeedsApproval
+            );
+        }
+
+        /// Closing a pane drops its machine-local turn / scan tracking.
+        #[tokio::test]
+        async fn closing_pane_forgets_in_memory_tracking() {
+            let (_dir, engine) = engine().await;
+            seed(&engine, "pane-forget", RuntimeKind::LoginShell);
+            hook(&engine, "pane-forget", "userPromptSubmitted");
+            engine
+                .agent_scan_seen
+                .lock()
+                .unwrap()
+                .insert("pane-forget".into(), String::new());
+            assert!(engine.agent_control.is_in_turn("pane-forget"));
+            let mut closed = get(&engine, "pane-forget");
+            closed.status = PaneStatus::Completed;
+            engine.persist_local_pane(&closed).unwrap();
+            assert!(!engine.agent_control.is_in_turn("pane-forget"));
+            assert!(
+                !engine
+                    .agent_scan_seen
+                    .lock()
+                    .unwrap()
+                    .contains_key("pane-forget")
+            );
+        }
+
+        /// Review P2-B: late or replayed hooks never revive a closed / exited pane.
+        #[tokio::test]
+        async fn late_hooks_never_revive_a_closed_pane() {
+            let (_dir, engine) = engine().await;
+            seed(&engine, "pane-closed", RuntimeKind::LoginShell);
+            let mut closed = get(&engine, "pane-closed");
+            closed.status = PaneStatus::Completed;
+            closed.runner_socket = None;
+            engine.persist_local_pane(&closed).unwrap();
+            let before = get(&engine, "pane-closed");
+            for raw in [
+                "userPromptSubmitted",
+                "preToolUse",
+                "permissionRequest",
+                "postToolUse",
+                "agentStop",
+                "sessionStart",
+                "sessionEnd",
+            ] {
+                hook(&engine, "pane-closed", raw);
+            }
+            let after = get(&engine, "pane-closed");
+            assert_eq!(after.status, PaneStatus::Completed);
+            assert_eq!(after.version, before.version);
+            assert!(!after.agent_turn_active && after.active_tool.is_none());
+            assert!(!after.unread_completed);
+        }
+    }
 
     #[test]
     fn mcp_tool_definitions_expose_core_mesh_tools() {
