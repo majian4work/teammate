@@ -206,3 +206,10 @@ This log records every user-approved architectural or ownership change governed 
 - **Previous design**: `crates/forge` + `PrRecord` provided repo-grouped GitHub PR tracking via `gh` CLI and automatic PR URL scanning from terminal output, gated behind `Settings -> Labs -> Pull Requests`.
 - **Reason**: PR tracking is outside Teammate's core lightweight multi-machine terminal/agent workbench scope and should not be frozen into Epoch 1 protocol before `v0.4.0` (removed directly without `COMPAT` shims).
 - **Approver**: `@majian4work` (user)
+
+## 2026-12-30 — Agent Delegation Tree (Pane Spawn Provenance)
+
+- **Decision**: Add parent → child pane spawn provenance on top of the existing Dispatch subsystem: `tmate_open_pane` gains `task` / `parent` / `close_when_done`, new MCP tools `tmate_await_children` / `tmate_list_children`, optional `Dispatch.blocked_reason`; children always exit with their parent; depth limit 3 and at most 8 live children per parent; children stay in their real Workspace/Tab (indented under the parent tab in the same Workspace, `↳ parent` marker across Workspaces/Servers). Full draft: `docs/design/todo/DELEGATION_TREE.md`.
+- **Previous design**: Agents could open panes and send Dispatches, but no structured parent/child relationship, child status aggregation, or lifecycle coupling existed.
+- **Reason**: Lets agents split work into sub-tasks reliably while the user sees who delegated what at a glance, without adding a new panel or a template/role library.
+- **Approver**: `@majian4work` (user)

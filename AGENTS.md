@@ -147,6 +147,21 @@ prioritized backlog, hand user-approved items to a coding session (one commit pe
   runner, protocol, storage, Mesh, or terminal rendering. Measured baselines, sandbox fault injection only.
 - Every finding that breaks an existing rule or regresses a baseline gets an automated regression guard.
 
+### Multi-Agent Roles
+
+When several agents develop Teammate together (see the **`dev-team`** skill, `.agents/skills/dev-team/SKILL.md`):
+
+- **Separate roles**: one **lead** (talks to the user, designs, writes specs, dispatches, reviews, pushes), one or more
+  **implementers** (write code + tests in their own working tree, commit locally, never push), a **reviewer**
+  (diagnosis only), and a **milestone auditor** (deep audit before each tag).
+- **Reviewer ≠ implementer model**: the reviewing model MUST differ from the model that wrote the code. Changes touching
+  concurrency, protocol (`L0`–`L3`), storage, upgrade, or security get a second, cross-model review round.
+- **Reviewers diagnose, never patch**: review findings go back to the implementer; code written by a reviewer is never
+  merged directly.
+- **The Design Change Gate (§0) still applies**: no agent role may approve a design change; only the user can.
+- **One source of truth for work**: every scheduled item lives in one shared backlog owned by the lead; handoffs between
+  sessions must carry the full backlog (status, dependencies, design-doc links), never a summary.
+
 ### Pre-Tag Release Gate (L0 & Design Decisions)
 
 Before cutting the first release of, or any release changing, the L0 protocol:
