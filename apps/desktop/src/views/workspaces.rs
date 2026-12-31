@@ -570,6 +570,36 @@ impl TmateApp {
                         self.workspace_owner_num(&gid),
                         tabs.iter().map(|(_, s)| s.workspace_num),
                     ));
+                    let ws_pane_ids: Vec<&str> = tabs.iter().map(|(_, s)| s.id.as_str()).collect();
+                    let ws_member_alias: Option<SharedString> = super::chrome::member_alias_label(
+                        &self.snapshot.teams,
+                        Some(first_tab.workspace_key()),
+                        &ws_pane_ids,
+                        self.workspace_record_for_key(first_tab.workspace_key())
+                            .and_then(|w| w.lead_pane_id.as_deref()),
+                        &session_name,
+                    )
+                    .map(SharedString::from);
+                    // Zero gap: the lock and alias carry their own leading space, so a 0-wide
+                    // alias leaves the name exactly the room it has without one.
+                    let ws_name_el = h_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .items_center()
+                        .overflow_hidden()
+                        .child(div().text_xs().truncate().child(session_name))
+                        .when(is_name_locked, |el| {
+                            el.child(
+                                div().flex_shrink_0().pl_1p5().child(
+                                    Icon::new(gpui_kit::assets::IconName::Lock)
+                                        .size(px(10.0))
+                                        .text_color(cx.theme().muted_foreground),
+                                ),
+                            )
+                        })
+                        .when_some(ws_member_alias, |el, alias| {
+                            el.child(super::chrome::member_alias_element(alias, px(6.0), cx))
+                        });
                     let ws_panes_online: Vec<(&tmate_domain::PaneRecord, bool)> = tabs
                         .iter()
                         .map(|(_, s)| (*s, self.pane_owner_online(s)))
@@ -656,23 +686,7 @@ impl TmateApp {
                                                         .text_color(term_icon_color)
                                                         .into_any_element()
                                                     })
-                                                    .child(
-                                                        div()
-                                                            .text_xs()
-                                                            .truncate()
-                                                            .child(session_name),
-                                                    )
-                                                    .when(is_name_locked, |el| {
-                                                        el.child(
-                                                            Icon::new(
-                                                                gpui_kit::assets::IconName::Lock,
-                                                            )
-                                                            .size(px(10.0))
-                                                            .text_color(
-                                                                cx.theme().muted_foreground,
-                                                            ),
-                                                        )
-                                                    }),
+                                                    .child(ws_name_el),
                                             )
                                             .child(
                                                 h_flex()

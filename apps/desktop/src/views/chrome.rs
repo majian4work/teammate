@@ -609,6 +609,16 @@ impl TmateApp {
                 let full_cwd = self.pane_display_cwd(sess);
                 let full_addr = self.pane_tab_addr_label(sess);
                 let team_memberships = pane_team_memberships(&self.snapshot.teams, sess);
+                let tab_pane_ids: Vec<&str> = tab_panes.iter().map(|s| s.id.as_str()).collect();
+                let tab_member_alias: Option<SharedString> = member_alias_label(
+                    &self.snapshot.teams,
+                    None,
+                    &tab_pane_ids,
+                    self.workspace_record_for_key(sess.workspace_key())
+                        .and_then(|w| w.lead_pane_id.as_deref()),
+                    &dir_label,
+                )
+                .map(SharedString::from);
 
                 let attention_indicator = tab_status.map(|status| {
                     use crate::views::agent_activity::{
@@ -782,13 +792,21 @@ impl TmateApp {
                         .hover(|s| s.bg(cx.theme().secondary).text_color(cx.theme().foreground))
                 };
 
-                let title_el = div()
+                let title_el = h_flex()
                     .flex_1()
                     .min_w_0()
-                    .text_xs()
-                    .font_medium()
-                    .truncate()
-                    .child(dir_label)
+                    .items_center()
+                    .child(
+                        div()
+                            .min_w_0()
+                            .text_xs()
+                            .font_medium()
+                            .truncate()
+                            .child(dir_label),
+                    )
+                    .when_some(tab_member_alias, |el, alias| {
+                        el.child(member_alias_element(alias, px(4.0), cx))
+                    })
                     .into_any_element();
 
                 let tab_num_label = sess.tab_label();
@@ -1804,6 +1822,104 @@ pub(crate) fn compute_sessions_tabs_width(
     remaining.max(0.0)
 }
 
+/// Width cap for the `@alias` label next to a sidebar Workspace name or Tab title.
+pub(crate) const MEMBER_ALIAS_MAX_W: f32 = 88.0;
+
+/// The `@alias` label after a sidebar Workspace name or Tab title. With a zero flex basis it takes
+/// only the width the name leaves over (up to [`MEMBER_ALIAS_MAX_W`]): a tight row truncates the
+/// alias away before the name gives up a single pixel. The `lead` space before it lives inside
+/// the clipped box, so the parent row has no gap for it and a 0-wide alias costs the name nothing.
+pub(crate) fn member_alias_element(alias: SharedString, lead: Pixels, cx: &App) -> Div {
+    div()
+        .flex_basis(px(0.0))
+        .flex_grow(1.0)
+        .min_w_0()
+        .max_w(px(MEMBER_ALIAS_MAX_W) + lead)
+        .overflow_hidden()
+        .child(
+            div()
+                .w_full()
+                .pl(lead)
+                .text_xs()
+                .text_color(cx.theme().primary)
+                .truncate()
+                .child(alias),
+        )
+}
+
+/// User-facing member alias without a leading `@`; `None` when empty or an internal ID fallback.
+pub(crate) fn member_display_alias(member: &tmate_domain::TeamMember) -> Option<&str> {
+    let alias = member.alias.trim().trim_start_matches('@');
+    if alias.is_empty() || alias.starts_with("pane-") || alias.starts_with("ws-") {
+        None
+    } else {
+        Some(alias)
+    }
+}
+
+/// Team member aliases (without `@`) for a sidebar Workspace row or a Tab, matched strictly by
+/// stable IDs: a member counts when its `workspace_id` equals `ws_id` (Workspace rows only) or its
+/// bound `pane_id` is one of `pane_ids`. Never matched by name or path.
+///
+/// Order is stable across redraws: the alias bound to the Workspace's Lead pane first, then the
+/// rest by case-insensitive alphabetical order. Aliases are deduplicated case-insensitively, and
+/// an alias equal to `shown_name` (ignoring case and a leading `@` on either side) is omitted so
+/// the label never repeats the name.
+pub(crate) fn member_aliases(
+    teams: &[tmate_domain::Team],
+    ws_id: Option<&str>,
+    pane_ids: &[&str],
+    lead_pane_id: Option<&str>,
+    shown_name: &str,
+) -> Vec<String> {
+    let shown_name = shown_name.trim().trim_start_matches('@');
+    let mut found: Vec<(bool, String)> = Vec::new();
+    for member in teams.iter().flat_map(|t| t.members.iter()) {
+        let bound_pane = member.pane_id.as_deref().filter(|pid| !pid.is_empty());
+        let by_ws = ws_id.is_some_and(|ws| !ws.is_empty() && member.workspace_id == ws);
+        let by_pane = bound_pane.is_some_and(|pid| pane_ids.contains(&pid));
+        if !(by_ws || by_pane) {
+            continue;
+        }
+        let Some(alias) = member_display_alias(member) else {
+            continue;
+        };
+        if alias.eq_ignore_ascii_case(shown_name) {
+            continue;
+        }
+        let on_lead = by_pane && bound_pane == lead_pane_id;
+        found.push((on_lead, alias.to_string()));
+    }
+    found.sort_by(|(lead_a, a), (lead_b, b)| {
+        (!lead_a, a.to_ascii_lowercase(), a).cmp(&(!lead_b, b.to_ascii_lowercase(), b))
+    });
+    let mut aliases: Vec<String> = Vec::new();
+    for (_, alias) in found {
+        if !aliases.iter().any(|a| a.eq_ignore_ascii_case(&alias)) {
+            aliases.push(alias);
+        }
+    }
+    aliases
+}
+
+/// One-line `@alias` label (space-separated in [`member_aliases`] order); `None` when empty.
+pub(crate) fn member_alias_label(
+    teams: &[tmate_domain::Team],
+    ws_id: Option<&str>,
+    pane_ids: &[&str],
+    lead_pane_id: Option<&str>,
+    shown_name: &str,
+) -> Option<String> {
+    let aliases = member_aliases(teams, ws_id, pane_ids, lead_pane_id, shown_name);
+    (!aliases.is_empty()).then(|| {
+        aliases
+            .iter()
+            .map(|a| format!("@{a}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    })
+}
+
 /// Format all Team memberships for a pane as display lines (`"TeamName · @alias"` or `"TeamName"`).
 pub(crate) fn pane_team_memberships(
     teams: &[tmate_domain::Team],
@@ -1828,12 +1944,9 @@ pub(crate) fn pane_team_memberships(
             } else {
                 team_name
             };
-            let alias = member.alias.trim().trim_start_matches('@');
-            let line = if alias.is_empty() || alias.starts_with("pane-") || alias.starts_with("ws-")
-            {
-                team_label.to_string()
-            } else {
-                format!("{team_label} · @{alias}")
+            let line = match member_display_alias(member) {
+                Some(alias) => format!("{team_label} · @{alias}"),
+                None => team_label.to_string(),
             };
             if !lines.contains(&line) {
                 lines.push(line);
@@ -2091,5 +2204,400 @@ mod tests {
             ..Default::default()
         };
         assert!(super::pane_team_memberships(&teams, &orphan).is_empty());
+    }
+
+    fn alias_member(ws: &str, pane: Option<&str>, alias: &str) -> tmate_domain::TeamMember {
+        tmate_domain::TeamMember {
+            id: format!("m-{ws}-{alias}"),
+            server_id: "local".to_string(),
+            workspace_id: ws.to_string(),
+            pane_id: pane.map(str::to_string),
+            alias: alias.to_string(),
+            ..Default::default()
+        }
+    }
+
+    fn alias_team(id: &str, members: Vec<tmate_domain::TeamMember>) -> tmate_domain::Team {
+        tmate_domain::Team {
+            id: id.to_string(),
+            name: id.to_string(),
+            members,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn member_aliases_distinguish_same_named_workspaces_by_stable_id() {
+        use super::{member_alias_label, member_aliases};
+        // w5 / w7 share name and root path; only their `ws-*` IDs differ.
+        let mut teams = vec![alias_team(
+            "team-dev",
+            vec![
+                alias_member("ws-w5", None, "lead"),
+                alias_member("ws-w7", None, "@dev-linux"),
+            ],
+        )];
+        assert_eq!(
+            member_alias_label(&teams, Some("ws-w5"), &["pane-a"], None, "teammate"),
+            Some("@lead".into())
+        );
+        assert_eq!(
+            member_alias_label(&teams, Some("ws-w7"), &["pane-b"], None, "teammate"),
+            Some("@dev-linux".into())
+        );
+        // No membership, or only internal-ID fallbacks: the row stays unchanged.
+        assert_eq!(
+            member_alias_label(&teams, Some("ws-w9"), &["pane-c"], None, "teammate"),
+            None
+        );
+        teams[0]
+            .members
+            .push(alias_member("ws-w9", None, "pane-1234"));
+        teams[0].members.push(alias_member("ws-w9", None, "  "));
+        assert!(member_aliases(&teams, Some("ws-w9"), &["pane-c"], None, "x").is_empty());
+        assert!(member_aliases(&teams, Some(""), &[], None, "x").is_empty());
+        // Tabs pass no Workspace ID: Workspace-bound members do not label a Tab.
+        assert!(member_aliases(&teams, None, &["pane-a"], None, "x").is_empty());
+
+        // Rename then removal follow the synced Team data.
+        teams[0].members[0].alias = "reviewer".to_string();
+        assert_eq!(
+            member_aliases(&teams, Some("ws-w5"), &["pane-a"], None, "teammate"),
+            vec!["reviewer".to_string()]
+        );
+        teams[0].members.remove(0);
+        assert!(member_aliases(&teams, Some("ws-w5"), &["pane-a"], None, "teammate").is_empty());
+    }
+
+    #[test]
+    fn member_aliases_omit_the_shown_name_ignoring_case() {
+        use super::{member_alias_label, member_aliases};
+        let teams = vec![alias_team(
+            "team-a",
+            vec![
+                alias_member("ws-w5", None, "@Lead"),
+                alias_member("", Some("pane-b"), "dev"),
+            ],
+        )];
+        assert_eq!(
+            member_aliases(&teams, Some("ws-w5"), &["pane-b"], None, " lead "),
+            vec!["dev".to_string()]
+        );
+        assert_eq!(
+            member_alias_label(&teams, Some("ws-w5"), &["pane-b"], None, "DEV"),
+            Some("@Lead".into())
+        );
+        // A name that merely contains the alias keeps it.
+        assert_eq!(
+            member_alias_label(&teams, None, &["pane-b"], None, "dev-box"),
+            Some("@dev".into())
+        );
+        let only = vec![alias_team("t", vec![alias_member("ws-w5", None, "lead")])];
+        assert_eq!(
+            member_alias_label(&only, Some("ws-w5"), &[], None, "LEAD"),
+            None
+        );
+        // A title that itself carries `@` never renders as `@Lead @lead`.
+        assert_eq!(
+            member_alias_label(&only, Some("ws-w5"), &[], None, "@Lead"),
+            None
+        );
+        assert_eq!(
+            member_alias_label(&teams, Some("ws-w5"), &["pane-b"], None, " @dev "),
+            Some("@Lead".into())
+        );
+    }
+
+    #[test]
+    fn member_aliases_put_the_lead_pane_first_then_sort_and_dedupe() {
+        use super::{member_alias_label, member_aliases};
+        let teams = vec![
+            alias_team(
+                "team-a",
+                vec![
+                    alias_member("", Some("pane-z"), "zeta"),
+                    alias_member("ws-w5", None, "Beta"),
+                    alias_member("", Some("pane-lead"), "omega"),
+                ],
+            ),
+            // Same aliases in another Team are shown once; case differences do not duplicate.
+            alias_team(
+                "team-b",
+                vec![
+                    alias_member("ws-w5", None, "alpha"),
+                    alias_member("", Some("pane-z"), "ZETA"),
+                    alias_member("ws-w5", None, "beta"),
+                ],
+            ),
+        ];
+        let panes = ["pane-z", "pane-lead"];
+        assert_eq!(
+            member_aliases(&teams, Some("ws-w5"), &panes, Some("pane-lead"), "teammate"),
+            vec!["omega", "alpha", "Beta", "ZETA"]
+        );
+        assert_eq!(
+            member_alias_label(&teams, Some("ws-w5"), &panes, Some("pane-lead"), "teammate"),
+            Some("@omega @alpha @Beta @ZETA".into())
+        );
+        // Without a Lead pane every alias is alphabetical; member order never matters.
+        let mut reversed = teams.clone();
+        reversed.reverse();
+        for t in &mut reversed {
+            t.members.reverse();
+        }
+        for ts in [&teams, &reversed] {
+            assert_eq!(
+                member_aliases(ts, Some("ws-w5"), &panes, None, "teammate"),
+                vec!["alpha", "Beta", "omega", "ZETA"]
+            );
+        }
+        // The Lead pane only leads when it belongs to the given panes.
+        assert_eq!(
+            member_aliases(&teams, None, &["pane-z"], Some("pane-lead"), "t"),
+            vec!["ZETA"]
+        );
+        // A Workspace-bound member is not the Lead pane's alias even if the IDs line up oddly.
+        let ws_only = vec![alias_team(
+            "t",
+            vec![
+                alias_member("ws-w5", None, "bb"),
+                alias_member("", Some("pane-lead"), "cc"),
+            ],
+        )];
+        assert_eq!(
+            member_aliases(
+                &ws_only,
+                Some("ws-w5"),
+                &["pane-lead"],
+                Some("pane-lead"),
+                "t"
+            ),
+            vec!["cc", "bb"]
+        );
+        // An empty Workspace ID never matches pane-bound members lacking a `workspace_id`.
+        assert_eq!(
+            member_aliases(&ws_only, Some(""), &[], Some("pane-lead"), "t"),
+            Vec::<String>::new()
+        );
+        // A member matched by its Workspace whose bound pane (the Lead) is not among the live
+        // panes is not treated as the Lead pane's alias.
+        let stale_lead = vec![alias_team(
+            "t",
+            vec![
+                alias_member("ws-w5", Some("pane-gone"), "zz"),
+                alias_member("ws-w5", None, "aa"),
+            ],
+        )];
+        assert_eq!(
+            member_aliases(
+                &stale_lead,
+                Some("ws-w5"),
+                &["pane-x"],
+                Some("pane-gone"),
+                "t"
+            ),
+            vec!["aa", "zz"]
+        );
+        // A pane-bound member matches even when its `workspace_id` is missing.
+        assert_eq!(
+            member_aliases(&ws_only, Some("ws-w6"), &["pane-lead"], None, "t"),
+            vec!["cc"]
+        );
+    }
+
+    #[test]
+    fn member_alias_label_is_wired_into_sidebar_rows_and_tab_titles() {
+        let chrome_rs = include_str!("chrome.rs");
+        let ws_rs = include_str!("workspaces.rs");
+        // Sidebar row: matched by ws-* and the row's panes, Lead pane first, name omitted.
+        assert!(ws_rs.contains(
+            "super::chrome::member_alias_label(\n                        &self.snapshot.teams,\n                        Some(first_tab.workspace_key()),\n                        &ws_pane_ids,"
+        ));
+        assert!(ws_rs.contains(
+            ".and_then(|w| w.lead_pane_id.as_deref()),\n                        &session_name,"
+        ));
+        // Tab: pane-bound members of the Tab's panes only, compared with the shown title.
+        assert!(chrome_rs.contains(
+            "member_alias_label(\n                    &self.snapshot.teams,\n                    None,\n                    &tab_pane_ids,"
+        ));
+        assert!(chrome_rs.contains(
+            ".and_then(|w| w.lead_pane_id.as_deref()),\n                    &dir_label,"
+        ));
+        // Both render the alias through the one element that yields to the name.
+        assert!(chrome_rs.contains(
+            ".when_some(tab_member_alias, |el, alias| {\n                        el.child(member_alias_element(alias, px(4.0), cx))"
+        ));
+        assert!(
+            ws_rs.contains("el.child(super::chrome::member_alias_element(alias, px(6.0), cx))")
+        );
+        assert!(chrome_rs.contains(
+            "    div()\n        .flex_basis(px(0.0))\n        .flex_grow(1.0)\n        .min_w_0()\n        .max_w(px(MEMBER_ALIAS_MAX_W) + lead)\n        .overflow_hidden()\n        .child(\n            div()\n                .w_full()\n                .pl(lead)\n                .text_xs()\n                .text_color(cx.theme().primary)\n                .truncate()"
+        ));
+        // Neither container keeps a gap for the alias: its lead space is inside the clipped box.
+        assert!(chrome_rs.contains(
+            "let title_el = h_flex()\n                    .flex_1()\n                    .min_w_0()\n                    .items_center()\n                    .child("
+        ));
+        assert!(ws_rs.contains(
+            "let ws_name_el = h_flex()\n                        .flex_1()\n                        .min_w_0()\n                        .items_center()\n                        .overflow_hidden()\n                        .child("
+        ));
+        assert!(ws_rs.contains(".child(ws_name_el),"));
+    }
+
+    /// Lays out a name and its alias the way GPUI does (taffy flexbox; text is a leaf whose
+    /// content width is its auto basis and that may shrink to 0 since it clips) and returns the
+    /// name's and the alias box's widths. `lead` is the alias's leading space (`None`: no alias).
+    /// `sidebar` nests the pair like the Workspace row: a 12px icon, a 6px row gap, then the
+    /// zero-gap name group; otherwise it is the zero-gap Tab title. The alias is
+    /// [`super::member_alias_element`]: a clipping box around the padded text.
+    fn lay_out_name_and_alias(
+        row: f32,
+        name: f32,
+        alias: f32,
+        lead: Option<f32>,
+        sidebar: bool,
+    ) -> (f32, f32) {
+        use taffy::prelude::*;
+        let mut tree: TaffyTree<()> = TaffyTree::new();
+        let text = |w: f32| Style {
+            size: Size {
+                width: auto(),
+                height: length(14.0),
+            },
+            min_size: Size {
+                width: length(0.0),
+                height: auto(),
+            },
+            flex_basis: length(w),
+            flex_shrink: 1.0,
+            ..Default::default()
+        };
+        let clip = taffy::geometry::Point {
+            x: taffy::style::Overflow::Hidden,
+            y: taffy::style::Overflow::Hidden,
+        };
+        let name_node = tree.new_leaf(text(name)).unwrap();
+        let mut pair = vec![name_node];
+        let mut alias_node = None;
+        if let Some(lead) = lead {
+            let inner = tree
+                .new_leaf(Style {
+                    size: Size {
+                        width: percent(1.0),
+                        height: length(14.0),
+                    },
+                    padding: Rect {
+                        left: length(lead),
+                        right: zero(),
+                        top: zero(),
+                        bottom: zero(),
+                    },
+                    flex_basis: length(alias),
+                    overflow: clip,
+                    ..Default::default()
+                })
+                .unwrap();
+            let outer = tree
+                .new_with_children(
+                    Style {
+                        display: Display::Block,
+                        flex_basis: length(0.0),
+                        flex_grow: 1.0,
+                        flex_shrink: 1.0,
+                        min_size: Size {
+                            width: length(0.0),
+                            height: auto(),
+                        },
+                        max_size: Size {
+                            width: length(super::MEMBER_ALIAS_MAX_W + lead),
+                            height: auto(),
+                        },
+                        overflow: clip,
+                        ..Default::default()
+                    },
+                    &[inner],
+                )
+                .unwrap();
+            pair.push(outer);
+            alias_node = Some(outer);
+        }
+        let group = tree
+            .new_with_children(
+                Style {
+                    display: Display::Flex,
+                    flex_grow: 1.0,
+                    flex_shrink: 1.0,
+                    flex_basis: length(0.0),
+                    min_size: Size {
+                        width: length(0.0),
+                        height: auto(),
+                    },
+                    overflow: clip,
+                    ..Default::default()
+                },
+                &pair,
+            )
+            .unwrap();
+        let mut children = vec![group];
+        let mut gap = 0.0;
+        if sidebar {
+            let icon = tree
+                .new_leaf(Style {
+                    size: Size {
+                        width: length(12.0),
+                        height: length(12.0),
+                    },
+                    flex_shrink: 0.0,
+                    ..Default::default()
+                })
+                .unwrap();
+            children.insert(0, icon);
+            gap = 6.0;
+        }
+        let root = tree
+            .new_with_children(
+                Style {
+                    display: Display::Flex,
+                    gap: Size {
+                        width: length(gap),
+                        height: zero(),
+                    },
+                    size: Size {
+                        width: length(row),
+                        height: length(14.0),
+                    },
+                    ..Default::default()
+                },
+                &children,
+            )
+            .unwrap();
+        tree.compute_layout(root, Size::MAX_CONTENT).unwrap();
+        (
+            tree.layout(name_node).unwrap().size.width,
+            alias_node.map_or(0.0, |n| tree.layout(n).unwrap().size.width),
+        )
+    }
+
+    #[test]
+    fn a_narrow_row_truncates_the_alias_before_the_name() {
+        for (sidebar, lead, chrome) in [(false, 4.0, 0.0), (true, 6.0, 18.0)] {
+            let lay = |row: f32, alias: f32| {
+                lay_out_name_and_alias(chrome + row, 80.0, alias, Some(lead), sidebar)
+            };
+            // Room for both: the name is whole, the alias (with its lead space) gets the rest.
+            let (name, alias) = lay(200.0, 40.0);
+            assert_eq!(name, 80.0);
+            assert_eq!(alias, super::MEMBER_ALIAS_MAX_W + lead);
+            // A tight row: the alias gives way first, the name stays whole.
+            assert_eq!(lay(80.0 + lead + 20.0, 60.0), (80.0, lead + 20.0));
+            // Just room for the name: the alias is 0 wide and takes no gap from it.
+            assert_eq!(lay(80.0, 60.0), (80.0, 0.0));
+            // Whatever the width, a 0-wide alias leaves the name exactly as without one.
+            for row in [20.0, 50.0, 79.0, 80.0, 80.0 + lead] {
+                let (with, alias) = lay(row, 60.0);
+                let (without, _) = lay_out_name_and_alias(chrome + row, 80.0, 60.0, None, sidebar);
+                assert_eq!(with, without, "sidebar={sidebar} row={row}");
+                assert!(alias <= lead, "sidebar={sidebar} row={row}: {alias}");
+            }
+        }
     }
 }

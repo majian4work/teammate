@@ -22,6 +22,8 @@ tokio.workspace = true
 
 [dev-dependencies]
 tmate-build-support.workspace = true
+# Same layout engine (and version) GPUI lays out with, for layout regression tests.
+taffy = { version = "=0.16.1", default-features = false, features = ["std", "taffy_tree", "flexbox"] }
 
 [build-dependencies]
 tmate-build-support.workspace = true
