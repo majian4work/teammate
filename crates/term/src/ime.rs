@@ -195,10 +195,17 @@ mod tests {
     #[test]
     fn terminal_element_registers_input_handler_when_painting() {
         let src = include_str!("element.rs");
-        assert!(src.contains("window.handle_input("));
-        assert!(src.contains("TerminalInputHandler {"));
+        // Checkouts may use LF or CRLF (core.autocrlf); the guard must hold for both.
+        assert_input_handler_guards(&src.replace("\r\n", "\n"));
+        assert_input_handler_guards(&src.replace("\r\n", "\n").replace('\n', "\r\n"));
+    }
+
+    fn assert_input_handler_guards(src: &str) {
+        let compact: String = src.chars().filter(|c| !c.is_whitespace()).collect();
+        assert!(compact.contains("window.handle_input("));
+        assert!(compact.contains("TerminalInputHandler{"));
         // Split panes share one focus handle; only the input target may claim focus and IME.
-        assert!(src.contains("if snapshot.input_target {\n        root = root.track_focus("));
-        assert!(src.contains("if owns_input {\n                        window.handle_input("));
+        assert!(compact.contains("ifsnapshot.input_target{root=root.track_focus("));
+        assert!(compact.contains("ifowns_input{window.handle_input("));
     }
 }
