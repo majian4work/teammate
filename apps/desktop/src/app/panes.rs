@@ -1,3 +1,4 @@
+use super::catchup::{LiveChunkAction, catchup_retry_delay, classify_live_chunk, runner_replaced};
 use crate::*;
 
 /// Returns `true` when `sess.title` was explicitly provided by the user (e.g.
@@ -1485,7 +1486,10 @@ impl TmateApp {
             Self::workspace_root_or_lead_changed(prev, next)
         });
         self.sync_tabs_with_snapshot(&snap);
-        self.snapshot = snap;
+        let prev = std::mem::replace(&mut self.snapshot, snap);
+        let next = std::mem::take(&mut self.snapshot.sessions);
+        self.reset_replaced_runner_buffers(&prev.sessions, &next, cx);
+        self.snapshot.sessions = next;
         if root_or_lead_changed {
             self.current_files_dir.clear();
             self.sync_workspace_file_watch_if_changed(cx);
@@ -1543,23 +1547,26 @@ impl TmateApp {
 
             let start_offset = chunk.next_offset.saturating_sub(chunk.data.len() as u64);
 
-            if chunk.next_offset < buf.next_offset {
-                // Only wipe & reset on an authoritative catch-up or a true runner restart
-                // starting at offset 0; ignore stale out-of-order live chunks.
-                if !is_live_push || start_offset == 0 {
-                    let (cols, rows) = viewport_size.unwrap_or((120, 32));
-                    buf.reset_for_runner_restart(cols as usize, rows as usize);
-                } else {
-                    continue;
+            if is_live_push {
+                match classify_live_chunk(buf.next_offset, chunk) {
+                    LiveChunkAction::Apply => {}
+                    LiveChunkAction::Ignore => continue,
+                    LiveChunkAction::CatchUp => {
+                        // Never feed bytes that do not continue our stream into VT state; read
+                        // authoritatively from `buf.next_offset` instead (missing bytes, or a
+                        // fresh snapshot when the runner was replaced).
+                        self.dirty_output_panes.insert(chunk.pane_id.clone());
+                        gap_panes.push(chunk.pane_id.clone());
+                        continue;
+                    }
                 }
             }
 
-            if is_live_push && start_offset > buf.next_offset {
-                // Byte gap detected in live stream: never feed mid-stream bytes into VT state;
-                // schedule a lossless catch-up read from `buf.next_offset` instead.
-                self.dirty_output_panes.insert(chunk.pane_id.clone());
-                gap_panes.push(chunk.pane_id.clone());
-                continue;
+            if chunk.next_offset < buf.next_offset {
+                // An authoritative catch-up behind us, or a replacement runner's live stream
+                // restarting at byte 0.
+                let (cols, rows) = viewport_size.unwrap_or((120, 32));
+                buf.reset_for_runner_restart(cols as usize, rows as usize);
             }
 
             self.dirty_output_panes.remove(&chunk.pane_id);
@@ -1730,7 +1737,17 @@ impl TmateApp {
                 .await;
             let _ = weak.update(cx, |this, cx| {
                 this.catchup_in_flight.remove(&pane_id);
-                if let Ok(chunk) = chunk_res
+                let chunk = match chunk_res {
+                    Ok(chunk) => {
+                        this.catchup_failures.remove(&pane_id);
+                        Some(chunk)
+                    }
+                    Err(_) => {
+                        this.retry_failed_catchup(pane_id.clone(), cx);
+                        None
+                    }
+                };
+                if let Some(chunk) = chunk
                     && (!chunk.data.is_empty() || chunk.exited || chunk.next_offset != offset)
                 {
                     let answerbacks = this.apply_terminal_chunks(&[chunk], false, cx);
@@ -1754,6 +1771,66 @@ impl TmateApp {
             });
         })
         .detach();
+    }
+
+    /// A failed catch-up read leaves nothing that would re-announce the pane (the daemon's pump
+    /// already moved past the announced end), so a still-visible pane retries with bounded
+    /// backoff; after that it stays dirty and the next show or announcement reads again.
+    fn retry_failed_catchup(&mut self, pane_id: String, cx: &mut Context<Self>) {
+        self.dirty_output_panes.insert(pane_id.clone());
+        let attempts = self.catchup_failures.entry(pane_id.clone()).or_insert(0);
+        *attempts += 1;
+        let Some(delay) = catchup_retry_delay(*attempts) else {
+            self.catchup_failures.remove(&pane_id);
+            return;
+        };
+        cx.spawn(async move |weak, cx| {
+            cx.background_executor().timer(delay).await;
+            let _ = weak.update(cx, |this, cx| {
+                if this.catchup_failures.contains_key(&pane_id)
+                    && this.dirty_output_panes.contains(&pane_id)
+                    && this.last_synced_visible_panes.contains(&pane_id)
+                {
+                    this.request_pane_catchup(pane_id, cx);
+                } else {
+                    this.catchup_failures.remove(&pane_id);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Drop cached screens whose runner was replaced under the same pane ID: they belong to
+    /// another byte stream, and offsets alone cannot tell when the new end equals ours.
+    pub(crate) fn reset_replaced_runner_buffers(
+        &mut self,
+        prev: &[PaneRecord],
+        next: &[PaneRecord],
+        cx: &mut Context<Self>,
+    ) {
+        let (cols, rows) = self.last_viewport_size.unwrap_or((120, 32));
+        let mut replaced = Vec::new();
+        for pane in next {
+            let Some(old) = prev.iter().find(|p| p.id == pane.id) else {
+                continue;
+            };
+            if !runner_replaced(old.runner_id.as_deref(), pane.runner_id.as_deref()) {
+                continue;
+            }
+            if let Some(buf) = self.terminal_buffers.get_mut(&pane.id)
+                && buf.next_offset > 0
+            {
+                buf.reset_for_runner_restart(cols as usize, rows as usize);
+                replaced.push(pane.id.clone());
+            }
+        }
+        for pid in replaced {
+            if self.last_synced_visible_panes.contains(&pid) {
+                self.request_pane_catchup(pid, cx);
+            } else {
+                self.dirty_output_panes.insert(pid);
+            }
+        }
     }
 
     pub(crate) fn select_pane(&mut self, sid: String, cx: &mut Context<Self>) {

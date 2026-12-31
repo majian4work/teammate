@@ -809,8 +809,10 @@ impl TmatedEngine {
                     // was hidden were never announced. Publish the seeded end offset (no data)
                     // so viewers detect the gap and run their lossless catch-up read, and
                     // hidden subscribers get the usual "output available" mark, even when the
-                    // remote pane never prints again.
-                    if engine.active_l1_subscribers.load(Ordering::SeqCst) > 0 {
+                    // remote pane never prints again. An owner with no bytes has nothing to
+                    // announce, and an empty frame at 0 would read like a restart to old
+                    // Desktops.
+                    if cursor > 0 && engine.active_l1_subscribers.load(Ordering::SeqCst) > 0 {
                         let _ = engine.pane_output_tx.send(TerminalChunk {
                             pane_id: pane_id.clone(),
                             next_offset: cursor,

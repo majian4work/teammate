@@ -869,6 +869,7 @@ impl TmatedEngine {
         };
 
         const PEER_RECONCILE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+        let peer_came_online = !peers_to_reconcile.is_empty();
         for (peer_id, peer_node_id, peer_addr) in peers_to_reconcile {
             let mut panes_deleted = 0usize;
             let mut ws_deleted = 0usize;
@@ -954,6 +955,12 @@ impl TmatedEngine {
                     }),
                 );
             }
+        }
+        if peer_came_online {
+            // Remote output pumps exit while their peer is offline; restart them for panes that
+            // are still shown so a reconnect resumes output (and re-announces the owner's end)
+            // without the viewer having to re-select the pane.
+            self.ensure_pane_output_pumps();
         }
     }
 
