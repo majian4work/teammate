@@ -517,29 +517,14 @@ impl TmateApp {
 
                 // Layer 2: Workspaces under this Server (grouped by `workspace_id`).
                 // Every workspace always stays visible under its Server even when linked across servers.
-                let mut grouped: Vec<(String, Vec<(usize, &tmate_domain::PaneRecord)>)> =
-                    Vec::new();
-                for &(idx, sess) in &active_panes {
-                    let matches_server = if is_local {
-                        self.is_local_server_id(&sess.server_id)
-                    } else {
-                        sess.server_id == server_id
-                    };
-                    if !matches_server {
-                        continue;
-                    }
-                    let gid = sess.workspace_key().to_string();
-                    if let Some((_, list)) = grouped.iter_mut().find(|(k, _)| k == &gid) {
-                        list.push((idx, sess));
-                    } else {
-                        grouped.push((gid, vec![(idx, sess)]));
-                    }
-                }
-                for (_, tabs) in &mut grouped {
-                    tabs.sort_by_key(|(_, s)| s.created_at);
-                }
-                // Order sessions chronologically (oldest first) so newly created sessions append at the bottom.
-                grouped.sort_by_key(|(_, tabs)| tabs[0].1.created_at);
+                let grouped =
+                    group_sidebar_workspaces(active_panes.iter().copied().filter(|&(_, sess)| {
+                        if is_local {
+                            self.is_local_server_id(&sess.server_id)
+                        } else {
+                            sess.server_id == server_id
+                        }
+                    }));
 
                 for (gid, tabs) in grouped {
                     let (first_idx, first_tab) = tabs[0];
@@ -2055,8 +2040,118 @@ pub(crate) fn format_workspace_row_tooltip(
     }
 }
 
+/// Sidebar Workspace rows under one Server, keyed by `workspace_id`.
+///
+/// Rows are ordered by the owner-assigned `wN` (held for the Workspace's lifetime), then by the
+/// stable `ws-*` id, so the list never reorders on rename, `cd`, activity changes, pane close, or
+/// Mesh snapshot arrival order. Panes inside a row stay oldest-first with an id tie-break.
+pub(crate) fn group_sidebar_workspaces<'a>(
+    panes: impl IntoIterator<Item = (usize, &'a tmate_domain::PaneRecord)>,
+) -> Vec<(String, Vec<(usize, &'a tmate_domain::PaneRecord)>)> {
+    let mut grouped: Vec<(String, Vec<(usize, &tmate_domain::PaneRecord)>)> = Vec::new();
+    for (idx, sess) in panes {
+        let gid = sess.workspace_key();
+        if let Some((_, list)) = grouped.iter_mut().find(|(k, _)| k == gid) {
+            list.push((idx, sess));
+        } else {
+            grouped.push((gid.to_string(), vec![(idx, sess)]));
+        }
+    }
+    for (_, tabs) in &mut grouped {
+        tabs.sort_by(|(_, a), (_, b)| {
+            a.created_at
+                .cmp(&b.created_at)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+    }
+    // A pane record may lag behind its Workspace's `wN`; use the smallest non-zero one seen and
+    // put unnumbered (legacy) Workspaces last.
+    let num_of = |tabs: &[(usize, &tmate_domain::PaneRecord)]| {
+        tabs.iter()
+            .map(|(_, s)| s.workspace_num)
+            .filter(|n| *n > 0)
+            .min()
+            .unwrap_or(u32::MAX)
+    };
+    grouped.sort_by(|(a_id, a_tabs), (b_id, b_tabs)| {
+        num_of(a_tabs)
+            .cmp(&num_of(b_tabs))
+            .then_with(|| a_id.cmp(b_id))
+    });
+    grouped
+}
+
 #[cfg(test)]
 mod tests {
+    use super::group_sidebar_workspaces;
+    use tmate_domain::{PaneRecord, PaneStatus};
+
+    fn pane(id: &str, ws: &str, num: u32, created_secs: i64) -> PaneRecord {
+        PaneRecord {
+            id: id.into(),
+            workspace_id: ws.into(),
+            workspace_num: num,
+            created_at: chrono::DateTime::from_timestamp(created_secs, 0).unwrap(),
+            ..Default::default()
+        }
+    }
+
+    fn order(panes: &[PaneRecord]) -> Vec<String> {
+        group_sidebar_workspaces(panes.iter().enumerate())
+            .into_iter()
+            .map(|(gid, _)| gid)
+            .collect()
+    }
+
+    #[test]
+    fn sidebar_workspace_order_is_stable_across_state_changes_and_snapshot_order() {
+        let base = vec![
+            pane("pane-a1", "ws-a", 1, 100),
+            pane("pane-b1", "ws-b", 2, 50),
+            pane("pane-b2", "ws-b", 2, 300),
+            pane("pane-c1", "ws-c", 3, 200),
+            pane("pane-d1", "ws-d", 3, 200),
+        ];
+        let want = vec!["ws-a", "ws-b", "ws-c", "ws-d"];
+        assert_eq!(order(&base), want);
+
+        // Mesh snapshots arriving in any order.
+        let mut rev = base.clone();
+        rev.reverse();
+        assert_eq!(order(&rev), want);
+        let mut rot = base.clone();
+        rot.rotate_left(2);
+        assert_eq!(order(&rot), want);
+
+        // Rename / cd / activity / status changes never move a row.
+        let mut changed = base.clone();
+        changed[0].workspace_name = "zzz".into();
+        changed[0].working_dir = "/elsewhere".into();
+        changed[0].status = PaneStatus::Running;
+        changed[2].updated_at = chrono::Utc::now();
+        changed[3].status = PaneStatus::NeedsApproval;
+        assert_eq!(order(&changed), want);
+
+        // Closing the oldest pane of a Workspace keeps the Workspace in place.
+        let closed: Vec<PaneRecord> = base.iter().filter(|p| p.id != "pane-b1").cloned().collect();
+        assert_eq!(order(&closed), want);
+
+        // A pane record lagging behind its Workspace number does not move the row.
+        let mut lagging = base.clone();
+        lagging[2].workspace_num = 0;
+        assert_eq!(order(&lagging), want);
+    }
+
+    #[test]
+    fn sidebar_workspace_first_pane_is_deterministic_on_equal_created_at() {
+        let a = pane("pane-y", "ws-a", 1, 100);
+        let b = pane("pane-x", "ws-a", 1, 100);
+        for panes in [vec![a.clone(), b.clone()], vec![b, a]] {
+            let grouped = group_sidebar_workspaces(panes.iter().enumerate());
+            assert_eq!(grouped[0].1[0].1.id, "pane-x");
+        }
+    }
+
     /// Regression guard: split leaves share `term_focus_handle`, so only the selected leaf may
     /// own keyboard/IME input; otherwise the last-painted pane steals it.
     #[test]

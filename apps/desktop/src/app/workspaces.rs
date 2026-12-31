@@ -770,9 +770,12 @@ impl TmateApp {
                             .to_ascii_lowercase()
                             .cmp(&server_display(&b.server_id).to_ascii_lowercase())
                     })
+                    .then_with(|| a.server_id.cmp(&b.server_id))
                     .then_with(|| a.workspace_num.cmp(&b.workspace_num))
+                    .then_with(|| a.workspace_key().cmp(b.workspace_key()))
                     .then_with(|| a.tab_num.cmp(&b.tab_num))
                     .then_with(|| a.pane_num.cmp(&b.pane_num))
+                    .then_with(|| a.id.cmp(&b.id))
             });
 
             let has_query = !query.is_empty();
