@@ -2096,6 +2096,87 @@ mod tests {
         let resolved_rev = resolve_mention_targets(&mentions_rev, &team, &sessions);
         assert!(resolved_rev.is_empty());
 
+        // Idle, NeedsApproval, and WaitingCredential agent panes are still live and MUST
+        // resolve for both direct @alias and @all Team Chat dispatches.
+        let interactive_team = Team {
+            id: "team-interactive".into(),
+            name: "Interactive".into(),
+            kind: Some(TeamKind::Agent),
+            members: vec![
+                TeamMember {
+                    id: "tm-idle".into(),
+                    workspace_id: "ws-idle".into(),
+                    pane_id: None,
+                    alias: "lead".into(),
+                    ..Default::default()
+                },
+                TeamMember {
+                    id: "tm-approval".into(),
+                    workspace_id: "ws-approval".into(),
+                    pane_id: None,
+                    alias: "review".into(),
+                    ..Default::default()
+                },
+                TeamMember {
+                    id: "tm-cred".into(),
+                    workspace_id: "ws-cred".into(),
+                    pane_id: None,
+                    alias: "deploy".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let interactive_sessions = vec![
+            PaneRecord {
+                id: "pane-idle".into(),
+                server_id: "node-a".into(),
+                workspace_id: "ws-idle".into(),
+                workspace_name: "lead".into(),
+                runtime: tmate_domain::RuntimeKind::CopilotCli,
+                status: PaneStatus::Idle,
+                detected_agent: Some("Copilot".into()),
+                ..Default::default()
+            },
+            PaneRecord {
+                id: "pane-approval".into(),
+                server_id: "node-a".into(),
+                workspace_id: "ws-approval".into(),
+                workspace_name: "review".into(),
+                runtime: tmate_domain::RuntimeKind::CopilotCli,
+                status: PaneStatus::NeedsApproval,
+                detected_agent: Some("Copilot".into()),
+                ..Default::default()
+            },
+            PaneRecord {
+                id: "pane-cred".into(),
+                server_id: "node-a".into(),
+                workspace_id: "ws-cred".into(),
+                workspace_name: "deploy".into(),
+                runtime: tmate_domain::RuntimeKind::CopilotCli,
+                status: PaneStatus::WaitingCredential,
+                detected_agent: Some("Copilot".into()),
+                ..Default::default()
+            },
+        ];
+        let mentions_lead = parse_mentions_from_body(
+            "@lead next task",
+            &interactive_team,
+            &interactive_sessions,
+            &[],
+        );
+        let resolved_lead =
+            resolve_mention_targets(&mentions_lead, &interactive_team, &interactive_sessions);
+        assert_eq!(resolved_lead.len(), 1);
+        assert_eq!(resolved_lead[0].1.id, "pane-idle");
+
+        let resolved_all_interactive = resolve_mention_targets(
+            &[MentionTarget::All],
+            &interactive_team,
+            &interactive_sessions,
+        );
+        assert_eq!(resolved_all_interactive.len(), 3);
+
         // When a pane-pinned member's pane closes and a brand-new pane reuses its w/t/p
         // number, @mention must NOT silently deliver to the new process.
         let sessions_reused = vec![

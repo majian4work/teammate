@@ -2590,6 +2590,42 @@ mod tests {
     }
 
     #[test]
+    fn resolve_target_from_list_prefers_idle_pane_over_completed_history() {
+        let servers = vec![tmate_domain::ServerRecord {
+            id: "local".to_string(),
+            node_id: Some("node-2232e8d7d1ae".to_string()),
+            server_slug: Some("majian-mobl".to_string()),
+            display_name: "majian-mobl".to_string(),
+            ..Default::default()
+        }];
+        let mk = |id: &str, status: tmate_domain::PaneStatus| tmate_domain::PaneRecord {
+            id: id.to_string(),
+            workspace_id: "ws-6".to_string(),
+            workspace_num: 6,
+            tab_num: 1,
+            pane_num: 1,
+            server_id: "node-2232e8d7d1ae".to_string(),
+            status,
+            ..Default::default()
+        };
+        let panes = vec![
+            mk("pane-old-1", tmate_domain::PaneStatus::Completed),
+            mk("pane-old-2", tmate_domain::PaneStatus::Completed),
+            mk("pane-old-3", tmate_domain::PaneStatus::Failed),
+            mk("pane-live-idle", tmate_domain::PaneStatus::Idle),
+        ];
+        let resolved = resolve_target_from_list(
+            "majian-mobl/w6/t1",
+            &panes,
+            "majian-mobl",
+            "node-2232e8d7d1ae",
+            &servers,
+        )
+        .expect("idle pane must resolve uniquely without ambiguity");
+        assert_eq!(resolved, "pane-live-idle");
+    }
+
+    #[test]
     fn explicit_ipc_without_data_dir_disables_auto_spawn() {
         let cli = Cli::try_parse_from([
             "tmate",

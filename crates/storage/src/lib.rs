@@ -2509,6 +2509,45 @@ mod tests {
     }
 
     #[test]
+    fn idle_and_needs_approval_panes_keep_allocated_numbers() {
+        let store = Store::open_in_memory().unwrap();
+        let w1 = store
+            .create_workspace("gpu-1", "/work/idle-app", None)
+            .unwrap();
+        let t1 = store.alloc_tab_num(&w1.id).unwrap();
+        assert_eq!(t1, 1);
+        let mut p1 = PaneRecord {
+            id: "pane-idle-1".to_string(),
+            server_id: "gpu-1".to_string(),
+            workspace_id: w1.id.clone(),
+            workspace_num: w1.workspace_num,
+            tab_num: t1,
+            pane_num: 1,
+            status: PaneStatus::Idle,
+            ..Default::default()
+        };
+        store.upsert_pane(&p1).unwrap();
+        // Idle pane MUST continue holding t1 and p1 so new tabs/panes never collide.
+        assert_eq!(store.alloc_tab_num(&w1.id).unwrap(), 2);
+        assert_eq!(store.alloc_pane_num(&w1.id, t1).unwrap(), 2);
+
+        p1.status = PaneStatus::NeedsApproval;
+        store.upsert_pane(&p1).unwrap();
+        assert_eq!(store.alloc_tab_num(&w1.id).unwrap(), 3);
+        assert_eq!(store.alloc_pane_num(&w1.id, t1).unwrap(), 3);
+
+        p1.status = PaneStatus::WaitingCredential;
+        store.upsert_pane(&p1).unwrap();
+        assert_eq!(store.alloc_tab_num(&w1.id).unwrap(), 4);
+
+        // Once the pane actually finishes, t1 and p1 become free immediately.
+        p1.status = PaneStatus::Completed;
+        store.upsert_pane(&p1).unwrap();
+        assert_eq!(store.alloc_tab_num(&w1.id).unwrap(), 1);
+        assert_eq!(store.alloc_pane_num(&w1.id, t1).unwrap(), 1);
+    }
+
+    #[test]
     fn backfill_assigns_hierarchy_numbers_to_legacy_records() {
         let store = Store::open_in_memory().unwrap();
         let legacy_sess = PaneRecord {

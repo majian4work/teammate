@@ -7069,4 +7069,50 @@ HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Internet Settings
         let _ = stop_tx.send(true);
         let _ = mock_runner.await;
     }
+
+    #[tokio::test]
+    async fn apply_runner_output_metadata_transitions_idle_pane_on_exit() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg = DaemonConfig {
+            data_dir: dir.path().join("data"),
+            config_dir: dir.path().join("cfg"),
+            ipc_endpoint: dir.path().join("tmated.sock").display().to_string(),
+            mesh_listen_addr: "127.0.0.1:0".into(),
+            node_name: Some("idle-exit-test".into()),
+            repo_root_hint: None,
+            runner_binary: None,
+            sandbox_mode: true,
+        };
+        let engine = TmatedEngine::initialize(cfg).await.expect("engine");
+
+        let ok_pane = PaneRecord {
+            id: "pane-idle-ok".into(),
+            server_id: engine.node_id.clone(),
+            workspace_id: "ws-1".into(),
+            status: PaneStatus::Idle,
+            detected_agent: Some("Copilot".into()),
+            ..Default::default()
+        };
+        let err_pane = PaneRecord {
+            id: "pane-idle-err".into(),
+            server_id: engine.node_id.clone(),
+            workspace_id: "ws-1".into(),
+            status: PaneStatus::NeedsApproval,
+            detected_agent: Some("Copilot".into()),
+            ..Default::default()
+        };
+        engine.store.upsert_pane(&ok_pane).unwrap();
+        engine.store.upsert_pane(&err_pane).unwrap();
+
+        engine.apply_runner_output_metadata("pane-idle-ok", None, None, false, true, Some(0));
+        engine.apply_runner_output_metadata("pane-idle-err", None, None, false, true, Some(1));
+
+        let stored_ok = engine.store.get_pane("pane-idle-ok").unwrap().unwrap();
+        assert_eq!(stored_ok.status, PaneStatus::Completed);
+        assert!(stored_ok.detected_agent.is_none());
+
+        let stored_err = engine.store.get_pane("pane-idle-err").unwrap().unwrap();
+        assert_eq!(stored_err.status, PaneStatus::Failed);
+        assert!(stored_err.detected_agent.is_none());
+    }
 }

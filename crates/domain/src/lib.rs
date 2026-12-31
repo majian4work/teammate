@@ -2099,6 +2099,69 @@ mod tests {
     }
 
     #[test]
+    fn no_adhoc_pane_status_running_starting_liveness_outside_domain() {
+        // Static regression guard: pane liveness must go through `PaneStatus::is_live()`
+        // defined in `crates/domain` rather than ad-hoc `Running | Starting` patterns that
+        // silently treat `Idle` / `NeedsApproval` / `WaitingCredential` panes as dead.
+        let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let repo_root = manifest_dir
+            .parent()
+            .and_then(|p| p.parent())
+            .expect("crates/domain must live two levels under workspace root");
+
+        fn collect_rs(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                    if matches!(name, "target" | ".git") {
+                        continue;
+                    }
+                    collect_rs(&path, out);
+                } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                    out.push(path);
+                }
+            }
+        }
+
+        let domain_dir = repo_root.join("crates").join("domain");
+        let mut files = Vec::new();
+        collect_rs(&repo_root.join("apps"), &mut files);
+        collect_rs(&repo_root.join("crates"), &mut files);
+
+        let forbidden = [
+            "PaneStatus::Running|PaneStatus::Starting",
+            "PaneStatus::Starting|PaneStatus::Running",
+            "PaneStatus::Running|tmate_domain::PaneStatus::Starting",
+            "PaneStatus::Starting|tmate_domain::PaneStatus::Running",
+        ];
+        let mut offenders = Vec::new();
+        for file in files {
+            if file.starts_with(&domain_dir) {
+                continue;
+            }
+            let Ok(src) = std::fs::read_to_string(&file) else {
+                continue;
+            };
+            let compact: String = src.chars().filter(|c| !c.is_whitespace()).collect();
+            for pat in forbidden {
+                if compact.contains(pat) {
+                    let rel = file.strip_prefix(repo_root).unwrap_or(&file);
+                    offenders.push(format!("{} (matched `{pat}`)", rel.display()));
+                }
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "Found ad-hoc PaneStatus::Running | PaneStatus::Starting liveness check(s) outside crates/domain; use `status.is_live()` instead:\n{}",
+            offenders.join("\n")
+        );
+    }
+
+    #[test]
     fn parse_dotenv_handles_comments_export_and_quotes() {
         let raw = r#"
 # Proxy settings
