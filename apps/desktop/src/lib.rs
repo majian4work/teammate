@@ -3944,6 +3944,51 @@ mod tests {
     }
 
     #[test]
+    fn l1_subscription_connected_triggers_snapshot_refresh_after_empty_startup_or_reconnect() {
+        // First paint fast-failed during an upgrade (status is None): initial Connected must refresh.
+        assert!(TmateApp::should_refresh_snapshot_on_l1_connect(
+            Some(false),
+            false,
+            false
+        ));
+        // Reconnected after daemon restart/upgrade (new daemon event_seq starts at 0): must refresh.
+        assert!(TmateApp::should_refresh_snapshot_on_l1_connect(
+            Some(false),
+            true,
+            true
+        ));
+        assert!(TmateApp::should_refresh_snapshot_on_l1_connect(
+            Some(false),
+            true,
+            false
+        ));
+        // Healthy normal startup (Stage-1 already populated status, no drop): skip redundant fetch.
+        assert!(!TmateApp::should_refresh_snapshot_on_l1_connect(
+            Some(false),
+            false,
+            true
+        ));
+        // Reconnecting or no connection state change: do not trigger Connected refresh.
+        assert!(!TmateApp::should_refresh_snapshot_on_l1_connect(
+            Some(true),
+            false,
+            false
+        ));
+        assert!(!TmateApp::should_refresh_snapshot_on_l1_connect(
+            None, false, false
+        ));
+
+        // Guard wiring: start_l1_subscription must consult should_refresh_snapshot_on_l1_connect
+        // and feed it into the snapshot_notify branch.
+        let panes_src = include_str!("app/panes.rs");
+        assert!(
+            panes_src.contains("Self::should_refresh_snapshot_on_l1_connect(")
+                && panes_src.contains("if need_snapshot_refresh || connect_needs_snapshot"),
+            "start_l1_subscription must trigger snapshot_notify when Connected recovers empty/dropped state"
+        );
+    }
+
+    #[test]
     fn ui_thread_never_calls_blocking_runtime_block_on_or_refresh_sync() {
         for (rel, path) in collect_desktop_src_files() {
             let content = std::fs::read_to_string(&path)

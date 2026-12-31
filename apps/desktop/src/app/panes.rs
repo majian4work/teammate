@@ -834,6 +834,20 @@ impl TmateApp {
         true
     }
 
+    /// Decide whether an L1 subscription `Connected` signal must trigger a full snapshot refresh.
+    ///
+    /// Required when:
+    /// 1. Initial Stage-1/Stage-2 snapshot failed or has not populated `status` yet (e.g. first
+    ///    paint fast-failed during an active upgrade/rollback lasting >25s), or
+    /// 2. Reconnecting after a drop (the new `tmated` starts `event_seq` at 0 with no replay).
+    pub(crate) fn should_refresh_snapshot_on_l1_connect(
+        conn_state_change: Option<bool>,
+        reconnected_from_drop: bool,
+        snapshot_status_present: bool,
+    ) -> bool {
+        conn_state_change == Some(false) && (reconnected_from_drop || !snapshot_status_present)
+    }
+
     /// Start the single long-lived L1 push subscription stream (Epoch 1).
     /// Replaces all periodic polling timers; reconnects with 50ms -> 1s exponential backoff
     /// and immediately surfaces a subtle "Reconnecting…" indicator while disconnected.
@@ -1309,18 +1323,27 @@ impl TmateApp {
                     {
                         this.refresh_workspace_inspector(cx);
                     }
+                    let connect_needs_snapshot = Self::should_refresh_snapshot_on_l1_connect(
+                        conn_state_change,
+                        reconnected_from_drop,
+                        this.snapshot.status.is_some(),
+                    );
+                    if connect_needs_snapshot {
+                        this.refresh_dispatches_async(cx);
+                    }
                     if changed {
                         this.sync_status_notice_timer(cx);
                         cx.notify();
                     }
                     (
                         answerbacks,
+                        connect_needs_snapshot,
                         Arc::clone(&this.client),
                         Arc::clone(&this.runtime),
                     )
                 });
 
-                let Ok((answerbacks, c, rt)) = answerbacks_res else {
+                let Ok((answerbacks, connect_needs_snapshot, c, rt)) = answerbacks_res else {
                     let _ = stop_tx.send(true);
                     break;
                 };
@@ -1336,7 +1359,7 @@ impl TmateApp {
                         .detach();
                 }
 
-                if need_snapshot_refresh {
+                if need_snapshot_refresh || connect_needs_snapshot {
                     if let Some(msg) = latest_banner {
                         *pending_banner.lock().unwrap_or_else(|e| e.into_inner()) = Some(msg);
                     }
