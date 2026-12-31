@@ -15,7 +15,7 @@ use tmate_protocol::{ClientRequest, ClientResponse, MeshFrame, RunnerRequest, Ru
 use tokio::sync::{broadcast, watch};
 
 use crate::agent_control::TurnEvent;
-use crate::team::{canonicalize_server_id, clean_output_excerpt, format_prompt_for_pty};
+use crate::team::{canonicalize_server_id, clean_output_excerpt};
 use crate::{TmatedEngine, err_resp};
 
 /// Default acknowledgement timeout (30 s) before a `Sent` PTY agent dispatch is marked
@@ -1455,14 +1455,24 @@ impl TmatedEngine {
                 cursor = chunk.next_offset;
             }
 
-            // 3. Deliver payload (PTY bracketed-paste write or Context queue injection).
+            // 3. Deliver payload (shared two-phase PTY submit or Context queue injection).
             let sent_now = Utc::now().timestamp_millis();
             match job.mode {
                 DispatchMode::Pty => {
-                    let bytes = format_prompt_for_pty(&job.full_payload);
-                    if let ClientResponse::Error { code, message } = self
-                        .handle_write_terminal(pane_id.clone(), bytes, false)
-                        .await
+                    if let Err((code, message)) = tmate_domain::submit_to_pty(
+                        &job.full_payload,
+                        |bytes| {
+                            let pane_id = pane_id.clone();
+                            async move {
+                                match self.handle_write_terminal(pane_id, bytes, false).await {
+                                    ClientResponse::Error { code, message } => Err((code, message)),
+                                    _ => Ok(()),
+                                }
+                            }
+                        },
+                        tokio::time::sleep,
+                    )
+                    .await
                     {
                         if message.contains("has no live runner")
                             && let Ok(Some(mut dead_sess)) = self.store.get_pane(&pane_id)
@@ -2953,9 +2963,9 @@ mod tests {
         )
         .await;
         assert_eq!(
-            state.all_writes().len(),
-            1,
-            "recovered Queued dispatch should be sent exactly once despite double recovery"
+            state.all_writes(),
+            vec![b"queued after restart".to_vec(), b"\r".to_vec()],
+            "recovered Queued dispatch should be sent exactly once (payload + separate CR) despite double recovery"
         );
 
         engine.agent_control.notify_turn_started("pane-rec-live");

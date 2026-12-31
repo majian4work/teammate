@@ -944,24 +944,6 @@ pub struct AmbiguousMention {
     pub candidates: Vec<String>,
 }
 
-/// Format a prompt for PTY injection: uses bracketed paste (`\x1b[200~...\x1b[201~` + `\r`)
-/// for multiline prompts so coding agents treat the entire prompt as a single turn.
-pub fn format_prompt_for_pty(prompt: &str) -> Vec<u8> {
-    let normalized = prompt.replace("\r\n", "\n");
-    if normalized.contains('\n') {
-        let mut out = Vec::with_capacity(normalized.len() + 16);
-        out.extend_from_slice(b"\x1b[200~");
-        out.extend_from_slice(normalized.as_bytes());
-        out.extend_from_slice(b"\x1b[201~\r");
-        out
-    } else {
-        let mut out = Vec::with_capacity(normalized.len() + 1);
-        out.extend_from_slice(normalized.as_bytes());
-        out.push(b'\r');
-        out
-    }
-}
-
 /// Parse `@mention` tokens from a raw Team Chat message body scoped to `team`.
 /// Legacy convenience wrapper that ignores ambiguity errors; production send paths
 /// MUST use [`parse_mentions_from_body_strict`].
@@ -1911,14 +1893,6 @@ mod tests {
             "数一下有几个文件数一下有几个文件\r\ncommand not found\r\nPS C:\\Users\\majian>\r\n";
         let clean_doubled = clean_output_excerpt(doubled.as_bytes(), "数一下有几个文件");
         assert_eq!(clean_doubled, "command not found");
-    }
-
-    #[test]
-    fn format_prompt_uses_bracketed_paste_for_multiline() {
-        let single = format_prompt_for_pty("git status");
-        assert_eq!(single, b"git status\r");
-        let multi = format_prompt_for_pty("line 1\nline 2");
-        assert_eq!(multi, b"\x1b[200~line 1\nline 2\x1b[201~\r");
     }
 
     #[test]

@@ -1291,9 +1291,12 @@ async fn main() -> anyhow::Result<()> {
             }
             PaneCmd::Send { pane_id, text } => {
                 let resolved = resolve_target_pane(&client, &pane_id).await?;
-                let mut bytes = text.into_bytes();
-                bytes.push(b'\n');
-                client.write_terminal(resolved, bytes).await?;
+                tmate_domain::submit_to_pty(
+                    &text,
+                    |bytes| client.write_terminal(resolved.clone(), bytes),
+                    tokio::time::sleep,
+                )
+                .await?;
                 println!("sent");
             }
             PaneCmd::Stop { pane_id } => {

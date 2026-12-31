@@ -9,8 +9,10 @@ use uuid::Uuid;
 
 pub mod authz;
 pub mod layout;
+pub mod pty_submit;
 pub mod user_settings;
 pub use layout::*;
+pub use pty_submit::*;
 pub use user_settings::*;
 
 pub type NodeId = String;
