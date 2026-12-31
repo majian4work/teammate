@@ -2407,7 +2407,7 @@ impl TmatedEngine {
     }
 
     /// Resolve an online remote Mesh peer's TCP address when `server_id` refers to another node.
-    fn peer_mesh_addr(&self, server_id: &str) -> Option<String> {
+    pub(crate) fn peer_mesh_addr(&self, server_id: &str) -> Option<String> {
         if self.is_local_server_id(server_id) {
             return None;
         }
@@ -2421,7 +2421,7 @@ impl TmatedEngine {
         srv.mesh_addr.filter(|a| !a.is_empty())
     }
 
-    async fn forward_request_to_peer(
+    pub(crate) async fn forward_request_to_peer(
         &self,
         peer_addr: &str,
         request: ClientRequest,
@@ -3076,7 +3076,15 @@ impl TmatedEngine {
                     approval_id,
                     approved,
                     expected_version,
-                } => self.handle_resolve_approval(approval_id, approved, expected_version),
+                } => {
+                    self.handle_resolve_approval_routed(
+                        approval_id,
+                        approved,
+                        expected_version,
+                        is_forwarded,
+                    )
+                    .await
+                }
                 ClientRequest::PlanSelfEvolve {
                     idea,
                     agent: _,

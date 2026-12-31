@@ -1029,12 +1029,13 @@ impl TmateApp {
             return None;
         }
         let loc = self.locale;
-        let pending_count = self
+        let pending_count = self.global_pending_approval_count();
+        let global_approvals: Vec<&tmate_domain::ApprovalItem> = self
             .snapshot
             .approvals
             .iter()
-            .filter(|a| a.status == ApprovalStatus::Pending)
-            .count();
+            .filter(|a| self.approval_is_global(a))
+            .collect();
         let has_error = self.snapshot.last_error.is_some();
         let pending_banner = self
             .banner_message
@@ -1047,7 +1048,7 @@ impl TmateApp {
             + self.notification_history.len()
             + usize::from(pending_banner.is_some());
 
-        let is_empty = self.snapshot.approvals.is_empty() && !has_error && !has_history;
+        let is_empty = global_approvals.is_empty() && !has_error && !has_history;
 
         let body = if is_empty {
             div()
@@ -1168,7 +1169,7 @@ impl TmateApp {
                 );
             }
 
-            for (idx, item) in self.snapshot.approvals.iter().enumerate() {
+            for (idx, item) in global_approvals.into_iter().enumerate() {
                 let id_ok = item.id.clone();
                 let id_no = item.id.clone();
                 let ver = item.version;
@@ -1188,7 +1189,18 @@ impl TmateApp {
                     .child(
                         v_flex()
                             .gap_0p5()
-                            .child(div().text_xs().font_semibold().child(item.summary.clone()))
+                            .child(
+                                // Decision questions carry their full text; keep the
+                                // popover compact and let long ones scroll in place.
+                                div()
+                                    .id(SharedString::from(format!("approval-summary-{}", item.id)))
+                                    .max_h(px(120.0))
+                                    .overflow_y_scroll()
+                                    .pr_3()
+                                    .text_xs()
+                                    .font_semibold()
+                                    .child(item.summary.clone()),
+                            )
                             .child(
                                 div()
                                     .text_xs()

@@ -93,6 +93,10 @@ impl TmateApp {
                 callbacks,
             ));
 
+        if let Some(card) = self.render_pane_needs_you(sid, cx) {
+            container = container.child(card);
+        }
+
         if self.has_running_dispatch_for_pane(sid) {
             let alpha = self.pane_breathing_opacity();
             container = container.child(

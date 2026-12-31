@@ -503,12 +503,7 @@ impl TmateApp {
         let visible_notice = self.status_bar_visible_notice();
         let has_error = self.snapshot.last_error.is_some();
 
-        let pending_approvals = self
-            .snapshot
-            .approvals
-            .iter()
-            .filter(|a| a.status == tmate_domain::ApprovalStatus::Pending)
-            .count();
+        let pending_approvals = self.global_pending_approval_count();
         let unrecorded_banner = usize::from(
             self.banner_message.is_some() && self.banner_message != self.last_recorded_banner,
         );

@@ -640,6 +640,7 @@ impl TmatedEngine {
                         &engine.node_id,
                         "team_chain",
                         summary,
+                        None,
                         Duration::from_secs(300),
                     )
                     .await;

@@ -374,12 +374,13 @@ impl TmatedEngine {
         let Some(engine) = self.self_weak.get().and_then(|w| w.upgrade()) else {
             return;
         };
-        let excerpt: String = msg.body.chars().take(300).collect();
+        // The full question (already bounded by the report payload limit) so the asking pane can
+        // expand it; clients show a one-line preview by default.
         let summary = format!(
             "Team '{}' decision request from {}: {}",
             team.name,
             author_label(&msg.author),
-            excerpt
+            msg.body
         );
         let team_id = team.id.clone();
         let question_id = msg.id.clone();
@@ -389,6 +390,7 @@ impl TmatedEngine {
                     &engine.node_id,
                     "team_decision",
                     summary,
+                    asker_pane.clone(),
                     TEAM_DECISION_TIMEOUT,
                 )
                 .await;
@@ -1677,6 +1679,38 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[tokio::test]
+    async fn expired_decision_card_is_replicated_and_announced() {
+        let (_dir, engine, [alpha, ..]) = fault_fixture().await;
+        let mut events = engine.subscribe_internal_events();
+        let answer = engine
+            .request_interactive_approval(
+                &engine.node_id,
+                "team_decision",
+                "q".into(),
+                Some(alpha.id.clone()),
+                Duration::from_millis(30),
+            )
+            .await;
+        assert!(answer.is_err());
+        let card = engine.store.list_approvals().unwrap().remove(0);
+        assert_eq!(card.status, tmate_domain::ApprovalStatus::Rejected);
+        assert_eq!(card.pane_id.as_deref(), Some(alpha.id.as_str()));
+        let replicated = engine
+            .store
+            .list_causal_events_of_type_after("approval", 0)
+            .unwrap()
+            .into_iter()
+            .filter(|(_, e)| e.payload_json.contains("rejected"))
+            .count();
+        assert_eq!(replicated, 1, "expiry must replicate to peers");
+        let mut resolved = false;
+        while let Ok(ev) = events.try_recv() {
+            resolved |= ev.event_type == "approval.resolved" && ev.entity_id == card.id;
+        }
+        assert!(resolved, "clients must drop the stale pending card");
     }
 
     #[tokio::test]

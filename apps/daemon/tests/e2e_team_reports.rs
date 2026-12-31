@@ -698,6 +698,11 @@ async fn decision_request_uses_needs_you_and_returns_answer_as_report() {
     }
     let approval = approval.expect("decision request must appear in Needs You");
     assert!(approval.summary.contains("可以合并吗"));
+    assert_eq!(
+        approval.pane_id.as_deref(),
+        Some(alpha.id.as_str()),
+        "the card is bound to the verified asking pane"
+    );
     assert!(
         client
             .list_team_reports(None, Some(alpha.id.clone()), false)
@@ -968,6 +973,207 @@ async fn cross_machine_report_reaches_remote_owner_and_only_owner_marks_delivere
 
     client_a.shutdown_daemon().await.unwrap();
     client_b.shutdown_daemon().await.unwrap();
+    let _ = task_a.await;
+    let _ = task_b.await;
+}
+
+async fn pending_decisions(client: &TmateClient) -> Vec<tmate_domain::ApprovalItem> {
+    client
+        .list_approvals()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|a| a.kind == "team_decision" && a.status == tmate_domain::ApprovalStatus::Pending)
+        .collect()
+}
+
+#[tokio::test]
+async fn identical_long_decisions_keep_full_text_and_answer_their_own_question() {
+    let tmp = tempdir().unwrap();
+    let _reaper = RunnerReaper(vec![tmp.path().join("data")]);
+    let h = start(&tmp.path().join("data"), &tmp.path().join("config")).await;
+    let client = &h.client;
+    let alpha = shell_pane(client, &tmp.path().join("a"), "alpha").await;
+    let team = client
+        .create_team(
+            "long-decisions".into(),
+            String::new(),
+            vec![member(&alpha, "alpha")],
+        )
+        .await
+        .unwrap();
+
+    let tail = "END-OF-LONG-QUESTION";
+    let body = format!("要不要合并？{}{tail}", "细节说明。".repeat(400));
+    let mut questions = Vec::new();
+    for _ in 0..2 {
+        let q = client
+            .post_team_report(
+                team.id.clone(),
+                body.clone(),
+                author(&alpha, "alpha"),
+                None,
+                None,
+                1,
+                tmate_domain::TeamPostIntent::Decision,
+            )
+            .await
+            .unwrap();
+        questions.push(q.id);
+    }
+    assert_ne!(questions[0], questions[1]);
+
+    wait_until("both decision cards", || async {
+        pending_decisions(client).await.len() == 2
+    })
+    .await;
+    let cards = pending_decisions(client).await;
+    assert_ne!(cards[0].id, cards[1].id, "same text, distinct cards");
+    for card in &cards {
+        assert_eq!(card.pane_id.as_deref(), Some(alpha.id.as_str()));
+        assert!(card.summary.contains(tail), "full question must be kept");
+    }
+
+    client
+        .resolve_approval(cards[0].id.clone(), true, cards[0].version)
+        .await
+        .unwrap();
+    let first = client
+        .take_team_reports(alpha.id.clone(), Some(10_000))
+        .await
+        .unwrap();
+    assert_eq!(first.len(), 1);
+    assert!(first[0].body.contains("APPROVED"));
+    assert_eq!(pending_decisions(client).await.len(), 1, "other card stays");
+
+    client
+        .resolve_approval(cards[1].id.clone(), false, cards[1].version)
+        .await
+        .unwrap();
+    let second = client
+        .take_team_reports(alpha.id.clone(), Some(10_000))
+        .await
+        .unwrap();
+    assert_eq!(second.len(), 1);
+    assert!(second[0].body.contains("REJECTED"));
+    let mut answered: Vec<_> = [&first[0], &second[0]]
+        .iter()
+        .map(|r| r.reply_to_message_id.clone().unwrap())
+        .collect();
+    answered.sort();
+    questions.sort();
+    assert_eq!(answered, questions, "each answer names its own question");
+
+    client.shutdown_daemon().await.unwrap();
+    let _ = h.task.await;
+}
+
+#[tokio::test]
+async fn remote_decision_is_resolved_on_its_owner_from_another_node() {
+    let tmp_a = tempdir().unwrap();
+    let tmp_b = tempdir().unwrap();
+    let start_named = |tmp: &std::path::Path, name: &str| {
+        let data = tmp.join("data");
+        let ipc = default_ipc_endpoint(&data, true);
+        DaemonConfig {
+            data_dir: data,
+            config_dir: tmp.join("config"),
+            ipc_endpoint: ipc,
+            mesh_listen_addr: "127.0.0.1:0".into(),
+            sandbox_mode: true,
+            node_name: Some(name.into()),
+            runner_binary: tmated::find_sibling_runner_binary(),
+            repo_root_hint: None,
+        }
+    };
+    let _reaper = RunnerReaper(vec![tmp_a.path().join("data"), tmp_b.path().join("data")]);
+    let cfg_a = start_named(tmp_a.path(), "server-a");
+    let cfg_b = start_named(tmp_b.path(), "server-b");
+    let client_for = |cfg: &DaemonConfig| {
+        TmateClient::new(ClientOptions {
+            ipc_endpoint: cfg.ipc_endpoint.clone(),
+            data_dir: Some(cfg.data_dir.clone()),
+            sandbox_mode: true,
+            auto_spawn: false,
+            daemon_binary: None,
+        })
+    };
+    let client_a = client_for(&cfg_a);
+    let client_b = client_for(&cfg_b);
+    let engine_a = TmatedEngine::initialize(cfg_a).await.unwrap();
+    let engine_b = TmatedEngine::initialize(cfg_b).await.unwrap();
+    let task_a = tokio::spawn(run_daemon(engine_a.clone()));
+    let task_b = tokio::spawn(run_daemon(engine_b.clone()));
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    let (token, mesh_addr_a) = client_a.create_join_token().await.unwrap();
+    client_b.join_peer(mesh_addr_a, token).await.unwrap();
+
+    let alpha = shell_pane(&client_a, &tmp_a.path().join("alpha"), "alpha").await;
+    let beta = shell_pane(&client_b, &tmp_b.path().join("beta"), "beta").await;
+    let mut beta_member = member(&beta, "beta");
+    beta_member.server_id = "server-b".into();
+    let team = client_a
+        .create_team(
+            "cross-decision".into(),
+            String::new(),
+            vec![member(&alpha, "alpha"), beta_member],
+        )
+        .await
+        .unwrap();
+    wait_until("team to replicate to server-b", || async {
+        let _ = client_b.sync_mesh_now().await;
+        client_b
+            .list_teams()
+            .await
+            .unwrap_or_default()
+            .iter()
+            .any(|t| t.id == team.id)
+    })
+    .await;
+
+    // beta (owned by server-b) asks; server-b owns the card and its live waiter.
+    let question = client_b
+        .post_team_report(
+            team.id.clone(),
+            "远端提问：可以发布吗？".into(),
+            author(&beta, "beta"),
+            None,
+            None,
+            1,
+            tmate_domain::TeamPostIntent::Decision,
+        )
+        .await
+        .unwrap();
+    wait_until("server-a to mirror the remote card", || async {
+        let _ = client_a.sync_mesh_now().await;
+        let _ = client_b.sync_mesh_now().await;
+        pending_decisions(&client_a).await.len() == 1
+    })
+    .await;
+    let card = pending_decisions(&client_a).await.remove(0);
+    assert_eq!(card.pane_id.as_deref(), Some(beta.id.as_str()));
+
+    // Resolving from server-a must reach server-b's waiter, not just flip a local copy.
+    let resolved = client_a
+        .resolve_approval(card.id.clone(), true, card.version)
+        .await
+        .unwrap();
+    assert_eq!(resolved.status, tmate_domain::ApprovalStatus::Approved);
+    assert!(pending_decisions(&client_a).await.is_empty());
+    let answer = client_b
+        .take_team_reports(beta.id.clone(), Some(10_000))
+        .await
+        .unwrap();
+    assert_eq!(answer.len(), 1);
+    assert!(answer[0].body.contains("APPROVED"));
+    assert_eq!(
+        answer[0].reply_to_message_id.as_deref(),
+        Some(question.id.as_str())
+    );
+
+    let _ = client_a.shutdown_daemon().await;
+    let _ = client_b.shutdown_daemon().await;
     let _ = task_a.await;
     let _ = task_b.await;
 }

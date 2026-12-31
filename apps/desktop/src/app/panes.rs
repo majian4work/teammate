@@ -1313,10 +1313,7 @@ impl TmateApp {
                                 need_snapshot_refresh = true;
                                 if matches!(
                                     ev.event_type.as_str(),
-                                    "approval.created"
-                                        | "pr.auto_linked"
-                                        | "mesh.peer_joined"
-                                        | "workspace.handed_off"
+                                    "pr.auto_linked" | "mesh.peer_joined" | "workspace.handed_off"
                                 ) {
                                     latest_banner = Some(ev.summary);
                                 }

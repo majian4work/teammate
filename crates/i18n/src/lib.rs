@@ -38,6 +38,9 @@ pub enum TextKey {
     AppTitle,
     NavWorkspaces,
     NavNeedsYou,
+    PaneNeedsYouLabel,
+    PaneNeedsYouExpand,
+    PaneNeedsYouCollapse,
     NavBots,
     NavServers,
     NavCredentials,
@@ -527,6 +530,12 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
 
         (Locale::En, TextKey::NavNeedsYou) => "Needs You",
         (Locale::ZhCn, TextKey::NavNeedsYou) => "待你处理",
+        (Locale::En, TextKey::PaneNeedsYouLabel) => "Needs your decision",
+        (Locale::ZhCn, TextKey::PaneNeedsYouLabel) => "等你决定",
+        (Locale::En, TextKey::PaneNeedsYouExpand) => "Show full question",
+        (Locale::ZhCn, TextKey::PaneNeedsYouExpand) => "展开完整问题",
+        (Locale::En, TextKey::PaneNeedsYouCollapse) => "Collapse",
+        (Locale::ZhCn, TextKey::PaneNeedsYouCollapse) => "收起",
         (Locale::En, TextKey::NavBots) => "Bots & Rules",
         (Locale::ZhCn, TextKey::NavBots) => "自动化 Bot",
 
@@ -1503,9 +1512,11 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
         (Locale::ZhCn, TextKey::EmptyNoChanges) => "工作区下各仓库均无未提交变更。",
 
         (Locale::En, TextKey::EmptyNoApprovals) => {
-            "All clear — no pending approvals across all servers."
+            "All clear. Agent decision requests wait in the pane that asked."
         }
-        (Locale::ZhCn, TextKey::EmptyNoApprovals) => "全部已处理 — 所有服务器均无待你审批项。",
+        (Locale::ZhCn, TextKey::EmptyNoApprovals) => {
+            "全部已处理。Agent 的决定请求在发起提问的窗格内等待。"
+        }
 
         (Locale::En, TextKey::EmptyNoBots) => {
             "No Bot rules configured yet. New rules start paused so you can test with Run now."

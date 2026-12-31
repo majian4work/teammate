@@ -46,6 +46,59 @@ impl TmatedEngine {
         }
     }
 
+    /// Resolve an approval on its owner `tmated`: only the owner holds the live waiter, so a
+    /// remote-owned card is forwarded there; an unreachable owner falls back to a local resolve.
+    pub(crate) async fn handle_resolve_approval_routed(
+        &self,
+        approval_id: String,
+        approved: bool,
+        expected_version: u64,
+        is_forwarded: bool,
+    ) -> ClientResponse {
+        let owner = (!is_forwarded)
+            .then(|| self.store.list_approvals().ok())
+            .flatten()
+            .and_then(|list| list.into_iter().find(|a| a.id == approval_id))
+            .map(|a| a.server_id)
+            .filter(|sid| !self.is_local_server_id(sid));
+        if let Some(peer_addr) = owner.as_deref().and_then(|sid| self.peer_mesh_addr(sid)) {
+            let resp = self
+                .forward_request_to_peer(
+                    &peer_addr,
+                    tmate_protocol::ClientRequest::ResolveApproval {
+                        approval_id: approval_id.clone(),
+                        approved,
+                        expected_version,
+                    },
+                )
+                .await;
+            if let ClientResponse::Approval(item) = &resp {
+                self.apply_resolved_remote_approval(item, approved);
+            }
+            return resp;
+        }
+        self.handle_resolve_approval(approval_id, approved, expected_version)
+    }
+
+    /// Mirror the owner's resolved card locally right away instead of waiting for Mesh sync.
+    fn apply_resolved_remote_approval(&self, item: &tmate_domain::ApprovalItem, approved: bool) {
+        let current = self
+            .store
+            .list_approvals()
+            .ok()
+            .and_then(|list| list.into_iter().find(|a| a.id == item.id))
+            .map(|a| a.version)
+            .unwrap_or(0);
+        if item.version >= current && self.store.upsert_approval(item).is_ok() {
+            self.emit_event(
+                "approval.resolved",
+                &item.id,
+                format!("Approval {} resolved", item.id),
+                serde_json::json!({ "approved": approved }),
+            );
+        }
+    }
+
     pub(crate) fn handle_resolve_approval(
         &self,
         approval_id: String,
@@ -196,17 +249,19 @@ impl TmatedEngine {
     }
 
     /// Create a live **Needs You** approval card and suspend until any user client resolves it
-    /// via optimistic CAS `ResolveApproval` (or until `timeout` expires).
+    /// via optimistic CAS `ResolveApproval` (or until `timeout` expires). `pane_id` binds the
+    /// card to the verified asking pane so clients surface it inside that pane only.
     pub async fn request_interactive_approval(
         &self,
         server_id: &str,
         kind: &str,
         summary: String,
+        pane_id: Option<String>,
         timeout: std::time::Duration,
     ) -> Result<bool, String> {
         let item = tmate_domain::ApprovalItem {
             id: new_id("apr"),
-            pane_id: None,
+            pane_id,
             bot_run_id: None,
             server_id: server_id.to_string(),
             kind: kind.to_string(),
@@ -246,7 +301,21 @@ impl TmatedEngine {
                     .lock()
                     .expect("pending_approval_waiters lock")
                     .remove(&approval_id);
-                let _ = self.store.resolve_approval_cas(&approval_id, false, 1);
+                // Replicate and announce the expiry so no client keeps a stale pending card.
+                if let Ok(item) = self.store.resolve_approval_cas(&approval_id, false, 1) {
+                    let _ = self.store.append_local_causal_event(
+                        &self.node_id,
+                        "approval",
+                        &item.id,
+                        &serde_json::to_string(&item).unwrap_or_default(),
+                    );
+                    self.emit_event(
+                        "approval.resolved",
+                        &approval_id,
+                        format!("Approval {approval_id} expired"),
+                        serde_json::json!({ "approved": false, "expired": true }),
+                    );
+                }
                 Err("approval request timed out".to_string())
             }
         }
