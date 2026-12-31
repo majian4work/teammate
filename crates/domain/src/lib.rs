@@ -1092,6 +1092,28 @@ pub enum PaneStatus {
     UnknownOffline,
 }
 
+impl PaneStatus {
+    /// Returns `true` while the pane's `tmate-runner` process is still alive and the pane
+    /// remains interactive (even if an agent is waiting between turns in `Idle`, or paused
+    /// for user input in `NeedsApproval` / `WaitingCredential`).
+    ///
+    /// This is the single source of truth for pane liveness across numbering allocation,
+    /// address resolution, output pumping, exit detection, Team Chat dispatch, and Desktop
+    /// tab/member state. Terminal and unreachable states (`Completed`, `Failed`,
+    /// `UnknownOffline`) return `false`.
+    #[inline]
+    pub const fn is_live(&self) -> bool {
+        matches!(
+            self,
+            Self::Starting
+                | Self::Running
+                | Self::Idle
+                | Self::NeedsApproval
+                | Self::WaitingCredential
+        )
+    }
+}
+
 fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
     T: Default + Deserialize<'de>,
@@ -2046,6 +2068,35 @@ pub struct TeamMessage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pane_status_is_live_matches_interactive_states() {
+        let all = [
+            PaneStatus::Starting,
+            PaneStatus::Running,
+            PaneStatus::Idle,
+            PaneStatus::NeedsApproval,
+            PaneStatus::WaitingCredential,
+            PaneStatus::Completed,
+            PaneStatus::Failed,
+            PaneStatus::UnknownOffline,
+        ];
+        for status in all {
+            let expected = match status {
+                PaneStatus::Starting
+                | PaneStatus::Running
+                | PaneStatus::Idle
+                | PaneStatus::NeedsApproval
+                | PaneStatus::WaitingCredential => true,
+                PaneStatus::Completed | PaneStatus::Failed | PaneStatus::UnknownOffline => false,
+            };
+            assert_eq!(
+                status.is_live(),
+                expected,
+                "unexpected is_live for {status:?}"
+            );
+        }
+    }
 
     #[test]
     fn parse_dotenv_handles_comments_export_and_quotes() {
