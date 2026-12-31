@@ -545,7 +545,7 @@ impl TmatedEngine {
         }
 
         for (target, sess) in resolved_targets {
-            let canonical_server_id = canonicalize_server_id(&sess.server_id, &self.node_id);
+            let canonical_server_id = self.resolve_owner_node_id(&sess.server_id);
             let resolved_addr = self.resolve_pane_display_addr(&sess);
             let dispatch = Dispatch {
                 id: new_id("dsp"),

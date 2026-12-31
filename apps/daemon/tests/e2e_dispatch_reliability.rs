@@ -326,25 +326,27 @@ async fn cross_node_dispatch_owner_authoritative_mirrors_preview_and_rejects_for
         })
         .unwrap();
 
-    // Wire-ack #3: owner must reject Mcp { caller_pane_id } when caller_pane_id is not
-    // owned by the authenticated Mesh peer.
-    let unauth_err = client_c
-        .create_dispatch(
-            "pane-remote-worker".into(),
-            "spoofed caller test".into(),
-            DispatchMode::Pty,
-            DispatchOrigin::Mcp {
-                caller_pane_id: "pane-caller-1".into(),
-            },
-            None,
-            None,
-        )
-        .await
-        .expect_err("unknown caller_pane_id on owner must be rejected");
-    assert!(
-        unauth_err.to_string().contains("unauthorized_caller_pane"),
-        "expected unauthorized_caller_pane, got {unauth_err:?}"
-    );
+    // Wire-ack #3: owner must reject Mcp { caller_pane_id } when caller_pane_id is unknown
+    // or owned by a different node (not the authenticated Mesh peer).
+    for spoofed_caller_pane in ["pane-unknown-spoof", "pane-remote-worker"] {
+        let unauth_err = client_c
+            .create_dispatch(
+                "pane-remote-worker".into(),
+                "spoofed caller test".into(),
+                DispatchMode::Pty,
+                DispatchOrigin::Mcp {
+                    caller_pane_id: spoofed_caller_pane.into(),
+                },
+                None,
+                None,
+            )
+            .await
+            .expect_err("non-caller caller_pane_id on owner must be rejected");
+        assert!(
+            unauth_err.to_string().contains("unauthorized_caller_pane"),
+            "expected unauthorized_caller_pane for {spoofed_caller_pane}, got {unauth_err:?}"
+        );
+    }
 
     // Mirror caller's pane onto owner (as Mesh gossip does) so ownership verification succeeds.
     engine_o

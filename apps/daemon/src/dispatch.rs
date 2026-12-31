@@ -249,8 +249,8 @@ impl TmatedEngine {
 
         // If the target pane lives on a remote peer and this is a local request, forward to
         // its owner server so the owner remains the single source of truth.
-        let owner_server_id = canonicalize_server_id(&pane.server_id, &self.node_id);
-        let is_local_owner = pane.server_id == "local" || owner_server_id == self.node_id;
+        let owner_server_id = self.resolve_owner_node_id(&pane.server_id);
+        let is_local_owner = owner_server_id == self.node_id;
         if !is_local_owner {
             if forwarded_peer_node_id.is_some() {
                 return ClientResponse::Error {
@@ -390,7 +390,7 @@ impl TmatedEngine {
                     message: format!("Caller pane '{caller_pane_id}' not found"),
                 };
             };
-            let caller_pane_owner = canonicalize_server_id(&caller_pane.server_id, &self.node_id);
+            let caller_pane_owner = self.resolve_owner_node_id(&caller_pane.server_id);
             if caller_pane_owner != caller_node_id {
                 return ClientResponse::Error {
                     code: "unauthorized_caller_pane".into(),
@@ -525,8 +525,8 @@ impl TmatedEngine {
             return;
         };
 
-        let owner_server_id = canonicalize_server_id(&pane.server_id, &self.node_id);
-        let is_local_owner = pane.server_id == "local" || owner_server_id == self.node_id;
+        let owner_server_id = self.resolve_owner_node_id(&pane.server_id);
+        let is_local_owner = owner_server_id == self.node_id;
         if !is_local_owner {
             // Remote owner drives the state machine and pushes `MeshFrame::DispatchUpdated`.
             let Some(peer_addr) = self.peer_mesh_addr(&pane.server_id) else {
@@ -736,7 +736,7 @@ impl TmatedEngine {
         if forwarded_peer_node_id.is_none()
             && let Ok(Some(existing)) = self.store.get_dispatch(&dispatch_id)
         {
-            let owner = canonicalize_server_id(&existing.resolved_server_id, &self.node_id);
+            let owner = self.resolve_owner_node_id(&existing.resolved_server_id);
             if owner != self.node_id
                 && existing.resolved_server_id != "local"
                 && let Some(peer_addr) = self.peer_mesh_addr(&existing.resolved_server_id)
@@ -842,11 +842,28 @@ impl TmatedEngine {
         }
     }
 
+    /// Resolve a `server_id` (which may be `"local"`, a server slug/alias such as `"bmg-dev"`,
+    /// or already a Mesh `node_id`) to its canonical Mesh `node_id` for owner/caller identity
+    /// checks. Falls back to `canonicalize_server_id` when no matching `ServerRecord` carries a
+    /// `node_id`.
+    pub(crate) fn resolve_owner_node_id(&self, server_id: &str) -> String {
+        if self.is_local_server_id(server_id) {
+            return self.node_id.clone();
+        }
+        if let Some(srv) = self.resolve_server(server_id)
+            && let Some(nid) = srv.node_id.filter(|n| !n.trim().is_empty())
+        {
+            return nid;
+        }
+        canonicalize_server_id(server_id, &self.node_id)
+    }
+
     /// Apply an inbound `MeshFrame::DispatchUpdated` after verifying against our local
     /// authoritative `Dispatch` record:
     /// 1. The dispatch `id` MUST already exist locally (rejects forged unknown dispatches).
     /// 2. The authenticated `sender_node_id` MUST match the *local* record's
-    ///    `resolved_server_id` (never trusts inbound `resolved_server_id`).
+    ///    `resolved_server_id` (resolved to its Mesh `node_id`; never trusts inbound
+    ///    `resolved_server_id`).
     /// 3. Only status/result fields are merged; `origin`, `resolved_*`, `mode`, `payload`,
     ///    and `started_at_ms` remain immutable so a compromised peer can never forge
     ///    `origin = Mcp { caller_pane_id }` to inject prompt text into a local pane.
@@ -870,7 +887,7 @@ impl TmatedEngine {
             );
             return;
         };
-        let expected_owner = canonicalize_server_id(&local.resolved_server_id, &self.node_id);
+        let expected_owner = self.resolve_owner_node_id(&local.resolved_server_id);
         if expected_owner != sender_node_id {
             tracing::warn!(
                 dispatch_id = %local.id,
@@ -1046,8 +1063,7 @@ impl TmatedEngine {
             if d.status.is_terminal() {
                 continue;
             }
-            let is_local_owner = d.resolved_server_id == "local"
-                || canonicalize_server_id(&d.resolved_server_id, &self.node_id) == self.node_id;
+            let is_local_owner = self.resolve_owner_node_id(&d.resolved_server_id) == self.node_id;
             if is_local_owner {
                 local_inflight.push(d);
             } else {
@@ -1162,7 +1178,7 @@ impl TmatedEngine {
             if in_flight.contains(&d.id) || !is_eligible_for_owner_lost_settle(&d, now_ms) {
                 continue;
             }
-            let owner = canonicalize_server_id(&d.resolved_server_id, &self.node_id);
+            let owner = self.resolve_owner_node_id(&d.resolved_server_id);
             if owner == self.node_id {
                 continue;
             }
@@ -1242,7 +1258,7 @@ impl TmatedEngine {
         if !is_eligible_for_owner_lost_settle(&local, now_ms) {
             return;
         }
-        let expected_owner = canonicalize_server_id(&local.resolved_server_id, &self.node_id);
+        let expected_owner = self.resolve_owner_node_id(&local.resolved_server_id);
         if expected_owner != owner {
             return;
         }
@@ -1892,8 +1908,8 @@ impl TmatedEngine {
         let Some(caller_pane) = self.store.get_pane(caller_pane_id).ok().flatten() else {
             return;
         };
-        let caller_owner = canonicalize_server_id(&caller_pane.server_id, &self.node_id);
-        if caller_pane.server_id != "local" && caller_owner != self.node_id {
+        let caller_owner = self.resolve_owner_node_id(&caller_pane.server_id);
+        if caller_owner != self.node_id {
             return;
         }
         let should_inject = {
@@ -3473,6 +3489,142 @@ mod tests {
             .await;
             assert!(done.finished_at_ms.is_some());
         }
+
+        state.stop.store(true, Ordering::Relaxed);
+        mock_task.abort();
+    }
+
+    #[tokio::test]
+    async fn fu105_server_slug_resolves_to_peer_node_id_for_mirror_and_mcp_caller_check() {
+        let (_dir, engine, state, mock_task) = setup_engine_with_mock_pane(
+            "pane-local-target",
+            RuntimeKind::CopilotCli,
+            Some("copilot"),
+        )
+        .await;
+
+        // Register two named remote Mesh peers whose server slugs differ from their Mesh node_ids
+        // (matching `reconcile_remote_panes_from_peer`, which sets `pane.server_id = peer_server_id`).
+        let owner_srv = tmate_domain::ServerRecord {
+            id: "owner-node".into(),
+            server_slug: Some("owner-node".into()),
+            node_id: Some("node-owner-real".into()),
+            status: tmate_domain::ServerStatus::Online,
+            ..Default::default()
+        };
+        let caller_srv = tmate_domain::ServerRecord {
+            id: "caller-node".into(),
+            server_slug: Some("caller-node".into()),
+            node_id: Some("node-caller-real".into()),
+            status: tmate_domain::ServerStatus::Online,
+            ..Default::default()
+        };
+        engine.store.upsert_server(&owner_srv).unwrap();
+        engine.store.upsert_server(&caller_srv).unwrap();
+
+        // 1. Mirrored dispatch storing server slug `"owner-node"` accepts updates from
+        //    `"node-owner-real"` and still rejects updates from any other peer.
+        let mirrored = Dispatch {
+            id: "dsp-slug-mirror".into(),
+            origin: DispatchOrigin::Cli,
+            mode: DispatchMode::Pty,
+            resolved_pane_id: "pane-remote-worker".into(),
+            resolved_server_id: "owner-node".into(),
+            status: DispatchStatus::Queued,
+            started_at_ms: Utc::now().timestamp_millis(),
+            ..Default::default()
+        };
+        engine.store.upsert_dispatch(&mirrored, None).unwrap();
+
+        let mut forged = mirrored.clone();
+        forged.status = DispatchStatus::Done;
+        forged.output_excerpt = "forged".into();
+        engine.handle_incoming_dispatch_updated(forged, Some("node-attacker"));
+        let still_queued = engine
+            .store
+            .get_dispatch("dsp-slug-mirror")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            still_queued.status,
+            DispatchStatus::Queued,
+            "non-owner peer must be rejected even when local record stores a server slug"
+        );
+
+        let mut legit_done = mirrored.clone();
+        legit_done.resolved_server_id = "node-owner-real".into();
+        legit_done.status = DispatchStatus::Done;
+        legit_done.output_excerpt = "owner finished".into();
+        legit_done.finished_at_ms = Some(Utc::now().timestamp_millis());
+        engine.handle_incoming_dispatch_updated(legit_done, Some("node-owner-real"));
+        let applied = engine
+            .store
+            .get_dispatch("dsp-slug-mirror")
+            .unwrap()
+            .unwrap();
+        assert_eq!(applied.status, DispatchStatus::Done);
+        assert_eq!(applied.output_excerpt, "owner finished");
+
+        // 2. Forwarded MCP CreateDispatch whose caller pane carries synced slug `"caller-node"`
+        //    rejects a mismatched peer and accepts `"node-caller-real"`.
+        let remote_caller_pane = PaneRecord {
+            id: "pane-remote-caller".into(),
+            server_id: "caller-node".into(),
+            workspace_id: "ws-caller".into(),
+            workspace_name: "caller".into(),
+            workspace_num: 1,
+            tab_num: 1,
+            pane_num: 1,
+            runtime: RuntimeKind::CopilotCli,
+            status: PaneStatus::Running,
+            ..Default::default()
+        };
+        engine.store.upsert_pane(&remote_caller_pane).unwrap();
+
+        let rejected = engine
+            .handle_create_dispatch(
+                CreateDispatchParams {
+                    target_pane_id: "pane-local-target".into(),
+                    payload: "hello".into(),
+                    mode: DispatchMode::Pty,
+                    origin: DispatchOrigin::Mcp {
+                        caller_pane_id: "pane-remote-caller".into(),
+                    },
+                    deadline_s: None,
+                    parent_dispatch_id: None,
+                    dispatch_id: None,
+                },
+                Some("node-attacker"),
+            )
+            .await;
+        assert!(
+            matches!(
+                rejected,
+                ClientResponse::Error { ref code, .. } if code == "unauthorized_caller_pane"
+            ),
+            "expected unauthorized_caller_pane for mismatched peer, got {rejected:?}"
+        );
+
+        let accepted = engine
+            .handle_create_dispatch(
+                CreateDispatchParams {
+                    target_pane_id: "pane-local-target".into(),
+                    payload: "hello".into(),
+                    mode: DispatchMode::Pty,
+                    origin: DispatchOrigin::Mcp {
+                        caller_pane_id: "pane-remote-caller".into(),
+                    },
+                    deadline_s: None,
+                    parent_dispatch_id: None,
+                    dispatch_id: None,
+                },
+                Some("node-caller-real"),
+            )
+            .await;
+        assert!(
+            matches!(accepted, ClientResponse::Dispatch(_)),
+            "expected forwarded MCP dispatch from matching peer node_id to succeed, got {accepted:?}"
+        );
 
         state.stop.store(true, Ordering::Relaxed);
         mock_task.abort();
