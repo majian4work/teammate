@@ -124,15 +124,17 @@ pub async fn post_loopback_hook(
         path_and_query.push_str(&format!("{sep}agent={}", a.trim()));
     }
 
-    let req = format!(
+    let mut req = format!(
         "POST {path_and_query} HTTP/1.1\r\nHost: {host_port}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
-    );
+    )
+    .into_bytes();
+    // One write: a separate small body write can sit behind Nagle + delayed ACK.
+    req.extend_from_slice(body);
 
     let fut = async move {
         let mut stream = tokio::net::TcpStream::connect(&host_port).await?;
-        stream.write_all(req.as_bytes()).await?;
-        stream.write_all(body).await?;
+        stream.write_all(&req).await?;
         stream.flush().await?;
 
         let mut resp = Vec::new();
@@ -162,6 +164,29 @@ mod tests {
         assert!(parse_loopback_http_url("https://127.0.0.1:41234/hook").is_err());
     }
 
+    /// Read one full HTTP request (headers + `Content-Length` body), however TCP splits it;
+    /// a single `read` may return only the first segment (seen on macOS loopback).
+    async fn read_full_request(sock: &mut tokio::net::TcpStream) -> String {
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 1024];
+        loop {
+            if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(&buf[..end]).to_ascii_lowercase();
+                let len: usize = head
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:"))
+                    .map(|v| v.trim().parse().unwrap())
+                    .unwrap_or(0);
+                if buf.len() >= end + 4 + len {
+                    return String::from_utf8_lossy(&buf).into_owned();
+                }
+            }
+            let n = sock.read(&mut tmp).await.unwrap();
+            assert!(n > 0, "client closed before sending the full request");
+            buf.extend_from_slice(&tmp[..n]);
+        }
+    }
+
     #[tokio::test]
     async fn post_loopback_hook_sends_bearer_and_never_sends_pane_id_header() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -169,9 +194,7 @@ mod tests {
 
         let server = tokio::spawn(async move {
             let (mut sock, _) = listener.accept().await.unwrap();
-            let mut buf = vec![0u8; 4096];
-            let n = sock.read(&mut buf).await.unwrap();
-            let req_text = String::from_utf8_lossy(&buf[..n]).to_string();
+            let req_text = read_full_request(&mut sock).await;
             assert!(req_text.contains("POST /hook?agent=codex HTTP/1.1"));
             assert!(req_text.contains("Authorization: Bearer rtok-xyz\r\n"));
             assert!(
