@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/build-support",
     "crates/domain",
     "crates/protocol",
     "crates/i18n",
@@ -30,6 +31,7 @@ license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
 # Internal crates
+tmate-build-support = { path = "crates/build-support" }
 tmate-domain = { path = "crates/domain" }
 tmate-protocol = { path = "crates/protocol" }
 tmate-i18n = { path = "crates/i18n" }

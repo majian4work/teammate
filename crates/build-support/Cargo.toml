@@ -1,0 +1,9 @@
+[package]
+name = "tmate-build-support"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Build-script and test helpers shared by Teammate executables (no runtime dependency)."
+
+[dependencies]

@@ -1,13 +1,10 @@
 fn main() {
     println!("cargo:rerun-if-changed=../../assets/icons/teammate.ico");
+    // Deep GPUI element trees (e.g. the right inspector) overflow the 1 MiB PE default.
+    tmate_build_support::link_windows_main_stack("tmate-desktop");
 
     #[cfg(target_os = "windows")]
     {
-        // Match Linux/macOS 8 MB main-thread stack on Windows MSVC (default is 1 MB,
-        // which overflows during deep GPUI element trees such as the right inspector).
-        #[cfg(target_env = "msvc")]
-        println!("cargo:rustc-link-arg=/STACK:8388608");
-
         let mut res = winresource::WindowsResource::new();
         res.set_icon("../../assets/icons/teammate.ico");
         res.set("ProductName", "Teammate");

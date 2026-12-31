@@ -19,3 +19,9 @@ tmate-domain.workspace = true
 tmate-i18n.workspace = true
 tmate-protocol.workspace = true
 tokio.workspace = true
+
+[build-dependencies]
+tmate-build-support.workspace = true
+
+[dev-dependencies]
+tmate-build-support.workspace = true

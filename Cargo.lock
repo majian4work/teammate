@@ -7122,6 +7122,7 @@ dependencies = [
  "clap",
  "serde_json",
  "tempfile",
+ "tmate-build-support",
  "tmate-client",
  "tmate-domain",
  "tmate-i18n",
@@ -7151,6 +7152,10 @@ dependencies = [
  "thiserror 2.0.21",
  "tmate-domain",
 ]
+
+[[package]]
+name = "tmate-build-support"
+version = "0.4.0"
 
 [[package]]
 name = "tmate-client"
@@ -7190,6 +7195,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "raw-window-handle",
  "serde_json",
+ "tmate-build-support",
  "tmate-client",
  "tmate-domain",
  "tmate-i18n",
@@ -7285,6 +7291,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
+ "tmate-build-support",
  "tmate-domain",
  "tmate-protocol",
  "tokio",
@@ -7365,6 +7372,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tmate-agent-adapters",
  "tmate-automation",
+ "tmate-build-support",
  "tmate-client",
  "tmate-credentials",
  "tmate-devcontainer",

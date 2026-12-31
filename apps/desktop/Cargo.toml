@@ -20,6 +20,12 @@ tmate-protocol.workspace = true
 tmate-term.workspace = true
 tokio.workspace = true
 
+[dev-dependencies]
+tmate-build-support.workspace = true
+
+[build-dependencies]
+tmate-build-support.workspace = true
+
 [target.'cfg(windows)'.dependencies]
 raw-window-handle = "0.6"
 
