@@ -391,8 +391,50 @@ struct WideGlyph {
     is_emoji: bool,
     dx: Pixels,
     dy: Pixels,
+}
+
+/// A double-width char shaped on its own: its glyphs plus the ascent/descent of that one-char
+/// line layout, i.e. exactly what `ShapedLine::paint` would position it with. Metrics stay
+/// per slot and are used as-is (signed, platform-defined), so a slot's baseline never depends on
+/// its neighbors' fallback fonts or on how SGR splits the segment.
+#[derive(Clone, Debug, PartialEq)]
+struct WideSlot {
     ascent: Pixels,
     descent: Pixels,
+    glyphs: Box<[WideGlyph]>,
+}
+
+/// Row-relative vertical positions of one slot, following `gpui`'s `paint_line`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct SlotMetrics {
+    baseline: Pixels,
+    underline: Pixels,
+    strikethrough: Pixels,
+}
+
+fn slot_metrics(line_height: Pixels, ascent: Pixels, descent: Pixels) -> SlotMetrics {
+    let padding_top = (line_height - ascent - descent) / 2.0;
+    let baseline = padding_top + ascent;
+    SlotMetrics {
+        baseline,
+        underline: gpui::underline_y_offset(line_height, ascent, descent),
+        strikethrough: (ascent * 0.5 + baseline) * 0.5,
+    }
+}
+
+/// Splits `slots` (per-slot ascent/descent) into maximal runs of equal metrics, so decorations
+/// are drawn seamlessly across slots that share a baseline and step only where it changes.
+fn equal_metric_spans(
+    slots: &[(Pixels, Pixels)],
+) -> impl Iterator<Item = (std::ops::Range<usize>, (Pixels, Pixels))> + '_ {
+    let mut start = 0;
+    std::iter::from_fn(move || {
+        let first = *slots.get(start)?;
+        let len = slots[start..].iter().take_while(|m| **m == first).count();
+        let span = start..start + len;
+        start += len;
+        Some((span, first))
+    })
 }
 
 /// Entries per cache generation; at most two generations are alive. One generation covers the
@@ -402,12 +444,15 @@ const WIDE_GLYPH_GENERATION_CAP: usize = 24 * 1024;
 const WIDE_GLYPH_STYLE_CAP: usize = 32;
 
 type WideGlyphKey = (char, u32);
+/// A run's decorations: (x, width, kind, underline, strikethrough, first slot, end slot).
 type WideDecoration = (
     Pixels,
     Pixels,
     UnderlineKind,
     Option<gpui::UnderlineStyle>,
     Option<gpui::StrikethroughStyle>,
+    usize,
+    usize,
 );
 
 /// Per-char shaping results for double-width chars, reused across frames and panes so steady CJK
@@ -422,10 +467,12 @@ type WideDecoration = (
 struct WideGlyphCache {
     /// (font, font size bits, cell width bits); the index is the style id used in the keys.
     styles: Vec<(Font, u32, u32)>,
-    current: HashMap<WideGlyphKey, Box<[WideGlyph]>>,
-    previous: HashMap<WideGlyphKey, Box<[WideGlyph]>>,
+    current: HashMap<WideGlyphKey, WideSlot>,
+    previous: HashMap<WideGlyphKey, WideSlot>,
     /// Per-segment scratch reused across calls: (slot, glyph, color).
     scratch: Vec<(usize, WideGlyph, Hsla)>,
+    /// Per-segment scratch: (ascent, descent) of each slot.
+    slot_metrics: Vec<(Pixels, Pixels)>,
     decorations: Vec<WideDecoration>,
 }
 
@@ -456,32 +503,44 @@ impl WideGlyphCache {
         self.current.len() + self.previous.len()
     }
 
-    fn insert(&mut self, key: WideGlyphKey, glyphs: Box<[WideGlyph]>) {
+    fn insert(&mut self, key: WideGlyphKey, entry: WideSlot) {
         if self.current.len() >= WIDE_GLYPH_GENERATION_CAP {
             std::mem::swap(&mut self.current, &mut self.previous);
             self.current.clear();
         }
-        self.current.insert(key, glyphs);
+        self.current.insert(key, entry);
     }
 
-    /// Appends the glyphs of `ch` on `slot` to the scratch list, shaping `ch` on its own via
-    /// `shape` only when no generation holds it.
+    /// Appends `ch` as the next slot (its glyphs and metrics) to the scratch lists, shaping `ch`
+    /// on its own via `shape` only when no generation holds it. An empty layout (shaping failed)
+    /// is used for this paint only and never cached, so a transient failure is retried.
     fn push_char(
         &mut self,
         ch: char,
         style: u32,
-        slot: usize,
         color: Hsla,
-        shape: impl FnOnce(char) -> Box<[WideGlyph]>,
+        shape: impl FnOnce(char) -> WideSlot,
     ) {
+        let slot = self.slot_metrics.len();
         let key = (ch, style);
         if !self.current.contains_key(&key) {
-            let glyphs = self.previous.remove(&key).unwrap_or_else(|| shape(ch));
-            self.insert(key, glyphs);
+            let entry = match self.previous.remove(&key) {
+                Some(entry) => entry,
+                None => {
+                    let entry = shape(ch);
+                    if entry.glyphs.is_empty() {
+                        self.slot_metrics.push((entry.ascent, entry.descent));
+                        return;
+                    }
+                    entry
+                }
+            };
+            self.insert(key, entry);
         }
-        let glyphs = &self.current[&key];
+        let entry = &self.current[&key];
+        self.slot_metrics.push((entry.ascent, entry.descent));
         self.scratch
-            .extend(glyphs.iter().map(|glyph| (slot, *glyph, color)));
+            .extend(entry.glyphs.iter().map(|glyph| (slot, *glyph, color)));
     }
 }
 
@@ -510,9 +569,9 @@ fn paint_wide_segment(
     let font_size = snapshot.font_size;
     WIDE_GLYPHS.with_borrow_mut(|cache| {
         cache.scratch.clear();
+        cache.slot_metrics.clear();
         cache.decorations.clear();
         let mut col = 0usize;
-        let mut slot = 0usize;
         for run in seg_runs {
             let style = run_text_style(run, snapshot, palette_default_bg, default_bg);
             let x0 = origin.x + cell_width * col as f32;
@@ -527,36 +586,32 @@ fn paint_wide_segment(
                     bg,
                 ));
             }
+            let first_slot = cache.slot_metrics.len();
+            let style_id = cache.style_id(&style.font, font_size, cell_width);
+            for ch in run.text.chars() {
+                cache.push_char(ch, style_id, style.color, |ch| {
+                    shape_wide_char(ch, &style.font, font_size, cell_width, window)
+                });
+            }
             cache.decorations.push((
                 x0,
                 width,
                 run.underline,
                 style.underline,
                 style.strikethrough,
+                first_slot,
+                cache.slot_metrics.len(),
             ));
-            let style_id = cache.style_id(&style.font, font_size, cell_width);
-            for ch in run.text.chars() {
-                cache.push_char(ch, style_id, slot, style.color, |ch| {
-                    shape_wide_char(ch, &style.font, font_size, cell_width, window)
-                });
-                slot += 1;
-            }
         }
 
-        let (ascent, descent) = cache
-            .scratch
-            .iter()
-            .fold((px(0.0), px(0.0)), |(a, d), (_, g, _)| {
-                (a.max(g.ascent), d.max(g.descent))
-            });
-        let padding_top = (line_height - ascent - descent) / 2.0;
-        let baseline_y = origin.y + padding_top + ascent;
         let span = cell_width * 2.0;
         window.paint_layer(|window| {
             for (slot, glyph, color) in &cache.scratch {
+                let (ascent, descent) = cache.slot_metrics[*slot];
+                let baseline = slot_metrics(line_height, ascent, descent).baseline;
                 let glyph_origin = point(
                     origin.x + span * *slot as f32 + glyph.dx,
-                    baseline_y + glyph.dy,
+                    origin.y + baseline + glyph.dy,
                 );
                 let _ = if glyph.is_emoji {
                     window.paint_emoji(glyph_origin, glyph.font_id, glyph.id, font_size)
@@ -565,11 +620,34 @@ fn paint_wide_segment(
                 };
             }
 
-            let underline_y = origin.y + gpui::underline_y_offset(line_height, ascent, descent);
-            let strike_y = origin.y + (ascent * 0.5 + padding_top + ascent) * 0.5;
-            for (x0, width, kind, underline, strikethrough) in &cache.decorations {
-                if let Some(underline) = underline {
-                    window.paint_underline(point(*x0, underline_y), *width, underline);
+            for (x0, width, kind, underline, strikethrough, first, end) in &cache.decorations {
+                if underline.is_some() || strikethrough.is_some() {
+                    let run_end = *x0 + *width;
+                    for (slots, (ascent, descent)) in
+                        equal_metric_spans(&cache.slot_metrics[*first..*end])
+                    {
+                        let left = *x0 + span * slots.start as f32;
+                        let right = if first + slots.end == *end {
+                            run_end
+                        } else {
+                            *x0 + span * slots.end as f32
+                        };
+                        let m = slot_metrics(line_height, ascent, descent);
+                        if let Some(underline) = underline {
+                            window.paint_underline(
+                                point(left, origin.y + m.underline),
+                                right - left,
+                                underline,
+                            );
+                        }
+                        if let Some(strikethrough) = strikethrough {
+                            window.paint_strikethrough(
+                                point(left, origin.y + m.strikethrough),
+                                right - left,
+                                strikethrough,
+                            );
+                        }
+                    }
                 }
                 if *kind == UnderlineKind::Double
                     && let Some(color) = underline.as_ref().and_then(|u| u.color)
@@ -582,23 +660,21 @@ fn paint_wide_segment(
                         color,
                     ));
                 }
-                if let Some(strikethrough) = strikethrough {
-                    window.paint_strikethrough(point(*x0, strike_y), *width, strikethrough);
-                }
             }
         });
     });
 }
 
-/// Cache-miss path of [`paint_wide_segment`]: shapes one double-width char in isolation and
-/// centers its glyphs in the two-cell slot by the char's own advance.
+/// Cache-miss path of [`paint_wide_segment`]: shapes one double-width char in isolation,
+/// centers its glyphs in the two-cell slot by the char's own advance, and keeps that line
+/// layout's own ascent/descent for the slot's baseline and decorations.
 fn shape_wide_char(
     ch: char,
     font: &Font,
     font_size: Pixels,
     cell_width: Pixels,
     window: &mut Window,
-) -> Box<[WideGlyph]> {
+) -> WideSlot {
     let mut buf = [0u8; 4];
     let text: &str = ch.encode_utf8(&mut buf);
     let run = TextRun {
@@ -609,28 +685,29 @@ fn shape_wide_char(
         underline: None,
         strikethrough: None,
     };
-    let text_system = window.text_system();
-    let shaped = text_system.shape_line(
+    let shaped = window.text_system().shape_line(
         SharedString::from(text.to_string()),
         font_size,
         &[run],
         None,
     );
     let center = ((cell_width * 2.0 - shaped.width) / 2.0).max(px(0.0));
-    shaped
-        .runs
-        .iter()
-        .flat_map(|run| run.glyphs.iter().map(move |g| (run.font_id, g)))
-        .map(|(font_id, g)| WideGlyph {
-            font_id,
-            id: g.id,
-            is_emoji: g.is_emoji,
-            dx: center + g.position.x,
-            dy: g.position.y,
-            ascent: text_system.ascent(font_id, font_size),
-            descent: text_system.descent(font_id, font_size),
-        })
-        .collect()
+    WideSlot {
+        ascent: shaped.ascent,
+        descent: shaped.descent,
+        glyphs: shaped
+            .runs
+            .iter()
+            .flat_map(|run| run.glyphs.iter().map(move |g| (run.font_id, g)))
+            .map(|(font_id, g)| WideGlyph {
+                font_id,
+                id: g.id,
+                is_emoji: g.is_emoji,
+                dx: center + g.position.x,
+                dy: g.position.y,
+            })
+            .collect(),
+    }
 }
 
 /// Paints the terminal and returns the window-space bounds of the cursor cell, which anchor the
@@ -1085,6 +1162,11 @@ mod tests {
             "wide glyphs must come from per-char cache entries, never from shaping the segment"
         );
         assert!(shape.contains(".shape_line(") && shape.starts_with("\n    ch: char,"));
+        assert!(
+            !shape.contains(".ascent(") && !shape.contains(".descent(") && !paint.contains(".max("),
+            "slot metrics come from the slot's own line layout, never from per-face or \
+             segment-wide maxima"
+        );
     }
 
     fn glyph(id: u32) -> WideGlyph {
@@ -1094,39 +1176,72 @@ mod tests {
             is_emoji: false,
             dx: px(1.0),
             dy: px(0.0),
+        }
+    }
+
+    fn slot(glyphs: Box<[WideGlyph]>) -> WideSlot {
+        WideSlot {
             ascent: px(12.0),
             descent: px(3.0),
+            glyphs,
+        }
+    }
+
+    /// Per-char line metrics of a fake fallback chain: CJK, emoji and the skin-tone modifier
+    /// each resolve to a different face, and the emoji face reports a negative descent the way
+    /// DirectWrite does.
+    fn fake_metrics(ch: char) -> (Pixels, Pixels) {
+        match ch {
+            '👍' => (px(15.0), px(-4.0)),
+            '🏽' => (px(13.5), px(2.5)),
+            _ => (px(12.0), px(3.0)),
         }
     }
 
     /// Fake per-char shaper: distinct, multi-glyph output per char with char-dependent offsets.
-    fn fake_shape(ch: char) -> Box<[WideGlyph]> {
+    fn fake_shape(ch: char) -> WideSlot {
         let c = ch as u32;
         let n = 1 + (c % 3) as usize;
-        (0..n)
-            .map(|i| WideGlyph {
-                id: GlyphId(c * 4 + i as u32),
-                dx: px((c % 7) as f32 + i as f32 * 3.0),
-                dy: px(-((c % 5) as f32)),
-                ..glyph(0)
-            })
-            .collect()
+        let (ascent, descent) = fake_metrics(ch);
+        WideSlot {
+            ascent,
+            descent,
+            glyphs: (0..n)
+                .map(|i| WideGlyph {
+                    id: GlyphId(c * 4 + i as u32),
+                    dx: px((c % 7) as f32 + i as f32 * 3.0),
+                    dy: px(-((c % 5) as f32)),
+                    ..glyph(0)
+                })
+                .collect(),
+        }
     }
 
-    fn layout(
+    type Layout = (Vec<(usize, WideGlyph)>, Vec<(Pixels, Pixels)>);
+
+    fn layout_with(
         cache: &mut WideGlyphCache,
         text: &str,
         style: u32,
         shaped: &mut usize,
-    ) -> Vec<(usize, WideGlyph)> {
+        shape: impl Fn(char) -> WideSlot,
+    ) -> Layout {
         cache.scratch.clear();
-        for (slot, ch) in text.chars().enumerate() {
-            cache.push_char(ch, style, slot, Hsla::default(), |ch| {
+        cache.slot_metrics.clear();
+        for ch in text.chars() {
+            cache.push_char(ch, style, Hsla::default(), |ch| {
                 *shaped += 1;
-                fake_shape(ch)
+                shape(ch)
             });
         }
-        cache.scratch.iter().map(|(s, g, _)| (*s, *g)).collect()
+        (
+            cache.scratch.iter().map(|(s, g, _)| (*s, *g)).collect(),
+            cache.slot_metrics.clone(),
+        )
+    }
+
+    fn layout(cache: &mut WideGlyphCache, text: &str, style: u32, shaped: &mut usize) -> Layout {
+        layout_with(cache, text, style, shaped, fake_shape)
     }
 
     // ime-caret-perf P2: per-slot glyph ids and offsets must not depend on the cache history, so
@@ -1140,7 +1255,7 @@ mod tests {
         let cold = layout(&mut cold_cache, text, 0, &mut shaped);
         assert_eq!(shaped, 3, "each char is shaped on its own exactly once");
         assert_eq!(
-            cold.iter().map(|(slot, _)| *slot).max(),
+            cold.0.iter().map(|(slot, _)| *slot).max(),
             Some(2),
             "the modifier keeps its own slot"
         );
@@ -1185,20 +1300,113 @@ mod tests {
         let mut n = 0;
         layout(&mut cache, "中", regular, &mut n);
         layout(&mut cache, "中", bold, &mut n);
-        assert_eq!(n, 2);
-        assert_ne!(layout(&mut cache, "中", regular, &mut n), Vec::new());
+        assert_eq!(n, 2, "each style misses once");
+        assert!(!layout(&mut cache, "中", regular, &mut n).0.is_empty());
+        layout(&mut cache, "中", bold, &mut n);
+        assert_eq!(n, 2, "warm styles do not miss again");
 
         for ch in ('\u{4e00}'..).take(WIDE_GLYPH_GENERATION_CAP * 3) {
-            cache.insert((ch, regular), Box::new([glyph(1)]));
+            cache.insert((ch, regular), slot(Box::new([glyph(1)])));
             assert!(cache.len() <= WIDE_GLYPH_GENERATION_CAP * 2);
             assert!(cache.current.len() <= WIDE_GLYPH_GENERATION_CAP);
         }
         // A generation flip keeps the most recent generation instead of starting from empty.
         assert!(cache.len() >= WIDE_GLYPH_GENERATION_CAP);
+
+        // Overflowing the style table drops every entry: nothing keyed by a recycled style id
+        // can leak glyphs shaped for another font or size.
+        let last = ('\u{4e00}'..)
+            .nth(WIDE_GLYPH_GENERATION_CAP * 3 - 1)
+            .unwrap();
+        assert!(cache.current.contains_key(&(last, regular)));
         for size in 0..WIDE_GLYPH_STYLE_CAP * 2 {
             cache.style_id(&font, px(size as f32), px(8.0));
             assert!(cache.styles.len() <= WIDE_GLYPH_STYLE_CAP);
         }
+        assert_eq!(
+            cache.len(),
+            0,
+            "old glyphs are gone after the style table resets"
+        );
+        let reused = cache.style_id(&font, px(14.0), px(8.0));
+        let before = n;
+        layout(&mut cache, "中", reused, &mut n);
+        assert_eq!(n, before + 1, "a re-registered style shapes again");
+    }
+
+    // ime-caret-perf P3: a failed shape (empty layout) is painted as-is but never cached.
+    #[test]
+    fn empty_wide_layouts_are_not_cached() {
+        let mut cache = WideGlyphCache::default();
+        let mut n = 0;
+        let empty = |_| slot(Box::new([]));
+        let (glyphs, metrics) = layout_with(&mut cache, "中", 0, &mut n, empty);
+        assert!(glyphs.is_empty());
+        assert_eq!(
+            metrics,
+            vec![(px(12.0), px(3.0))],
+            "the slot still occupies its place"
+        );
+        assert_eq!(cache.len(), 0);
+        layout_with(&mut cache, "中", 0, &mut n, empty);
+        assert_eq!(n, 2, "a failed shape is retried on the next paint");
+        let (glyphs, _) = layout(&mut cache, "中", 0, &mut n);
+        assert!(!glyphs.is_empty() && cache.len() == 1, "recovery is cached");
+    }
+
+    // ime-caret-perf Windows P2: every slot keeps the metrics of its own one-char line layout,
+    // used as-is like `ShapedLine::paint` (a negative DirectWrite descent is not clamped), so a
+    // slot's baseline and decorations do not move with neighboring fallback fonts or SGR splits.
+    #[test]
+    fn wide_slots_keep_their_own_line_metrics() {
+        let line_height = px(20.0);
+        let text = "中👍🏽中";
+        let mut n = 0;
+        let mut cache = WideGlyphCache::default();
+        let (_, whole) = layout(&mut cache, text, 0, &mut n);
+        assert_eq!(
+            whole,
+            text.chars().map(fake_metrics).collect::<Vec<_>>(),
+            "each slot reports the metrics of its own char"
+        );
+        // The same chars painted as separate SGR segments, cold, in another order.
+        let mut split = Vec::new();
+        let mut fresh = WideGlyphCache::default();
+        for part in ["中👍", "🏽", "中"] {
+            split.extend(layout(&mut fresh, part, 0, &mut n).1);
+        }
+        assert_eq!(split, whole);
+
+        let emoji = slot_metrics(line_height, px(15.0), px(-4.0));
+        // paint_line: padding_top = (20 - 15 - (-4)) / 2 = 4.5, baseline = 4.5 + 15.
+        assert_eq!(emoji.baseline, px(19.5));
+        assert_eq!(
+            emoji.underline,
+            gpui::underline_y_offset(line_height, px(15.0), px(-4.0))
+        );
+        let cjk = slot_metrics(line_height, px(12.0), px(3.0));
+        assert_eq!(cjk.baseline, px(14.5));
+        let per_slot: Vec<_> = whole
+            .iter()
+            .map(|(a, d)| slot_metrics(line_height, *a, *d).baseline)
+            .collect();
+        assert_eq!(
+            per_slot[0], per_slot[3],
+            "CJK baseline is unaffected by the emoji"
+        );
+        assert_eq!(per_slot[0], cjk.baseline);
+
+        let spans: Vec<_> = equal_metric_spans(&whole).map(|(r, _)| r).collect();
+        assert_eq!(spans, vec![0..1, 1..2, 2..3, 3..4]);
+        let same = [(px(12.0), px(3.0)); 3];
+        assert_eq!(
+            equal_metric_spans(&same)
+                .map(|(r, _)| r)
+                .collect::<Vec<_>>(),
+            vec![0..3],
+            "slots sharing a baseline get one seamless decoration"
+        );
+        assert_eq!(equal_metric_spans(&[]).count(), 0);
     }
 
     #[test]
