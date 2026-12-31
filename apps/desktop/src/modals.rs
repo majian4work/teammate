@@ -1854,32 +1854,20 @@ impl TmateApp {
 
                 let is_selected = idx == selected;
                 let action = item.action.clone();
-                let (row_icon, icon_color) = match item.kind {
+                let row_icon = match item.kind {
                     QuickSwitcherKind::Pane => {
                         if let Some(agent) = item.agent_name.as_deref() {
-                            (
-                                agent_icon(Some(agent)).size(px(14.0)),
-                                crate::views::agent_tab_color(agent, cx.theme()),
-                            )
+                            agent_icon(Some(agent)).size(px(14.0))
                         } else {
-                            (
-                                Icon::new(IconName::SquareTerminal).size(px(14.0)),
-                                if item.is_active {
-                                    cx.theme().primary
-                                } else {
-                                    cx.theme().muted_foreground
-                                },
-                            )
+                            Icon::new(IconName::SquareTerminal).size(px(14.0))
                         }
                     }
-                    QuickSwitcherKind::Action => (
-                        Icon::new(IconName::ArrowRight).size(px(14.0)),
-                        if item.is_active {
-                            cx.theme().primary
-                        } else {
-                            cx.theme().muted_foreground
-                        },
-                    ),
+                    QuickSwitcherKind::Action => Icon::new(IconName::ArrowRight).size(px(14.0)),
+                };
+                let icon_color = if item.is_active {
+                    cx.theme().foreground
+                } else {
+                    cx.theme().muted_foreground
                 };
 
                 let row = h_flex()

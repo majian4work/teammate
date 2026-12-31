@@ -561,17 +561,11 @@ impl TmateApp {
                 let select_sid = tab_sid.clone();
                 let close_sid = tab_sid.clone();
                 let tab_agent = self.pane_detected_agent(sess);
-                let agent_color = tab_agent
-                    .as_deref()
-                    .map(|agent| agent_tab_color(agent, cx.theme()));
                 let tab_icon_color = match sess.status {
                     PaneStatus::NeedsApproval | PaneStatus::WaitingCredential => cx.theme().warning,
                     PaneStatus::Failed => cx.theme().danger,
-                    _ => match agent_color {
-                        Some(c) => c,
-                        None if is_active => cx.theme().foreground,
-                        None => cx.theme().muted_foreground,
-                    },
+                    _ if is_active => cx.theme().foreground,
+                    _ => cx.theme().muted_foreground,
                 };
                 let tab_agent_icon = tab_agent.as_deref().map(|agent| {
                     agent_icon(Some(agent))
@@ -584,6 +578,7 @@ impl TmateApp {
                 let osc_title = self.pane_osc_title(sess);
                 let full_cwd = self.pane_display_cwd(sess);
                 let full_addr = self.pane_tab_addr_label(sess);
+                let team_memberships = pane_team_memberships(&self.snapshot.teams, sess);
 
                 let attention_indicator =
                     crate::pane_attention_dot_kind(sess).map(|kind| match kind {
@@ -625,13 +620,14 @@ impl TmateApp {
                 let tip_title = dir_label.clone();
                 let tip_osc = osc_title.filter(|o| o != &dir_label);
                 let tip_agent = tab_agent.clone();
-                let tip_agent_color = agent_color;
+                let tip_teams = team_memberships;
                 let tip_addr = full_addr;
                 let tip_cwd = (!full_cwd.trim().is_empty()).then_some(full_cwd);
                 let tip_status = status_text;
                 let tip_lead = is_lead_tab.then(|| t(self.locale, TextKey::LeadTabTooltip));
                 let lbl_osc = t(self.locale, TextKey::TabTooltipOscTitle);
                 let lbl_agent = t(self.locale, TextKey::TabTooltipAgent);
+                let lbl_team = t(self.locale, TextKey::TabTooltipTeam);
                 let lbl_addr = t(self.locale, TextKey::TabTooltipAddress);
                 let lbl_dir = t(self.locale, TextKey::TabTooltipDirectory);
                 let lbl_status = t(self.locale, TextKey::TabTooltipStatus);
@@ -656,6 +652,7 @@ impl TmateApp {
                         let title = tip_title.clone();
                         let osc = tip_osc.clone();
                         let agent = tip_agent.clone();
+                        let teams = tip_teams.clone();
                         let addr = tip_addr.clone();
                         let cwd = tip_cwd.clone();
                         let status = tip_status.clone();
@@ -688,7 +685,7 @@ impl TmateApp {
                                     )
                                     .child(val)
                             };
-                            v_flex()
+                            let mut content = v_flex()
                                 .gap(px(3.0))
                                 .py(px(2.0))
                                 .max_w(px(360.0))
@@ -703,13 +700,13 @@ impl TmateApp {
                                     el.child(row(lbl_osc, osc_val, muted, false))
                                 })
                                 .when_some(agent.clone(), |el, agent_val| {
-                                    el.child(row(
-                                        lbl_agent,
-                                        agent_val,
-                                        tip_agent_color.unwrap_or(fg),
-                                        false,
-                                    ))
-                                })
+                                    el.child(row(lbl_agent, agent_val, fg, false))
+                                });
+                            for team_line in &teams {
+                                content =
+                                    content.child(row(lbl_team, team_line.clone(), fg, false));
+                            }
+                            content
                                 .child(row(lbl_addr, addr.clone(), fg, true))
                                 .when_some(cwd.clone(), |el, cwd_val| {
                                     el.child(row(lbl_dir, cwd_val, muted, true))
@@ -1746,6 +1743,45 @@ pub(crate) fn compute_sessions_tabs_width(
     remaining.max(0.0)
 }
 
+/// Format all Team memberships for a pane as display lines (`"TeamName · @alias"` or `"TeamName"`).
+pub(crate) fn pane_team_memberships(
+    teams: &[tmate_domain::Team],
+    sess: &tmate_domain::PaneRecord,
+) -> Vec<String> {
+    let ws_key = sess.workspace_key();
+    let mut lines = Vec::new();
+    for team in teams {
+        for member in &team.members {
+            let matches_pane =
+                if let Some(sid) = member.pane_id.as_deref().filter(|id| !id.is_empty()) {
+                    sid == sess.id
+                } else {
+                    !ws_key.is_empty() && member.workspace_id == ws_key
+                };
+            if !matches_pane {
+                continue;
+            }
+            let team_name = team.name.trim();
+            let team_label = if team_name.is_empty() {
+                team.id.as_str()
+            } else {
+                team_name
+            };
+            let alias = member.alias.trim().trim_start_matches('@');
+            let line = if alias.is_empty() || alias.starts_with("pane-") || alias.starts_with("ws-")
+            {
+                team_label.to_string()
+            } else {
+                format!("{team_label} · @{alias}")
+            };
+            if !lines.contains(&line) {
+                lines.push(line);
+            }
+        }
+    }
+    lines
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -1924,32 +1960,75 @@ mod tests {
     }
 
     #[test]
-    fn agent_tab_color_is_fixed_and_distinct_for_major_agents() {
-        let mut theme = gpui_kit::component::Theme::default();
-        theme.blue = gpui::hsla(0.60, 0.8, 0.6, 1.0);
-        theme.green = gpui::hsla(0.35, 0.8, 0.6, 1.0);
-        theme.yellow = gpui::hsla(0.14, 0.8, 0.6, 1.0);
-        theme.cyan = gpui::hsla(0.50, 0.8, 0.6, 1.0);
-        theme.magenta = gpui::hsla(0.85, 0.8, 0.6, 1.0);
-        theme.primary = gpui::hsla(0.05, 0.8, 0.6, 1.0);
+    fn pane_team_memberships_lists_all_matching_teams_and_aliases() {
+        let pane = tmate_domain::PaneRecord {
+            id: "pane-lead".to_string(),
+            workspace_id: "ws-1".to_string(),
+            ..Default::default()
+        };
+        let other_pane = tmate_domain::PaneRecord {
+            id: "pane-other".to_string(),
+            workspace_id: "ws-2".to_string(),
+            ..Default::default()
+        };
+        let teams = vec![
+            tmate_domain::Team {
+                id: "team-1".to_string(),
+                name: "Core Dev".to_string(),
+                members: vec![tmate_domain::TeamMember {
+                    id: "m1".to_string(),
+                    server_id: "local".to_string(),
+                    workspace_id: "ws-1".to_string(),
+                    pane_id: Some("pane-lead".to_string()),
+                    alias: "lead".to_string(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            tmate_domain::Team {
+                id: "team-2".to_string(),
+                name: "Release".to_string(),
+                members: vec![tmate_domain::TeamMember {
+                    id: "m2".to_string(),
+                    server_id: "local".to_string(),
+                    workspace_id: "ws-1".to_string(),
+                    pane_id: None,
+                    alias: "@coord".to_string(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            tmate_domain::Team {
+                id: "team-3".to_string(),
+                name: "Unrelated".to_string(),
+                members: vec![tmate_domain::TeamMember {
+                    id: "m3".to_string(),
+                    server_id: "local".to_string(),
+                    workspace_id: "ws-2".to_string(),
+                    pane_id: Some("pane-other".to_string()),
+                    alias: "qa".to_string(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        ];
 
-        let copilot_a = crate::views::agent_tab_color("Copilot", &theme);
-        let copilot_b = crate::views::agent_tab_color("Copilot", &theme);
-        assert_eq!(copilot_a, copilot_b);
-
-        let major = ["Copilot", "Claude", "Codex", "Gemini", "OpenCode", "Aider"];
-        let colors: Vec<_> = major
-            .iter()
-            .map(|a| crate::views::agent_tab_color(a, &theme))
-            .collect();
-        for i in 0..colors.len() {
-            for j in (i + 1)..colors.len() {
-                assert_ne!(
-                    colors[i], colors[j],
-                    "{} and {} should have distinct fixed tab colors",
-                    major[i], major[j]
-                );
-            }
-        }
+        assert_eq!(
+            super::pane_team_memberships(&teams, &pane),
+            vec![
+                "Core Dev · @lead".to_string(),
+                "Release · @coord".to_string(),
+            ]
+        );
+        assert_eq!(
+            super::pane_team_memberships(&teams, &other_pane),
+            vec!["Unrelated · @qa".to_string()]
+        );
+        let orphan = tmate_domain::PaneRecord {
+            id: "pane-solo".to_string(),
+            workspace_id: "ws-solo".to_string(),
+            ..Default::default()
+        };
+        assert!(super::pane_team_memberships(&teams, &orphan).is_empty());
     }
 }

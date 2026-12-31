@@ -496,6 +496,7 @@ pub enum TextKey {
     ErrorUpdateGeneric,
     TabTooltipOscTitle,
     TabTooltipAgent,
+    TabTooltipTeam,
     TabTooltipAddress,
     TabTooltipDirectory,
     TabTooltipStatus,
@@ -1982,6 +1983,9 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
 
         (Locale::En, TextKey::TabTooltipAgent) => "Agent",
         (Locale::ZhCn, TextKey::TabTooltipAgent) => "Agent",
+
+        (Locale::En, TextKey::TabTooltipTeam) => "Team",
+        (Locale::ZhCn, TextKey::TabTooltipTeam) => "团队",
 
         (Locale::En, TextKey::TabTooltipAddress) => "Address",
         (Locale::ZhCn, TextKey::TabTooltipAddress) => "地址",

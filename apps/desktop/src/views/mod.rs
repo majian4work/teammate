@@ -200,11 +200,6 @@ pub(crate) fn strip_embedded_utc_timestamp(ver: &str) -> String {
     ver.to_string()
 }
 
-/// Pick a distinct semantic theme color for a detected coding agent tab.
-///
-/// The first instance of each known agent gets its signature accent color; if multiple tabs
-/// inside the same session run the same agent (e.g. two `Copilot` tabs), subsequent tabs rotate
-/// through the theme palette so each sidebar pill and top tab share a unique matching color.
 /// Compact, low-intrusion colored mini-badge for hierarchical addresses (`wX`, `tY`, `pZ`).
 pub(crate) fn render_addr_chip(
     label: impl Into<SharedString>,
@@ -223,37 +218,6 @@ pub(crate) fn render_addr_chip(
         .font_family(mono)
         .text_color(tint.opacity(0.9))
         .child(label.into())
-}
-
-pub(crate) fn agent_tab_color(agent: &str, theme: &gpui_kit::component::Theme) -> Hsla {
-    let palette = [
-        theme.blue,
-        theme.green,
-        theme.yellow,
-        theme.cyan,
-        theme.magenta,
-        theme.primary,
-    ];
-    let idx = match agent {
-        "Copilot" => 0,
-        "OpenCode" => 1,
-        "Claude" => 2,
-        "Codex" => 3,
-        "Gemini" => 4,
-        "Aider" => 5,
-        "Goose" => 1,
-        "Amp" => 2,
-        "Cursor" => 3,
-        "Kiro" => 4,
-        "Cline" => 5,
-        _ => {
-            let hash = agent.bytes().fold(0usize, |acc, b| {
-                acc.wrapping_mul(31).wrapping_add(b as usize)
-            });
-            hash % palette.len()
-        }
-    };
-    palette[idx]
 }
 
 /// Tier A — Page header text action button (`xsmall` 12px text + 24px height).
