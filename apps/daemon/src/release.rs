@@ -1,8 +1,8 @@
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use sha2::{Digest, Sha256};
@@ -11,6 +11,10 @@ use tmate_protocol::UpdateCheckReport;
 use crate::platform::hidden_command;
 
 static ATOMIC_INSTALL_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Hard timeout for pre-install candidate `--version` exec probes so a hanging binary
+/// (e.g. one that ignores argv) can never block an upgrade indefinitely.
+pub(crate) const CANDIDATE_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Run `Command::output()` with bounded retries on Linux `ETXTBSY` (`ExecutableFileBusy`).
 ///
@@ -32,6 +36,84 @@ pub(crate) fn output_retry_etxtbsy(cmd: &mut Command) -> io::Result<Output> {
         }
     }
     unreachable!()
+}
+
+/// Spawn and collect `cmd` output with `ETXTBSY` retries and a hard timeout.
+///
+/// If the child does not exit within `timeout`, it is forcibly killed and reaped, and
+/// `Ok(None)` is returned.
+pub(crate) fn output_with_timeout_retry_etxtbsy(
+    cmd: &mut Command,
+    timeout: Duration,
+) -> io::Result<Option<Output>> {
+    const MAX_ATTEMPTS: u32 = 10;
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = {
+        let mut spawned = None;
+        for attempt in 0..MAX_ATTEMPTS {
+            match cmd.spawn() {
+                Ok(c) => {
+                    spawned = Some(c);
+                    break;
+                }
+                Err(e)
+                    if e.kind() == io::ErrorKind::ExecutableFileBusy
+                        && attempt + 1 < MAX_ATTEMPTS =>
+                {
+                    std::thread::sleep(Duration::from_millis(10 * u64::from(attempt + 1)));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        spawned.expect("spawn loop either broke with child or returned Err")
+    };
+
+    let stdout_reader = child.stdout.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            buf
+        })
+    });
+    let stderr_reader = child.stderr.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            buf
+        })
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait()? {
+            Some(status) => break Some(status),
+            None if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+            None => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                std::thread::sleep(remaining.min(Duration::from_millis(20)));
+            }
+        }
+    };
+
+    let stdout = stdout_reader
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let stderr = stderr_reader
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+
+    Ok(status.map(|status| Output {
+        status,
+        stdout,
+        stderr,
+    }))
 }
 
 pub(crate) fn find_local_server_binaries() -> Vec<PathBuf> {
@@ -351,13 +433,260 @@ pub(crate) fn parse_binary_version_output(stdout: &str) -> Option<String> {
 
 pub(crate) fn probe_binary_version(bin: &Path) -> Option<String> {
     let mut cmd = hidden_command(bin);
-    cmd.arg("--version").stdin(Stdio::null());
-    let out = output_retry_etxtbsy(&mut cmd).ok()?;
+    cmd.arg("--version");
+    let out = output_with_timeout_retry_etxtbsy(&mut cmd, CANDIDATE_PROBE_TIMEOUT)
+        .ok()
+        .flatten()?;
     if !out.status.success() {
         return None;
     }
     let text = String::from_utf8_lossy(&out.stdout);
     parse_binary_version_output(&text)
+}
+
+pub(crate) fn parse_version_pair(ver: &str) -> Option<(u64, u64)> {
+    let mut parts = ver.trim().split('.');
+    let maj = parts.next()?.parse::<u64>().ok()?;
+    let min = parts.next()?.parse::<u64>().ok()?;
+    Some((maj, min))
+}
+
+/// Returns true if `name` refers to the GUI desktop binary (`tmate-desktop` / `tmate-desktop.exe`).
+///
+/// Older `tmate-desktop` releases ignore `--version` and attempt to open a GPUI window directly,
+/// so desktop candidates MUST be validated without executing them.
+pub(crate) fn is_desktop_binary_name(name: &str) -> bool {
+    let base = Path::new(name)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(name);
+    let trimmed = base.strip_suffix(".part").unwrap_or(base);
+    let stem = trimmed
+        .strip_suffix(".exe")
+        .or_else(|| trimmed.strip_suffix(".EXE"))
+        .unwrap_or(trimmed);
+    stem.eq_ignore_ascii_case("tmate-desktop")
+}
+
+/// Parse the highest `GLIBC_X.Y` version requirement recorded in an ELF64 `.gnu.version_r`
+/// (`SHT_GNU_VERNEED`) section without invoking external tools or executing the binary.
+pub(crate) fn parse_elf_max_glibc_version(bytes: &[u8]) -> Option<(u64, u64)> {
+    const ELF_MAGIC: &[u8; 4] = b"\x7fELF";
+    const ELFCLASS64: u8 = 2;
+    const ELFDATA2LSB: u8 = 1;
+    const SHT_GNU_VERNEED: u32 = 0x6fff_fffe;
+
+    if bytes.len() < 64
+        || &bytes[0..4] != ELF_MAGIC
+        || bytes[4] != ELFCLASS64
+        || bytes[5] != ELFDATA2LSB
+    {
+        return None;
+    }
+
+    let read_u16 = |off: usize| -> Option<u16> {
+        Some(u16::from_le_bytes(
+            bytes.get(off..off + 2)?.try_into().ok()?,
+        ))
+    };
+    let read_u32 = |off: usize| -> Option<u32> {
+        Some(u32::from_le_bytes(
+            bytes.get(off..off + 4)?.try_into().ok()?,
+        ))
+    };
+    let read_u64 = |off: usize| -> Option<u64> {
+        Some(u64::from_le_bytes(
+            bytes.get(off..off + 8)?.try_into().ok()?,
+        ))
+    };
+
+    let e_shoff = usize::try_from(read_u64(40)?).ok()?;
+    let e_shentsize = usize::from(read_u16(58)?);
+    let e_shnum = usize::from(read_u16(60)?);
+    if e_shoff == 0 || e_shentsize < 64 || e_shnum == 0 {
+        return None;
+    }
+
+    let mut best: Option<(u64, u64)> = None;
+    for idx in 0..e_shnum {
+        let sh = e_shoff.checked_add(idx.checked_mul(e_shentsize)?)?;
+        if sh.checked_add(64)? > bytes.len() {
+            break;
+        }
+        let sh_type = read_u32(sh + 4)?;
+        if sh_type != SHT_GNU_VERNEED {
+            continue;
+        }
+        let vn_offset = usize::try_from(read_u64(sh + 24)?).ok()?;
+        let vn_size = usize::try_from(read_u64(sh + 32)?).ok()?;
+        let strtab_idx = usize::try_from(read_u32(sh + 40)?).ok()?;
+        let vn_num = usize::try_from(read_u32(sh + 44)?).ok()?;
+        if strtab_idx >= e_shnum {
+            continue;
+        }
+        let str_sh = e_shoff.checked_add(strtab_idx.checked_mul(e_shentsize)?)?;
+        let str_offset = usize::try_from(read_u64(str_sh + 24)?).ok()?;
+        let str_size = usize::try_from(read_u64(str_sh + 32)?).ok()?;
+        let strtab = bytes.get(str_offset..str_offset.checked_add(str_size)?)?;
+        let vn_end = vn_offset.checked_add(vn_size)?;
+        if vn_end > bytes.len() {
+            continue;
+        }
+
+        let mut cur = vn_offset;
+        // Guard against corrupt self-referential offsets.
+        let max_entries = if vn_num == 0 { 1024 } else { vn_num.min(1024) };
+        for _ in 0..max_entries {
+            if cur.checked_add(16)? > vn_end {
+                break;
+            }
+            let vn_cnt = usize::from(read_u16(cur + 2)?);
+            let vn_aux = usize::try_from(read_u32(cur + 8)?).ok()?;
+            let vn_next = usize::try_from(read_u32(cur + 12)?).ok()?;
+
+            let mut aux = cur.checked_add(vn_aux)?;
+            for _ in 0..vn_cnt.min(4096) {
+                if aux.checked_add(16)? > vn_end {
+                    break;
+                }
+                let vna_name = usize::try_from(read_u32(aux + 8)?).ok()?;
+                let vna_next = usize::try_from(read_u32(aux + 12)?).ok()?;
+                if let Some(tail) = strtab.get(vna_name..) {
+                    let nul = tail.iter().position(|&b| b == 0).unwrap_or(tail.len());
+                    if let Ok(sym) = std::str::from_utf8(&tail[..nul])
+                        && let Some(ver_str) = sym.strip_prefix("GLIBC_")
+                        && let Some(pair) = parse_version_pair(ver_str)
+                        && best.is_none_or(|b| pair > b)
+                    {
+                        best = Some(pair);
+                    }
+                }
+                if vna_next == 0 {
+                    break;
+                }
+                aux = aux.checked_add(vna_next)?;
+            }
+
+            if vn_next == 0 {
+                break;
+            }
+            cur = cur.checked_add(vn_next)?;
+        }
+    }
+    best
+}
+
+pub(crate) fn check_desktop_glibc_compat(
+    name: &str,
+    required: (u64, u64),
+    local_glibc: Option<&str>,
+) -> Result<(), String> {
+    if let Some(local_str) = local_glibc
+        && let Some(local) = parse_version_pair(local_str)
+        && required > local
+    {
+        return Err(format!(
+            "refusing to install '{name}': target glibc {local_str} < required {}.{}",
+            required.0, required.1
+        ));
+    }
+    Ok(())
+}
+
+/// Non-executing candidate validation for `tmate-desktop` binaries.
+///
+/// Validates executable format (ELF/PE/Mach-O) and CPU architecture without spawning the binary,
+/// and on Linux compares the highest `GLIBC_X.Y` version node in `.gnu.version_r` against the
+/// host glibc version.
+pub(crate) fn verify_desktop_candidate_non_executing(
+    name: &str,
+    path: &Path,
+) -> Result<String, String> {
+    let bytes = std::fs::read(path)
+        .map_err(|e| format!("refusing to install '{name}': failed to read candidate: {e}"))?;
+
+    #[cfg(windows)]
+    {
+        if bytes.len() < 64 || &bytes[0..2] != b"MZ" {
+            return Err(format!(
+                "refusing to install '{name}': invalid PE executable header"
+            ));
+        }
+        let e_lfanew = u32::from_le_bytes(bytes[60..64].try_into().unwrap_or_default()) as usize;
+        if e_lfanew.checked_add(6).is_none_or(|end| end > bytes.len())
+            || &bytes[e_lfanew..e_lfanew + 4] != b"PE\0\0"
+        {
+            return Err(format!(
+                "refusing to install '{name}': missing PE signature"
+            ));
+        }
+        let machine = u16::from_le_bytes([bytes[e_lfanew + 4], bytes[e_lfanew + 5]]);
+        let expected_machine: Option<u16> = if cfg!(target_arch = "x86_64") {
+            Some(0x8664)
+        } else if cfg!(target_arch = "aarch64") {
+            Some(0xAA64)
+        } else {
+            None
+        };
+        if let Some(expected) = expected_machine
+            && machine != expected
+        {
+            return Err(format!(
+                "refusing to install '{name}': PE architecture mismatch (expected 0x{expected:04x}, got 0x{machine:04x})"
+            ));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        if bytes.len() < 4 {
+            return Err(format!(
+                "refusing to install '{name}': invalid Mach-O executable header"
+            ));
+        }
+        let magic = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        if !matches!(magic, 0xfeed_facf | 0xcffa_edfe | 0xcafe_babe | 0xbeba_feca) {
+            return Err(format!(
+                "refusing to install '{name}': invalid Mach-O executable header"
+            ));
+        }
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if bytes.len() < 64 || &bytes[0..4] != b"\x7fELF" {
+            return Err(format!(
+                "refusing to install '{name}': invalid ELF executable header"
+            ));
+        }
+        if bytes[4] != 2 || bytes[5] != 1 {
+            return Err(format!(
+                "refusing to install '{name}': unsupported ELF class/endianness (class={}, data={})",
+                bytes[4], bytes[5]
+            ));
+        }
+        let e_machine = u16::from_le_bytes([bytes[18], bytes[19]]);
+        let expected_machine: Option<u16> = if cfg!(target_arch = "x86_64") {
+            Some(62)
+        } else if cfg!(target_arch = "aarch64") {
+            Some(183)
+        } else {
+            None
+        };
+        if let Some(expected) = expected_machine
+            && e_machine != expected
+        {
+            return Err(format!(
+                "refusing to install '{name}': ELF architecture mismatch (expected {expected}, got {e_machine})"
+            ));
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(required) = parse_elf_max_glibc_version(&bytes) {
+            check_desktop_glibc_compat(name, required, detect_local_glibc_version().as_deref())?;
+        }
+    }
+
+    Ok(format!("{name} (header verified, non-executing)"))
 }
 
 /// Extract the highest `GLIBC_X.Y` version token mentioned in a dynamic linker error message.
@@ -454,10 +783,20 @@ pub(crate) fn format_candidate_probe_failure(
 
 /// Probe a candidate binary on the target machine before swapping it into the live install dir.
 ///
-/// Runs `<path> --version` (which never opens a GUI window, including for `tmate-desktop`).
-/// Rejects incompatible binaries (glibc mismatch, wrong architecture, missing dynamic loader)
-/// with a clear diagnostic message so an upgrade can never leave a broken installation behind.
+/// - For `tmate-desktop` (GUI binary), performs a non-executing header/architecture (and on
+///   Linux, `.gnu.version_r` GLIBC version) check because older desktop releases ignore
+///   `--version` and open a window directly.
+/// - For server/CLI binaries (`tmated`, `tmate-runner`, `tmate`), runs `<path> --version` with
+///   a hard timeout (`CANDIDATE_PROBE_TIMEOUT`) and kills the child if it hangs.
 pub fn verify_candidate_binary(name: &str, path: &Path) -> Result<String, String> {
+    verify_candidate_binary_with_timeout(name, path, CANDIDATE_PROBE_TIMEOUT)
+}
+
+pub(crate) fn verify_candidate_binary_with_timeout(
+    name: &str,
+    path: &Path,
+    timeout: Duration,
+) -> Result<String, String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -469,13 +808,17 @@ pub fn verify_candidate_binary(name: &str, path: &Path) -> Result<String, String
         }
     }
 
+    if is_desktop_binary_name(name) {
+        return verify_desktop_candidate_non_executing(name, path);
+    }
+
     let mut cmd = hidden_command(path);
-    cmd.arg("--version").stdin(Stdio::null());
-    match output_retry_etxtbsy(&mut cmd) {
-        Ok(out) if out.status.success() => {
+    cmd.arg("--version");
+    match output_with_timeout_retry_etxtbsy(&mut cmd, timeout) {
+        Ok(Some(out)) if out.status.success() => {
             Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
         }
-        Ok(out) => {
+        Ok(Some(out)) => {
             let stderr = String::from_utf8_lossy(&out.stderr);
             let status_desc = out
                 .status
@@ -489,6 +832,10 @@ pub fn verify_candidate_binary(name: &str, path: &Path) -> Result<String, String
                 detect_local_glibc_version().as_deref(),
             ))
         }
+        Ok(None) => Err(format!(
+            "refusing to install '{name}': candidate binary timed out after {:.1}s during --version probe",
+            timeout.as_secs_f64()
+        )),
         Err(e) => Err(format_candidate_probe_failure(
             name,
             "spawn error",
@@ -1347,4 +1694,210 @@ pub(crate) fn download_and_extract_github_release(
         ));
     }
     Ok(found)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Build a minimal valid ELF64 little-endian image with `.dynstr` and a `SHT_GNU_VERNEED`
+    /// section containing the requested `GLIBC_X.Y` version strings.
+    fn build_minimal_elf64_with_glibc_verneed(machine: u16, glibc_versions: &[&str]) -> Vec<u8> {
+        let mut dynstr = vec![0u8];
+        let libc_name_off = dynstr.len() as u32;
+        dynstr.extend_from_slice(b"libc.so.6\0");
+        let mut ver_offsets = Vec::with_capacity(glibc_versions.len());
+        for ver in glibc_versions {
+            ver_offsets.push(dynstr.len() as u32);
+            dynstr.extend_from_slice(ver.as_bytes());
+            dynstr.push(0);
+        }
+
+        // Layout:
+        // [0..64)      ELF64 header
+        // [64..64+N)   .dynstr
+        // [ver_off..)  .gnu.version_r (1 Verneed + len(glibc_versions) Vernaux, 16 bytes each)
+        // [sh_off..)   3 Section Headers (NULL, .dynstr, .gnu.version_r), 64 bytes each
+        let mut buf = vec![0u8; 64];
+        buf[0..4].copy_from_slice(b"\x7fELF");
+        buf[4] = 2; // ELFCLASS64
+        buf[5] = 1; // ELFDATA2LSB
+        buf[6] = 1; // EV_CURRENT
+        buf[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN
+        buf[18..20].copy_from_slice(&machine.to_le_bytes());
+        buf[20..24].copy_from_slice(&1u32.to_le_bytes()); // EV_CURRENT
+        buf[52..54].copy_from_slice(&64u16.to_le_bytes()); // e_ehsize
+        buf[58..60].copy_from_slice(&64u16.to_le_bytes()); // e_shentsize
+        buf[60..62].copy_from_slice(&3u16.to_le_bytes()); // e_shnum
+
+        let dynstr_off = buf.len() as u64;
+        buf.extend_from_slice(&dynstr);
+        let dynstr_len = dynstr.len() as u64;
+        while !buf.len().is_multiple_of(8) {
+            buf.push(0);
+        }
+
+        let verneed_off = buf.len() as u64;
+        // Elf64_Verneed (16 bytes)
+        buf.extend_from_slice(&1u16.to_le_bytes()); // vn_version
+        buf.extend_from_slice(&(ver_offsets.len() as u16).to_le_bytes()); // vn_cnt
+        buf.extend_from_slice(&libc_name_off.to_le_bytes()); // vn_file
+        buf.extend_from_slice(&16u32.to_le_bytes()); // vn_aux (immediately follows Verneed)
+        buf.extend_from_slice(&0u32.to_le_bytes()); // vn_next
+        for (i, &name_off) in ver_offsets.iter().enumerate() {
+            let vna_next: u32 = if i + 1 < ver_offsets.len() { 16 } else { 0 };
+            buf.extend_from_slice(&0u32.to_le_bytes()); // vna_hash
+            buf.extend_from_slice(&0u16.to_le_bytes()); // vna_flags
+            buf.extend_from_slice(&((i + 2) as u16).to_le_bytes()); // vna_other
+            buf.extend_from_slice(&name_off.to_le_bytes()); // vna_name
+            buf.extend_from_slice(&vna_next.to_le_bytes()); // vna_next
+        }
+        let verneed_len = (buf.len() as u64) - verneed_off;
+
+        let sh_off = buf.len() as u64;
+        buf[40..48].copy_from_slice(&sh_off.to_le_bytes());
+
+        // Section 0: SHT_NULL
+        buf.extend_from_slice(&[0u8; 64]);
+
+        // Section 1: .dynstr (SHT_STRTAB = 3)
+        let mut sh1 = [0u8; 64];
+        sh1[4..8].copy_from_slice(&3u32.to_le_bytes());
+        sh1[24..32].copy_from_slice(&dynstr_off.to_le_bytes());
+        sh1[32..40].copy_from_slice(&dynstr_len.to_le_bytes());
+        buf.extend_from_slice(&sh1);
+
+        // Section 2: .gnu.version_r (SHT_GNU_VERNEED = 0x6ffffffe, sh_link = 1, sh_info = 1)
+        let mut sh2 = [0u8; 64];
+        sh2[4..8].copy_from_slice(&0x6fff_fffeu32.to_le_bytes());
+        sh2[24..32].copy_from_slice(&verneed_off.to_le_bytes());
+        sh2[32..40].copy_from_slice(&verneed_len.to_le_bytes());
+        sh2[40..44].copy_from_slice(&1u32.to_le_bytes()); // sh_link -> .dynstr
+        sh2[44..48].copy_from_slice(&1u32.to_le_bytes()); // sh_info -> 1 Verneed entry
+        buf.extend_from_slice(&sh2);
+
+        buf
+    }
+
+    #[test]
+    fn fu106_exec_probe_times_out_and_kills_hanging_candidate() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        #[cfg(unix)]
+        let cand = {
+            let p = tmp.path().join("tmated");
+            std::fs::write(&p, b"#!/bin/sh\nexec sleep 30\n").expect("write hanging script");
+            p
+        };
+        #[cfg(windows)]
+        let cand = {
+            let p = tmp.path().join("tmated.cmd");
+            std::fs::write(&p, b"@echo off\r\nping -n 30 127.0.0.1 >nul\r\n")
+                .expect("write hanging cmd");
+            p
+        };
+
+        let started = Instant::now();
+        let err = verify_candidate_binary_with_timeout("tmated", &cand, Duration::from_millis(400))
+            .expect_err("hanging candidate must be rejected on timeout");
+        let elapsed = started.elapsed();
+
+        assert!(
+            err.contains("timed out"),
+            "expected timeout error, got: {err}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "timeout probe took too long ({elapsed:?}), child may not have been killed"
+        );
+    }
+
+    #[test]
+    fn fu106_desktop_candidate_is_never_executed() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let marker = tmp.path().join("desktop-was-executed.marker");
+
+        // A runnable script that would touch `marker` if executed; named `tmate-desktop` so
+        // `verify_candidate_binary` MUST validate it non-executingly and never spawn it.
+        #[cfg(unix)]
+        let (desktop_name, fake_desktop) = {
+            let p = tmp.path().join("tmate-desktop");
+            let body = format!("#!/bin/sh\ntouch '{}'\nexit 0\n", marker.display());
+            std::fs::write(&p, body).expect("write script");
+            ("tmate-desktop", p)
+        };
+        #[cfg(windows)]
+        let (desktop_name, fake_desktop) = {
+            let p = tmp.path().join("tmate-desktop.cmd");
+            let body = format!("@echo off\r\necho ran > \"{}\"\r\n", marker.display());
+            std::fs::write(&p, body).expect("write cmd");
+            ("tmate-desktop.exe", p)
+        };
+
+        let err = verify_candidate_binary(desktop_name, &fake_desktop)
+            .expect_err("script masquerading as tmate-desktop must fail header validation");
+        assert!(
+            !marker.exists(),
+            "tmate-desktop candidate MUST NOT be executed during pre-install verification"
+        );
+        assert!(
+            err.contains("header"),
+            "expected header validation error, got: {err}"
+        );
+
+        // A real native executable copied as `tmate-desktop` must pass header + arch check
+        // without being executed.
+        let current = std::env::current_exe().expect("current_exe");
+        let valid_desktop = tmp.path().join(desktop_name);
+        std::fs::copy(&current, &valid_desktop).expect("copy current exe");
+        let ok = verify_candidate_binary(desktop_name, &valid_desktop)
+            .expect("valid native executable must pass non-executing desktop verification");
+        assert!(
+            ok.contains("non-executing"),
+            "expected non-executing verification message, got: {ok}"
+        );
+
+        // Flipping the ELF/PE architecture field must be rejected without executing.
+        let mut wrong_arch_bytes = std::fs::read(&valid_desktop).expect("read desktop bytes");
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            // Flip e_machine (offset 18..20) to an incompatible architecture (EM_SPARC = 2).
+            wrong_arch_bytes[18..20].copy_from_slice(&2u16.to_le_bytes());
+        }
+        #[cfg(windows)]
+        {
+            let e_lfanew =
+                u32::from_le_bytes(wrong_arch_bytes[60..64].try_into().unwrap()) as usize;
+            wrong_arch_bytes[e_lfanew + 4..e_lfanew + 6].copy_from_slice(&0x014cu16.to_le_bytes());
+        }
+        #[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+        {
+            let wrong_arch = tmp.path().join("wrong-arch-desktop");
+            std::fs::write(&wrong_arch, &wrong_arch_bytes).expect("write wrong arch");
+            let err = verify_candidate_binary(desktop_name, &wrong_arch)
+                .expect_err("wrong-architecture desktop binary must be rejected");
+            assert!(
+                err.contains("architecture mismatch"),
+                "expected architecture mismatch error, got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn fu106_parse_elf_gnu_version_r_and_rejects_newer_glibc() {
+        let elf = build_minimal_elf64_with_glibc_verneed(
+            62, // EM_X86_64
+            &["GLIBC_2.17", "GLIBC_2.39", "GLIBC_2.31"],
+        );
+        assert_eq!(parse_elf_max_glibc_version(&elf), Some((2, 39)));
+
+        let err = check_desktop_glibc_compat("tmate-desktop", (2, 39), Some("2.31"))
+            .expect_err("older host glibc must reject newer desktop binary");
+        assert!(
+            err.contains("target glibc 2.31 < required 2.39"),
+            "unexpected error: {err}"
+        );
+        assert!(check_desktop_glibc_compat("tmate-desktop", (2, 39), Some("2.39")).is_ok());
+        assert!(check_desktop_glibc_compat("tmate-desktop", (2, 39), Some("2.42")).is_ok());
+        assert!(check_desktop_glibc_compat("tmate-desktop", (2, 39), None).is_ok());
+    }
 }

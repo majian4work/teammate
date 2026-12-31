@@ -164,20 +164,108 @@ if [ "$BUNDLE" = "desktop" ] && [ "$OS" = "linux" ] && [ -f "${TMP_DIR}/extract/
   fi
 fi
 
-# Verify every extracted candidate binary can execute on this host before touching BIN_DIR.
+# Verify every extracted candidate binary is compatible with this host before touching BIN_DIR.
+# - `tmate-desktop` is validated WITHOUT executing it (older desktop releases ignore `--version`
+#   and open a GUI window directly).
+# - Server/CLI binaries (`tmated`, `tmate-runner`, `tmate`) run `--version` with a hard 10s
+#   timeout so a hanging binary cannot block installation.
+probe_exec_with_timeout() {
+  local bin="$1"
+  local out_file="${TMP_DIR}/probe.err"
+  : >"$out_file"
+  if command -v timeout >/dev/null 2>&1; then
+    local rc=0
+    timeout 10 "$bin" --version >/dev/null 2>"$out_file" || rc=$?
+    if [ "$rc" -eq 0 ]; then
+      return 0
+    fi
+    if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
+      PROBE_ERR="timed out after 10s"
+    else
+      PROBE_ERR="$(cat "$out_file" 2>/dev/null || true)"
+    fi
+    return "$rc"
+  fi
+  "$bin" --version >/dev/null 2>"$out_file" &
+  local pid=$!
+  local elapsed=0
+  while kill -0 "$pid" 2>/dev/null; do
+    if [ "$elapsed" -ge 10 ]; then
+      kill -9 "$pid" 2>/dev/null || true
+      wait "$pid" 2>/dev/null || true
+      PROBE_ERR="timed out after 10s"
+      return 124
+    fi
+    sleep 1
+    elapsed=$((elapsed + 1))
+  done
+  local rc=0
+  wait "$pid" || rc=$?
+  if [ "$rc" -eq 0 ]; then
+    return 0
+  fi
+  PROBE_ERR="$(cat "$out_file" 2>/dev/null || true)"
+  return "$rc"
+}
+
+verify_desktop_non_executing() {
+  local bin="$1"
+  local name
+  name="$(basename "$bin")"
+  if [ "$OS" = "linux" ]; then
+    if command -v od >/dev/null 2>&1; then
+      local magic
+      magic="$(od -An -tx1 -N4 "$bin" 2>/dev/null | tr -d ' \n' || true)"
+      if [ "$magic" != "7f454c46" ]; then
+        echo "Refusing to install ${name}: invalid ELF executable header" >&2
+        return 1
+      fi
+    fi
+    local host_glibc=""
+    if command -v ldd >/dev/null 2>&1; then
+      host_glibc="$(ldd --version 2>&1 | head -n1 | awk '{if (tolower($0) ~ /musl/) print ""; else if ($NF ~ /^[0-9]+\.[0-9]+$/) print $NF}' || true)"
+    fi
+    local req_glibc=""
+    if [ -n "$host_glibc" ]; then
+      if command -v readelf >/dev/null 2>&1; then
+        req_glibc="$(readelf -V "$bin" 2>/dev/null | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sed 's/^GLIBC_//' | sort -t. -k1,1n -k2,2n | tail -n1 || true)"
+      elif command -v objdump >/dev/null 2>&1; then
+        req_glibc="$(objdump -p "$bin" 2>/dev/null | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sed 's/^GLIBC_//' | sort -t. -k1,1n -k2,2n | tail -n1 || true)"
+      fi
+    fi
+    if [ -n "$req_glibc" ] && [ -n "$host_glibc" ]; then
+      local newest
+      newest="$(printf '%s\n%s\n' "$host_glibc" "$req_glibc" | sort -t. -k1,1n -k2,2n | tail -n1)"
+      if [ "$newest" != "$host_glibc" ]; then
+        echo "Refusing to install ${name}: target glibc ${host_glibc} < required ${req_glibc}" >&2
+        return 1
+      fi
+    fi
+  fi
+  return 0
+}
+
 for bin in "${TMP_DIR}/extract"/tmate*; do
   if [ -f "$bin" ]; then
     chmod +x "$bin"
-    if ! PROBE_ERR="$("$bin" --version 2>&1 >/dev/null)"; then
+    BIN_BASE="$(basename "$bin")"
+    if [ "$BIN_BASE" = "tmate-desktop" ]; then
+      if ! verify_desktop_non_executing "$bin"; then
+        exit 1
+      fi
+      continue
+    fi
+    PROBE_ERR=""
+    if ! probe_exec_with_timeout "$bin"; then
       REQ_GLIBC="$(printf '%s' "$PROBE_ERR" | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sed 's/^GLIBC_//' | sort -t. -k1,1n -k2,2n | tail -n1 || true)"
       HOST_GLIBC=""
       if command -v ldd >/dev/null 2>&1; then
         HOST_GLIBC="$(ldd --version 2>&1 | head -n1 | awk '{if (tolower($0) ~ /musl/) print ""; else if ($NF ~ /^[0-9]+\.[0-9]+$/) print $NF}' || true)"
       fi
       if [ -n "$REQ_GLIBC" ] && [ -n "$HOST_GLIBC" ]; then
-        echo "Refusing to install $(basename "$bin"): target glibc ${HOST_GLIBC} < required ${REQ_GLIBC} (${PROBE_ERR})" >&2
+        echo "Refusing to install ${BIN_BASE}: target glibc ${HOST_GLIBC} < required ${REQ_GLIBC} (${PROBE_ERR})" >&2
       else
-        echo "Refusing to install $(basename "$bin"): binary failed to execute: ${PROBE_ERR}" >&2
+        echo "Refusing to install ${BIN_BASE}: binary failed to execute: ${PROBE_ERR}" >&2
       fi
       exit 1
     fi
