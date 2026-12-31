@@ -203,7 +203,14 @@ impl TmateApp {
         let show_switcher_menu =
             is_improve && self.self_improve_switcher_open && !evolve_panes.is_empty();
         let active_evolve_id = active_evolve.map(|p| p.id.clone());
-        let switcher_items: Vec<(String, String, String, String, bool)> = evolve_panes
+        let switcher_items: Vec<(
+            String,
+            String,
+            String,
+            String,
+            bool,
+            Option<crate::views::agent_activity::AttentionKind>,
+        )> = evolve_panes
             .iter()
             .map(|p| {
                 let (slug, agent, is_running) = crate::format_self_evolve_session_meta(p);
@@ -213,6 +220,7 @@ impl TmateApp {
                     slug,
                     agent,
                     is_running,
+                    crate::views::agent_activity::pane_attention(p, self.pane_owner_online(p)),
                 )
             })
             .collect();
@@ -262,7 +270,7 @@ impl TmateApp {
                                     cx.stop_propagation();
                                 })
                                 .children(switcher_items.into_iter().enumerate().map(
-                                    |(idx, (pid, ws_id, slug, agent, is_running))| {
+                                    |(idx, (pid, ws_id, slug, agent, is_running, attention))| {
                                         let is_selected =
                                             active_evolve_id.as_deref() == Some(pid.as_str());
                                         let is_confirming =
@@ -289,8 +297,7 @@ impl TmateApp {
                                             .when(is_running, |s| {
                                                 s.on_click(cx.listener(
                                                     move |this, _, window, cx| {
-                                                        this.self_evolve_pane_id =
-                                                            Some(pid.clone());
+                                                        this.show_self_evolve_pane(pid.clone());
                                                         this.self_improve_switcher_open = false;
                                                         this.self_improve_confirm_delete_ws_id =
                                                             None;
@@ -345,6 +352,21 @@ impl TmateApp {
                                                     .flex_shrink_0()
                                                     .items_center()
                                                     .gap_1()
+                                                    .when_some(attention, |el, kind| {
+                                                        use crate::views::agent_activity::AttentionKind;
+                                                        let dot = div()
+                                                            .flex_shrink_0()
+                                                            .size(px(8.0))
+                                                            .rounded_full();
+                                                        el.child(match kind {
+                                                            AttentionKind::Approval => {
+                                                                dot.bg(cx.theme().warning)
+                                                            }
+                                                            AttentionKind::Unread => dot
+                                                                .border_1()
+                                                                .border_color(cx.theme().primary),
+                                                        })
+                                                    })
                                                     .when(
                                                         !is_running
                                                             && !is_confirming

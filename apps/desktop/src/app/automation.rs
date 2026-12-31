@@ -26,6 +26,63 @@ impl TmateApp {
         )
     }
 
+    /// Clear a pane's unread completed-turn marker once the user opens it.
+    pub(crate) fn mark_pane_read(&mut self, sid: &str) {
+        if let Some(sess) = self.snapshot.sessions.iter_mut().find(|s| s.id == sid)
+            && sess.unread_completed
+        {
+            sess.unread_completed = false;
+            let client = Arc::clone(&self.client);
+            let read_sid = sid.to_string();
+            self.runtime.spawn(async move {
+                let _ = client.mark_pane_read(read_sid).await;
+            });
+        }
+    }
+
+    /// Self-Improve panes paired with owner liveness, for the attention marker on the
+    /// Self-Improve & Debug activity icon (the sidebar never lists these panes).
+    pub(crate) fn self_evolve_attention_inputs(&self) -> Vec<(&PaneRecord, bool)> {
+        self.self_evolve_panes()
+            .into_iter()
+            .map(|s| (s, self.pane_owner_online(s)))
+            .collect()
+    }
+
+    /// Show `sid` in the Self-Improve view and clear its unread marker.
+    pub(crate) fn show_self_evolve_pane(&mut self, sid: String) {
+        self.mark_pane_read(&sid);
+        self.self_evolve_pane_id = Some(sid);
+    }
+
+    /// When the Self-Improve & Debug icon is opened while a live Self-Improve pane needs the
+    /// user, land on it: keep the shown pane if it needs attention and the view was not already
+    /// open, otherwise cycle to the next one. Exited panes are never targets.
+    pub(crate) fn open_self_evolve_attention(&mut self, was_open: bool) {
+        let target = {
+            let panes = self.self_evolve_attention_inputs();
+            let current = self.active_self_evolve_pane().map(|p| p.id.clone());
+            let current_has_attention = current.as_deref().is_some_and(|cur| {
+                panes.iter().any(|(s, online)| {
+                    s.id == cur
+                        && crate::views::agent_activity::pane_attention(s, *online).is_some()
+                })
+            });
+            if current_has_attention && !was_open {
+                current
+            } else {
+                crate::views::agent_activity::next_workspace_attention_pane(
+                    &panes,
+                    current.as_deref(),
+                )
+            }
+        };
+        if let Some(sid) = target {
+            self.self_improve_tab = SelfImproveSubTab::SelfImprove;
+            self.show_self_evolve_pane(sid);
+        }
+    }
+
     /// Return the well-known coding agents currently detected as installed on `local`.
     pub(crate) fn detected_local_self_improve_agents(&self) -> Vec<(&'static str, &'static str)> {
         const KNOWN: &[(&str, &str)] = &[

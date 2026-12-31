@@ -56,12 +56,23 @@ pub(crate) enum AttentionKind {
 }
 
 /// Approvals count only while the owner is online (an offline mirror may be stale); an unread
-/// completion is a persisted marker and stays visible regardless.
+/// completion is a persisted marker and stays visible regardless. An exited pane has no view to
+/// jump to, so it never counts.
 fn pane_has_attention(sess: &PaneRecord, owner_online: bool, kind: AttentionKind) -> bool {
+    if matches!(sess.status, PaneStatus::Completed | PaneStatus::Failed) {
+        return false;
+    }
     match kind {
         AttentionKind::Approval => owner_online && sess.status == PaneStatus::NeedsApproval,
         AttentionKind::Unread => sess.unread_completed,
     }
+}
+
+/// Attention of a single pane, approval first (e.g. one row of the Self-Improve session list).
+pub(crate) fn pane_attention(sess: &PaneRecord, owner_online: bool) -> Option<AttentionKind> {
+    [AttentionKind::Approval, AttentionKind::Unread]
+        .into_iter()
+        .find(|&kind| pane_has_attention(sess, owner_online, kind))
 }
 
 /// The hint a Workspace row shows for its own `panes`: the highest-priority kind and how many
@@ -162,6 +173,37 @@ mod tests {
         );
         let quiet = ws_pane("pane-q", 1, 1, PaneStatus::Running, false);
         assert_eq!(next_workspace_attention_pane(&[(&quiet, true)], None), None);
+    }
+
+    #[test]
+    fn exited_panes_never_count_or_become_jump_targets() {
+        let done = ws_pane("pane-done", 1, 1, PaneStatus::Completed, true);
+        let failed = ws_pane("pane-failed", 1, 2, PaneStatus::Failed, true);
+        let live = ws_pane("pane-live", 2, 1, PaneStatus::Idle, true);
+        assert_eq!(pane_attention(&done, true), None);
+        assert_eq!(pane_attention(&failed, true), None);
+        assert_eq!(
+            workspace_attention(&[(&done, true), (&failed, true)]),
+            None,
+            "a lingering unread marker on an exited pane must not raise a hint"
+        );
+        let ws = [(&done, true), (&failed, true), (&live, true)];
+        assert_eq!(workspace_attention(&ws), Some((AttentionKind::Unread, 1)));
+        for cur in [None, Some("pane-live"), Some("pane-done")] {
+            assert_eq!(
+                next_workspace_attention_pane(&ws, cur).as_deref(),
+                Some("pane-live")
+            );
+        }
+        let approval = ws_pane("pane-a", 1, 1, PaneStatus::NeedsApproval, true);
+        assert_eq!(
+            pane_attention(&approval, true),
+            Some(AttentionKind::Approval)
+        );
+        assert_eq!(
+            pane_attention(&approval, false),
+            Some(AttentionKind::Unread)
+        );
     }
 
     fn pane(status: PaneStatus, turn: bool) -> PaneRecord {

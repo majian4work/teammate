@@ -1046,7 +1046,7 @@ impl TmateApp {
                 cx.theme().primary,
                 div()
                     .flex_shrink_0()
-                    .size(px(6.0))
+                    .size(px(8.0))
                     .rounded_full()
                     .border_1()
                     .border_color(cx.theme().primary),
@@ -1055,11 +1055,19 @@ impl TmateApp {
             ),
         };
         let tip: SharedString = t(loc, tip_key).replace("{n}", &count.to_string()).into();
+        // A fixed 18px hit target (not just the 8px ring) so a slightly-off click still jumps
+        // to the pane instead of falling through to the row; it fits the row's fixed height.
         h_flex()
             .id(("ws-attn-hint", row_idx))
             .flex_shrink_0()
+            .h(px(18.0))
+            .min_w(px(18.0))
+            .px(px(5.0))
+            .justify_center()
             .items_center()
             .gap(px(3.0))
+            .rounded(px(4.0))
+            .hover(|s| s.bg(color.opacity(0.18)))
             .child(marker)
             .when_some(label, |el, lbl| {
                 el.child(div().text_size(px(10.0)).text_color(color).child(lbl))

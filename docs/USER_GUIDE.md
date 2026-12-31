@@ -59,8 +59,10 @@ Teammate automatically injects **OSC 7** directory reporting into launched Login
    - There is no separate sidebar-wide "Needs You" row: each Workspace row shows its own hint just left of `wN`, so `wN` stays anchored at the right edge.
    - **Waiting for approval** wins: a filled warning dot with **Needs You** (`待你处理`), followed by a count when more than one Pane in that Workspace is waiting.
    - **Finished but not yet viewed** (unread completion) shows a hollow accent ring (with a count when more than one), so it never looks like the filled dot of a Team dispatch or report. It can appear next to the working glyph or a `Report` hint, e.g. one Pane still working while another has finished.
-   - Click the hint to jump to the next matching Pane **in that Workspace only** (including Panes in other Tabs or splits); click again to cycle. Opening an unread Pane clears its marker. Clicking the rest of the row keeps its usual behavior (open the Workspace) — the hint never takes over the row, and new hints never move focus on their own.
-   - Team dispatch dots (click to jump to the Team Chat message) and the **Needs You** bell in the title bar (global approvals and decisions, including ones not tied to a Workspace) are unchanged.
+   - Click the hint to jump to the next matching Pane **in that Workspace only** (including Panes in other Tabs or splits); click again to cycle. The hint has its own small click target (hover shows it), so a slightly-off click still jumps instead of opening the row. Opening an unread Pane clears its marker. Clicking the rest of the row keeps its usual behavior (open the Workspace) — the hint never takes over the row, and new hints never move focus on their own.
+   - Only Panes that are still running count. A Pane that has exited cannot be opened, so it never raises a hint or becomes a jump target.
+   - **Self-Improve sessions** are not listed in the sidebar, so their approvals and unread completions show a marker on the **Self-Improve & Debug** Activity Bar icon instead (filled warning dot for approval, hollow ring for unread; the tooltip gives the count). Clicking the icon opens the session that needs you (click again to cycle), and the session switcher shows the same marker on each such session. Opening a session clears its unread marker.
+   - Team dispatch dots (click to jump to the Team Chat message) are unchanged. The **Needs You** bell in the status bar lists queued approvals (such as chain approvals) and decisions, not per-Pane agent permission prompts — those are shown by the hints above.
 
 ---
 

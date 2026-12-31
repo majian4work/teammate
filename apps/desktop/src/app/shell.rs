@@ -94,27 +94,70 @@ impl TmateApp {
         // Pin Self-Improve & Debug and Settings at the bottom of the Activity Bar.
         let debug_active = self.active_view == ActiveView::SelfImproveDebug;
         let settings_active = self.active_view == ActiveView::Settings;
+        // Self-Improve panes never appear in the Workspaces sidebar, so their approvals and
+        // unread completions surface on this existing entry instead (one marker, no count).
+        let evolve_attention =
+            crate::views::agent_activity::workspace_attention(&self.self_evolve_attention_inputs());
+        let evolve_marker = evolve_attention.map(|(kind, _)| {
+            use crate::views::agent_activity::AttentionKind;
+            let dot = div()
+                .absolute()
+                .top(px(3.0))
+                .right(px(3.0))
+                .size(px(8.0))
+                .rounded_full()
+                .border_1();
+            match kind {
+                AttentionKind::Approval => {
+                    dot.bg(cx.theme().warning).border_color(cx.theme().sidebar)
+                }
+                AttentionKind::Unread => {
+                    dot.bg(cx.theme().sidebar).border_color(cx.theme().primary)
+                }
+            }
+        });
+        let evolve_tip: SharedString = match evolve_attention {
+            Some((crate::views::agent_activity::AttentionKind::Approval, n)) => {
+                t(loc, TextKey::SelfImproveApprovalHintTooltip)
+                    .replace("{n}", &n.to_string())
+                    .into()
+            }
+            Some((crate::views::agent_activity::AttentionKind::Unread, n)) => {
+                t(loc, TextKey::SelfImproveUnreadHintTooltip)
+                    .replace("{n}", &n.to_string())
+                    .into()
+            }
+            None => t(loc, TextKey::NavSelfImproveDebug).into(),
+        };
         bar = bar
             .child(div().flex_1())
             .child(
-                Button::new("nav-self-improve-debug")
-                    .ghost()
-                    .w_8()
-                    .h_8()
+                div()
+                    .relative()
                     .flex_shrink_0()
-                    .icon(Icon::new(gpui_kit::assets::IconName::Cpu).small())
-                    .tooltip(t(loc, TextKey::NavSelfImproveDebug))
-                    .selected(debug_active)
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.active_view = ActiveView::SelfImproveDebug;
-                        if this.self_improve_tab == SelfImproveSubTab::SelfImprove {
-                            this.maybe_auto_launch_self_evolve(window, cx);
-                        } else {
-                            this.refresh_async(cx);
-                            this.refresh_agent_diagnostics(cx);
-                        }
-                        cx.notify();
-                    })),
+                    .child(
+                        Button::new("nav-self-improve-debug")
+                            .ghost()
+                            .w_8()
+                            .h_8()
+                            .flex_shrink_0()
+                            .icon(Icon::new(gpui_kit::assets::IconName::Cpu).small())
+                            .tooltip(evolve_tip)
+                            .selected(debug_active)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                let was_open = this.active_view == ActiveView::SelfImproveDebug;
+                                this.active_view = ActiveView::SelfImproveDebug;
+                                this.open_self_evolve_attention(was_open);
+                                if this.self_improve_tab == SelfImproveSubTab::SelfImprove {
+                                    this.maybe_auto_launch_self_evolve(window, cx);
+                                } else {
+                                    this.refresh_async(cx);
+                                    this.refresh_agent_diagnostics(cx);
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .children(evolve_marker),
             )
             .child(
                 Button::new("nav-settings")

@@ -1791,17 +1791,7 @@ impl TmateApp {
 
     fn finish_select_pane(&mut self, sid: String, group_changed: bool, cx: &mut Context<Self>) {
         self.clear_all_scrollbar_hovers(None, true, cx);
-        // Clear unread completed-turn attention dot on focus.
-        if let Some(sess) = self.snapshot.sessions.iter_mut().find(|s| s.id == sid)
-            && sess.unread_completed
-        {
-            sess.unread_completed = false;
-            let client = Arc::clone(&self.client);
-            let read_sid = sid.clone();
-            self.runtime.spawn(async move {
-                let _ = client.mark_pane_read(read_sid).await;
-            });
-        }
+        self.mark_pane_read(&sid);
         if group_changed {
             self.current_files_dir.clear();
             self.preview = None;

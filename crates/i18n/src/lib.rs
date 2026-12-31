@@ -188,6 +188,8 @@ pub enum TextKey {
     NeedsYouJump,
     SidebarApprovalHintTooltip,
     SidebarUnreadHintTooltip,
+    SelfImproveApprovalHintTooltip,
+    SelfImproveUnreadHintTooltip,
     AgentWaitingApproval,
     AgentCompletedUnread,
     AgentRunningTool,
@@ -1006,6 +1008,18 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
         }
         (Locale::ZhCn, TextKey::SidebarUnreadHintTooltip) => {
             "本工作区有 {n} 个窗格已完成未查看 · 点击依次跳转"
+        }
+        (Locale::En, TextKey::SelfImproveApprovalHintTooltip) => {
+            "Self-Improve & Debug · {n} waiting for your approval · click to jump"
+        }
+        (Locale::ZhCn, TextKey::SelfImproveApprovalHintTooltip) => {
+            "自我进化与调试 · {n} 个会话等待你审批 · 点击依次跳转"
+        }
+        (Locale::En, TextKey::SelfImproveUnreadHintTooltip) => {
+            "Self-Improve & Debug · {n} finished, not yet viewed · click to jump"
+        }
+        (Locale::ZhCn, TextKey::SelfImproveUnreadHintTooltip) => {
+            "自我进化与调试 · {n} 个会话已完成未查看 · 点击依次跳转"
         }
 
         (Locale::En, TextKey::AgentWaitingApproval) => "Waiting for approval",
