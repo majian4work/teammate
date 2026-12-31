@@ -256,3 +256,10 @@ This log records every user-approved architectural or ownership change governed 
 - **Previous design**: Epoch 1 mixes shells, agents and Dev Containers in `RuntimeKind`; the runner also interprets shell metadata, detects agents and searches history.
 - **Reason**: Let shell, agent and container integrations evolve without replacing live PTY hosts or interrupting sibling panes.
 - **Approver**: `@majian4work` (user)
+
+## 2026-12-31 — Copilot working state from OSC 7501
+
+- **Decision**: For a detected Copilot session, the owning `tmated` uses live Copilot OSC 7501 state for the existing `agent_turn_active` presentation signal, with hooks as fallback when unavailable. Scope observations to the current session, not replayed scrollback. Keep approval and failure indications higher priority. Terminal output never authorizes actions, establishes liveness, or closes a pane.
+- **Previous design**: The owner relied on agent hooks for turn boundaries, including interrupted turns.
+- **Reason**: Copilot can omit its end hook on Ctrl+C. Its own state distinguishes an interrupted foreground tool from a still-attached background task.
+- **Approver**: `@majian4work` (user: “批准增加 OSC 7501，保留 hook 作为回退”)
