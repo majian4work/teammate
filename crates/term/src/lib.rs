@@ -7,6 +7,7 @@ extern crate gpui_kit as gpui;
 mod element;
 mod glyphs;
 mod grid;
+mod ime;
 mod keys;
 mod palette;
 mod scrollbar;
@@ -20,6 +21,7 @@ pub use grid::{
     SearchMatch, SelectionRange, TermGrid, encode_mouse_event, parse_ansi_lines_to_render_rows,
     placeholder_render_row,
 };
+pub use ime::{ImeState, SharedImeState, TextInputCallback};
 pub use keys::encode_keystroke;
 pub use scrollbar::{
     SCROLLBAR_ACTIVE_WIDTH, SCROLLBAR_HOVER_ZONE_PX, SCROLLBAR_IDLE_WIDTH, SCROLLBAR_MARGIN_RIGHT,

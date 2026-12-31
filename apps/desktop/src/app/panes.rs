@@ -2588,6 +2588,16 @@ impl TmateApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Keys the IME consumes during composition never reach us as KeyDown. A KeyDown while
+        // preedit is shown means the IME passed this key through or the composition ended
+        // without a final update (e.g. WM_IME_ENDCOMPOSITION, which GPUI ignores), so the local
+        // preedit is stale: drop it and handle the key normally rather than swallowing it.
+        if let Some(buf) = self.terminal_buffers.get(pane_id)
+            && buf.ime.borrow().is_composing()
+        {
+            buf.ime.borrow_mut().clear();
+            cx.notify();
+        }
         let m = &ev.keystroke.modifiers;
         let key = ev.keystroke.key.as_str();
 
@@ -2718,6 +2728,31 @@ impl TmateApp {
             cx.stop_propagation();
             window.prevent_default();
         }
+    }
+
+    /// Text committed by the platform input handler (IME results and characters the key
+    /// handler left unhandled). Written to the PTY as-is, never as a bracketed paste.
+    pub(crate) fn handle_terminal_text_input(
+        &mut self,
+        pane_id: &str,
+        text: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if text.is_empty() {
+            return;
+        }
+        let mut jumped_to_bottom = false;
+        if let Some(buf) = self.terminal_buffers.get_mut(pane_id) {
+            buf.selection = None;
+            if buf.effective_display_offset() > 0 {
+                buf.scroll_virtual_to_bottom();
+                jumped_to_bottom = true;
+            }
+        }
+        if jumped_to_bottom {
+            self.notify_terminal_scrollbar_activity(pane_id, cx);
+        }
+        self.send_terminal_bytes(pane_id, text.as_bytes().to_vec(), cx);
     }
 
     pub(crate) fn handle_terminal_mouse_down(
