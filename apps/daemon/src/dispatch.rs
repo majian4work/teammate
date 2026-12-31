@@ -14,6 +14,7 @@ use tmate_domain::{
 use tmate_protocol::{ClientRequest, ClientResponse, MeshFrame, RunnerRequest, RunnerResponse};
 use tokio::sync::{broadcast, watch};
 
+use crate::agent_control::TurnEvent;
 use crate::team::{canonicalize_server_id, clean_output_excerpt, format_prompt_for_pty};
 use crate::{TmatedEngine, err_resp};
 
@@ -1306,8 +1307,7 @@ impl TmatedEngine {
         //      live target, and deliver the payload. For dispatches recovered after a daemon
         //      restart (`resume_status = Some(...)`), skip re-delivery and re-attach directly to
         //      the event-driven completion watcher below.
-        let mut turn_started_rx = self.agent_control.subscribe_turn_started();
-        let mut turn_done_rx = self.agent_control.subscribe_turn_completed();
+        let mut turn_event_rx = self.agent_control.subscribe_turn_events();
         let mut cursor = 0u64;
         let has_runner_socket;
         let mut current_status = if let Some(existing_status) = job.resume_status {
@@ -1377,9 +1377,9 @@ impl TmatedEngine {
                             );
                             return;
                         }
-                        recv = turn_done_rx.recv() => {
+                        recv = turn_event_rx.recv() => {
                             match recv {
-                                Ok(done_pid) if done_pid == pane_id => break,
+                                Ok(TurnEvent::Completed(done_pid)) if done_pid == pane_id => break,
                                 Err(broadcast::error::RecvError::Lagged(_)) => {}
                                 Ok(_) => {}
                                 Err(broadcast::error::RecvError::Closed) => break,
@@ -1427,9 +1427,9 @@ impl TmatedEngine {
 
             has_runner_socket = pane.runner_socket.is_some();
 
-            // Subscribe to agent hooks BEFORE writing/enqueueing so we never miss fast TurnStarted/TurnCompleted.
-            turn_started_rx = self.agent_control.subscribe_turn_started();
-            turn_done_rx = self.agent_control.subscribe_turn_completed();
+            // Subscribe to ordered agent turn events BEFORE writing/enqueueing so we never miss
+            // fast TurnStarted/TurnCompleted or reorder them across separate channels.
+            turn_event_rx = self.agent_control.subscribe_turn_events();
 
             // Capture current PTY cursor before writing so output excerpt contains only this turn.
             if let ClientResponse::Terminal(chunk) = self
@@ -1625,45 +1625,59 @@ impl TmatedEngine {
                         });
                     }
                 }
-                Ok(started_pid) = turn_started_rx.recv(), if !job.is_shell_target => {
-                    if started_pid == pane_id
-                        && matches!(current_status, DispatchStatus::Sent | DispatchStatus::Undelivered)
-                    {
-                        current_status = DispatchStatus::Running;
-                        let ack_now = Utc::now().timestamp_millis();
-                        self.update_dispatch_record(&dispatch_id, |d| {
-                            d.status = DispatchStatus::Running;
-                            d.acked_at_ms = Some(ack_now);
-                            d.last_activity_ms = Some(ack_now);
-                            d.error_code = None;
-                            d.error_message = None;
-                        });
-                    }
-                }
-                Ok(done_pid) = turn_done_rx.recv(), if !job.is_shell_target => {
-                    // Only complete when this dispatch has already been acknowledged as `Running`.
-                    // A `TurnCompleted` arriving while still `Sent` / `Undelivered` belongs to an
-                    // earlier turn and must NOT prematurely mark this dispatch `Done`.
-                    if done_pid == pane_id && current_status == DispatchStatus::Running {
-                        // Drain any trailing PTY bytes buffered right before the Stop hook fired.
-                        if let ClientResponse::Terminal(chunk) = self
-                            .handle_read_terminal(pane_id.clone(), cursor, Some(50), false)
-                            .await
-                            && !chunk.data.is_empty()
-                        {
-                            append_tail_bytes(&mut tail_buf, &chunk.data, MAX_DISPATCH_EXCERPT_BYTES);
+                Ok(turn_ev) = turn_event_rx.recv(), if !job.is_shell_target => {
+                    match turn_ev {
+                        TurnEvent::Started(started_pid) => {
+                            if started_pid == pane_id
+                                && matches!(
+                                    current_status,
+                                    DispatchStatus::Sent | DispatchStatus::Undelivered
+                                )
+                            {
+                                current_status = DispatchStatus::Running;
+                                let ack_now = Utc::now().timestamp_millis();
+                                self.update_dispatch_record(&dispatch_id, |d| {
+                                    d.status = DispatchStatus::Running;
+                                    d.acked_at_ms = Some(ack_now);
+                                    d.last_activity_ms = Some(ack_now);
+                                    d.error_code = None;
+                                    d.error_message = None;
+                                });
+                            }
                         }
-                        let excerpt = clean_output_excerpt(&tail_buf, &job.full_payload);
-                        self.mark_dispatch_terminal(
-                            &dispatch_id,
-                            DispatchStatus::Done,
-                            Some(excerpt),
-                            None,
-                            None,
-                            None,
-                            Utc::now().timestamp_millis(),
-                        );
-                        return;
+                        TurnEvent::Completed(done_pid) => {
+                            // Only complete when this dispatch has already been acknowledged as
+                            // `Running`. Because `TurnEvent::Started` and `TurnEvent::Completed`
+                            // share a single FIFO broadcast channel, a stale `Completed` from an
+                            // earlier turn is always delivered before the real `Started` and
+                            // ignored here, while a fast `[Started, Completed]` pair is always
+                            // delivered in causal order.
+                            if done_pid == pane_id && current_status == DispatchStatus::Running {
+                                // Drain any trailing PTY bytes buffered right before the Stop hook fired.
+                                if let ClientResponse::Terminal(chunk) = self
+                                    .handle_read_terminal(pane_id.clone(), cursor, Some(50), false)
+                                    .await
+                                    && !chunk.data.is_empty()
+                                {
+                                    append_tail_bytes(
+                                        &mut tail_buf,
+                                        &chunk.data,
+                                        MAX_DISPATCH_EXCERPT_BYTES,
+                                    );
+                                }
+                                let excerpt = clean_output_excerpt(&tail_buf, &job.full_payload);
+                                self.mark_dispatch_terminal(
+                                    &dispatch_id,
+                                    DispatchStatus::Done,
+                                    Some(excerpt),
+                                    None,
+                                    None,
+                                    None,
+                                    Utc::now().timestamp_millis(),
+                                );
+                                return;
+                            }
+                        }
                     }
                 }
                 resp = read_fut => {
@@ -3305,6 +3319,160 @@ mod tests {
             after_drop.error_code.as_deref(),
             Some("owner_lost_dispatch")
         );
+
+        state.stop.store(true, Ordering::Relaxed);
+        mock_task.abort();
+    }
+
+    #[tokio::test]
+    async fn fast_turn_started_and_completed_back_to_back_never_drops_completion() {
+        let (_dir, engine, state, mock_task) =
+            setup_engine_with_mock_pane("pane-fast-turn", RuntimeKind::CopilotCli, Some("copilot"))
+                .await;
+
+        // Repeat 16 times with 0ms gap between TurnStarted and TurnCompleted: before draining
+        // `turn_started_rx` inside the `turn_done_rx` select! arm, random branch ordering dropped
+        // `TurnCompleted` ~50% of the time (failure probability 1 - 0.5^16 = 99.998%).
+        for i in 0..16 {
+            let resp = engine
+                .handle_create_dispatch(
+                    CreateDispatchParams {
+                        target_pane_id: "pane-fast-turn".into(),
+                        payload: format!("fast turn #{i}"),
+                        mode: DispatchMode::Pty,
+                        origin: DispatchOrigin::Cli,
+                        deadline_s: None,
+                        parent_dispatch_id: None,
+                        dispatch_id: None,
+                    },
+                    None,
+                )
+                .await;
+            let dispatch = match resp {
+                ClientResponse::Dispatch(d) => *d,
+                other => panic!("expected Dispatch response, got {other:?}"),
+            };
+            wait_dispatch_status(
+                &engine,
+                &dispatch.id,
+                DispatchStatus::Sent,
+                Duration::from_secs(2),
+            )
+            .await;
+
+            // A stale TurnCompleted without any preceding TurnStarted must still be ignored.
+            if i == 0 {
+                engine.agent_control.notify_turn_completed("pane-fast-turn");
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                assert_eq!(
+                    engine
+                        .store
+                        .get_dispatch(&dispatch.id)
+                        .unwrap()
+                        .unwrap()
+                        .status,
+                    DispatchStatus::Sent,
+                    "stale TurnCompleted before TurnStarted must be ignored"
+                );
+            }
+
+            engine.agent_control.notify_turn_started("pane-fast-turn");
+            engine.agent_control.notify_turn_completed("pane-fast-turn");
+
+            let done = wait_dispatch_status(
+                &engine,
+                &dispatch.id,
+                DispatchStatus::Done,
+                Duration::from_secs(2),
+            )
+            .await;
+            assert!(done.acked_at_ms.is_some());
+            assert!(done.finished_at_ms.is_some());
+        }
+
+        state.stop.store(true, Ordering::Relaxed);
+        mock_task.abort();
+    }
+
+    #[tokio::test]
+    async fn stale_turn_completed_before_real_started_never_prematurely_completes() {
+        let (_dir, engine, state, mock_task) = setup_engine_with_mock_pane(
+            "pane-stale-order",
+            RuntimeKind::CopilotCli,
+            Some("copilot"),
+        )
+        .await;
+
+        // Queue a stale TurnCompleted followed immediately (0ms gap) by the real TurnStarted so
+        // both are pending in the channel at the same time. With a single ordered TurnEvent
+        // channel, the stale Completed is always processed first (ignored while Sent), then the
+        // real Started promotes the dispatch to Running, and it stays Running until the real
+        // TurnCompleted arrives.
+        for i in 0..16 {
+            let resp = engine
+                .handle_create_dispatch(
+                    CreateDispatchParams {
+                        target_pane_id: "pane-stale-order".into(),
+                        payload: format!("ordered turn #{i}"),
+                        mode: DispatchMode::Pty,
+                        origin: DispatchOrigin::Cli,
+                        deadline_s: None,
+                        parent_dispatch_id: None,
+                        dispatch_id: None,
+                    },
+                    None,
+                )
+                .await;
+            let dispatch = match resp {
+                ClientResponse::Dispatch(d) => *d,
+                other => panic!("expected Dispatch response, got {other:?}"),
+            };
+            wait_dispatch_status(
+                &engine,
+                &dispatch.id,
+                DispatchStatus::Sent,
+                Duration::from_secs(2),
+            )
+            .await;
+
+            // Enqueue stale Completed and real Started back-to-back with zero yield.
+            engine
+                .agent_control
+                .notify_turn_completed("pane-stale-order");
+            engine.agent_control.notify_turn_started("pane-stale-order");
+
+            let running = wait_dispatch_status(
+                &engine,
+                &dispatch.id,
+                DispatchStatus::Running,
+                Duration::from_secs(2),
+            )
+            .await;
+            assert!(running.finished_at_ms.is_none());
+
+            // Give the watcher loop time to process any buffered events; it must remain Running.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let still_running = engine.store.get_dispatch(&dispatch.id).unwrap().unwrap();
+            assert_eq!(
+                still_running.status,
+                DispatchStatus::Running,
+                "stale TurnCompleted queued before real TurnStarted must not prematurely complete dispatch"
+            );
+            assert!(still_running.finished_at_ms.is_none());
+
+            // Now emit the real TurnCompleted and verify it transitions cleanly to Done.
+            engine
+                .agent_control
+                .notify_turn_completed("pane-stale-order");
+            let done = wait_dispatch_status(
+                &engine,
+                &dispatch.id,
+                DispatchStatus::Done,
+                Duration::from_secs(2),
+            )
+            .await;
+            assert!(done.finished_at_ms.is_some());
+        }
 
         state.stop.store(true, Ordering::Relaxed);
         mock_task.abort();

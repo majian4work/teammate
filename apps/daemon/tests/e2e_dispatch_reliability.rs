@@ -396,7 +396,19 @@ async fn cross_node_dispatch_owner_authoritative_mirrors_preview_and_rejects_for
 
     // Owner receives TurnStarted -> Running, then TurnCompleted -> Done.
     engine_o.notify_turn_started("pane-remote-worker");
-    tokio::time::sleep(Duration::from_millis(180)).await;
+    let run_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        if let Ok(Some(d)) = engine_o.store.get_dispatch(&created.id)
+            && d.status == DispatchStatus::Running
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < run_deadline,
+            "owner dispatch did not reach Running"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
     engine_o.notify_turn_completed("pane-remote-worker");
 
     // Caller awaits completion via event-driven AwaitDispatch.
@@ -571,7 +583,19 @@ async fn cross_node_dispatch_owner_authoritative_mirrors_preview_and_rejects_for
     }
 
     engine_o.notify_turn_started("pane-remote-worker");
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    let team_run_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        if let Ok(Some(d)) = engine_o.store.get_dispatch(&team_dsp_id)
+            && d.status == DispatchStatus::Running
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < team_run_deadline,
+            "owner team dispatch {team_dsp_id} did not reach Running"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
     engine_o.notify_turn_completed("pane-remote-worker");
 
     let (team_awaited, team_timed_out) = client_c
