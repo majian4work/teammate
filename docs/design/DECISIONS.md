@@ -213,3 +213,10 @@ This log records every user-approved architectural or ownership change governed 
 - **Previous design**: Agents could open panes and send Dispatches, but no structured parent/child relationship, child status aggregation, or lifecycle coupling existed.
 - **Reason**: Lets agents split work into sub-tasks reliably while the user sees who delegated what at a glance, without adding a new panel or a template/role library.
 - **Approver**: `@majian4work` (user)
+
+## 2026-12-31 — SSH Agent Relay & Location-Based Dynamic Credential Source
+
+- **Decision**: Implement the `Local SSH Agent` switch as an agent relay over Mesh: new L3 capability `ssh_agent_relay` with `SshAgentRelay` / `SshAgentRelayResult` / `SshAgentClose` frames (message-type allowlist enforced on the provider: list identities, sign, `session-bind`/`query` only), per-node `available` broadcast, pinned `dynamic_creds[kind].preferred_node_id` (local credential first → preferred source → other providers by node_id), multi-provider key merge, read-only host→public-key mapping from the provider's `~/.ssh/config`, and pane-scoped `SSH_AUTH_SOCK` + `ssh`/`scp`/`sftp` wrappers under `<data_dir>/agent-hooks/<pane_id>/ssh/`. `gh` adopts the same source rule and stops overwriting a node's local gh login. Full design: `docs/design/todo/SSH_AGENT_RELAY.md`.
+- **Previous design**: `AGENTS.md` §1 *Environment & Dynamic Credentials* (On/Off toggle only, disabled when not detected locally); the dynamic credential source was the last node to toggle on (`source_node_id`), pushed to all peers via `MeshFrame::SyncDynamicVars`.
+- **Reason**: Lets panes on remote machines use the keys held by the user's own machine (like `ssh -A`) without copying keys or editing any `~/.ssh/config`, and removes source drift when switching between desktops. Key material is never read, displayed, stored, or logged.
+- **Approver**: `@majian4work` (user)
