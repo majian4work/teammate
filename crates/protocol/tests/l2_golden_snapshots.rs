@@ -225,6 +225,20 @@ fn l2_agent_bridge_frames_match_golden_snapshots() {
         },
     );
     assert_golden(
+        "bridge_hook_delivery",
+        &AgentBridgeRunnerFrame::HookDelivery {
+            seq: 12,
+            delivered: true,
+        },
+    );
+    assert_golden(
+        "bridge_http_delivery",
+        &AgentBridgeRunnerFrame::HttpDelivery {
+            stream_id: 7,
+            delivered: false,
+        },
+    );
+    assert_golden(
         "bridge_http_response_head",
         &AgentBridgeDaemonFrame::HttpResponseHead {
             stream_id: 7,

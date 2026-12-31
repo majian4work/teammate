@@ -235,3 +235,10 @@ This log records every user-approved architectural or ownership change governed 
 - **Previous design**: Team mentions created PTY dispatches even for member reports; ordinary posts stayed in chat without notifying the originating agent. See `AGENTS.md` §§1–2 and the non-PTY return principle in `docs/design/todo/DELEGATION_TREE.md`.
 - **Reason**: Prevent reports from merging with or submitting unfinished input while keeping remote replies discoverable across disconnects, retries and daemon restarts.
 - **Approver**: `@majian4work` (user)
+
+## 2026-12-31 — L2 Agent Delivery Reports for Team Reports
+
+- **Decision**: Add additive L2 runner frames `HookDelivery { seq, delivered }` and `HttpDelivery { stream_id, delivered }`, advertised by runner capability `agent_delivery_ack`. `tmated` reserves pending Team reports while a hook/MCP response is in flight and marks them delivered only when the runner reports that the response reached the agent; a negative report, cancel or bridge disconnect returns them to unread. Without the capability, hooks inject no reports (inbox and Desktop unread still apply). IPC `TakeTeamReports` confirms only after the response frame is written.
+- **Previous design**: The 2026-12-31 Team replies decision limited changes to L1/L3/storage; reports were marked delivered when `tmated` built the hook/inbox response, so replayed hooks, runner sync timeouts and abandoned waits lost them.
+- **Reason**: Simplest reliable way to tell "notified" from "delivered" without guessing deadlines; L2 frames are additive and ignored by older peers (`#[serde(other)]`). Delivery is at-least-once in rare crashes, never silently lost.
+- **Approver**: `@majian4work` (user: "L2改动就动啊。L0才需要谨慎评估")

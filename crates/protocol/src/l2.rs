@@ -159,6 +159,18 @@ pub enum AgentBridgeRunnerFrame {
         #[serde(default)]
         expects_response: bool,
     },
+    /// Outcome of a sync `HookEvent`: `delivered` is `true` only when the daemon's
+    /// `HookResponse` arrived in time and was written to the agent. Advertised via
+    /// `agent_delivery_ack`; older daemons ignore it.
+    HookDelivery {
+        seq: u64,
+        delivered: bool,
+    },
+    /// Outcome of writing a forwarded HTTP response (`HttpResponseHead`/`Body`) to the agent.
+    HttpDelivery {
+        stream_id: u64,
+        delivered: bool,
+    },
     #[serde(other)]
     Unknown,
 }

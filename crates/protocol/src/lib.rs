@@ -1024,6 +1024,10 @@ pub struct RemoteBootstrapOutcome {
 
 /// L2 capability advertising runner-authoritative paginated scrollback & history search.
 pub const CAP_SCROLLBACK_PAGING: &str = "scrollback_paging";
+/// L2 runner capability: the runner reports `HookDelivery` / `HttpDelivery` once a daemon
+/// response was (or could not be) handed to the agent, so `tmated` confirms Team report
+/// hand-offs only on actual delivery.
+pub const CAP_AGENT_DELIVERY_ACK: &str = "agent_delivery_ack";
 /// Default runner scrollback limit (`terminal.scrollback_lines`).
 pub const DEFAULT_SCROLLBACK_LINES: u32 = 10_000;
 /// Minimum allowed `terminal.scrollback_lines`.
@@ -1051,6 +1055,7 @@ pub fn clamp_scrollback_lines(lines: u32) -> u32 {
 pub fn default_runner_control_capabilities() -> Vec<String> {
     let mut caps = crate::l0::default_control_capabilities();
     caps.push(CAP_SCROLLBACK_PAGING.to_string());
+    caps.push(CAP_AGENT_DELIVERY_ACK.to_string());
     caps
 }
 

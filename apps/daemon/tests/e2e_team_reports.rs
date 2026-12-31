@@ -11,6 +11,41 @@ use tmate_domain::{PaneRecord, RuntimeKind, TeamMember, TeamMessageAuthor};
 use tmate_protocol::{AgentHookEvent, AgentHookEventKind};
 use tmated::{DaemonConfig, TmatedEngine, default_ipc_endpoint, run_daemon};
 
+/// Runners intentionally outlive `tmated` (zero-disruption upgrades), so the test reaps the
+/// sandbox runners it spawned under `data_dir`, also when an assertion panics.
+struct RunnerReaper(Vec<std::path::PathBuf>);
+
+impl Drop for RunnerReaper {
+    fn drop(&mut self) {
+        for data_dir in &self.0 {
+            let Ok(entries) = std::fs::read_dir(data_dir.join("runners")) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                    continue;
+                }
+                let Some(pid) = std::fs::read(&path)
+                    .ok()
+                    .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+                    .and_then(|v| v.get("pid").and_then(|p| p.as_u64()))
+                else {
+                    continue;
+                };
+                #[cfg(unix)]
+                let _ = std::process::Command::new("kill")
+                    .args(["-9", &pid.to_string()])
+                    .status();
+                #[cfg(windows)]
+                let _ = std::process::Command::new("taskkill")
+                    .args(["/F", "/T", "/PID", &pid.to_string()])
+                    .status();
+            }
+        }
+    }
+}
+
 struct Harness {
     engine: std::sync::Arc<TmatedEngine>,
     client: TmateClient,
@@ -114,6 +149,7 @@ async fn team_reports_never_touch_pty_and_route_only_by_verified_correlation() {
     let tmp = tempdir().unwrap();
     let data_dir = tmp.path().join("data");
     let config_dir = tmp.path().join("config");
+    let _reaper = RunnerReaper(vec![data_dir.clone()]);
     let h = start(&data_dir, &config_dir).await;
     let client = &h.client;
 
@@ -463,8 +499,78 @@ async fn team_reports_never_touch_pty_and_route_only_by_verified_correlation() {
 }
 
 #[tokio::test]
+async fn inbox_wait_abandoned_by_the_client_leaves_reports_pending() {
+    let tmp = tempdir().unwrap();
+    let _reaper = RunnerReaper(vec![tmp.path().join("data")]);
+    let h = start(&tmp.path().join("data"), &tmp.path().join("config")).await;
+    let client = &h.client;
+    let alpha = shell_pane(client, &tmp.path().join("a"), "alpha").await;
+    let beta = shell_pane(client, &tmp.path().join("b"), "beta").await;
+    let team = client
+        .create_team(
+            "inbox".into(),
+            String::new(),
+            vec![member(&alpha, "alpha"), member(&beta, "beta")],
+        )
+        .await
+        .unwrap();
+
+    // `tmate team inbox --wait` interrupted (Ctrl+C / caller timeout): its connection closes
+    // while tmated is still waiting on it.
+    let waiter = {
+        let c = h.client.clone();
+        let pane = beta.id.clone();
+        tokio::spawn(async move { c.take_team_reports(pane, Some(10_000)).await })
+    };
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    waiter.abort();
+    let _ = waiter.await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    client
+        .post_team_report(
+            team.id.clone(),
+            "@beta 等待中断后到达".into(),
+            author(&alpha, "alpha"),
+            None,
+            None,
+            1,
+            tmate_domain::TeamPostIntent::Report,
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let pending = client
+        .list_team_reports(None, Some(beta.id.clone()), false)
+        .await
+        .unwrap();
+    assert_eq!(
+        pending.len(),
+        1,
+        "an abandoned wait must not consume the report"
+    );
+
+    // The next take receives it once.
+    let taken = client
+        .take_team_reports(beta.id.clone(), None)
+        .await
+        .unwrap();
+    assert_eq!(taken.len(), 1);
+    assert!(
+        client
+            .take_team_reports(beta.id.clone(), None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    client.shutdown_daemon().await.unwrap();
+    let _ = h.task.await;
+}
+
+#[tokio::test]
 async fn decision_request_uses_needs_you_and_returns_answer_as_report() {
     let tmp = tempdir().unwrap();
+    let _reaper = RunnerReaper(vec![tmp.path().join("data")]);
     let h = start(&tmp.path().join("data"), &tmp.path().join("config")).await;
     let client = &h.client;
     let alpha = shell_pane(client, &tmp.path().join("a"), "alpha").await;
@@ -581,6 +687,7 @@ async fn cross_machine_report_reaches_remote_owner_and_only_owner_marks_delivere
             repo_root_hint: None,
         }
     };
+    let _reaper = RunnerReaper(vec![tmp_a.path().join("data"), tmp_b.path().join("data")]);
     let cfg_a = start_named(tmp_a.path(), "server-a");
     let cfg_b = start_named(tmp_b.path(), "server-b");
     let client_for = |cfg: &DaemonConfig| {

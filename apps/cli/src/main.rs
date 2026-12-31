@@ -1928,6 +1928,11 @@ async fn main() -> anyhow::Result<()> {
                         "Posted decision request {} (waiting in Needs You; the answer returns to this pane as a report)",
                         msg.id
                     );
+                } else if msg.is_report() && msg.report_recipients.is_empty() {
+                    println!(
+                        "Posted report {} to chat only: NOT delivered to anyone (no @mention and no verifiable request to reply to; repost with @member or --reply-to)",
+                        msg.id
+                    );
                 } else if msg.is_report() {
                     println!(
                         "Posted report {} ({} recipient(s), no terminal input)",

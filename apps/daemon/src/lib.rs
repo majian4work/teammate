@@ -3218,6 +3218,23 @@ where
             return;
         }
 
+        if let ClientRequest::TakeTeamReports { pane_id, wait_ms } = &env.request
+            && is_compatible_version(env.protocol_version)
+        {
+            // Reports are marked delivered only once the response frame was written; a
+            // client that gave up (Ctrl+C, timeout) leaves them pending via the dropped lease.
+            let (resp, lease) = engine
+                .take_team_reports_leased(pane_id.clone(), *wait_ms, None)
+                .await;
+            if write_frame(&mut stream, &resp).await.is_err() {
+                break;
+            }
+            if let Some(lease) = lease {
+                lease.confirm();
+            }
+            continue;
+        }
+
         let resp = engine.handle_request(env).await;
         if write_frame(&mut stream, &resp).await.is_err() {
             break;

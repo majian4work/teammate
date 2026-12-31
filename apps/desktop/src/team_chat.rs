@@ -3117,7 +3117,9 @@ impl TmateApp {
         };
         let is_plain_note =
             matches!(msg.author, TeamMessageAuthor::User) && msg.dispatches.is_empty();
+        // Reports carry a forced hop depth (old-daemon guard) but were never forwarded.
         let is_hop_blocked = matches!(msg.author, TeamMessageAuthor::Member { .. })
+            && !msg.is_report()
             && msg.hop_depth >= 3
             && !msg.mentions.is_empty()
             && msg.dispatches.is_empty();

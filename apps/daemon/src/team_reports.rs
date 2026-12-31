@@ -52,7 +52,21 @@ pub(crate) struct TeamReportRuntime {
     /// A backoff retry is scheduled after a transient storage error.
     retry_scheduled: AtomicBool,
     retry_attempt: AtomicU32,
-    sync_kick_in_flight: AtomicBool,
+    /// Single-flight Mesh pull shared by remote-recipient kicks and reply correlation.
+    mesh_pull: Mutex<MeshPullState>,
+    mesh_pull_done: Notify,
+    /// Reports handed to a transport but not yet confirmed (see [`TeamReportLease`]).
+    reserved: Mutex<std::collections::HashSet<String>>,
+}
+
+/// Coalesces concurrent Mesh pull requests: at most one pull runs, and requests arriving
+/// while it runs share exactly one follow-up pull. Waiters time out without cancelling it.
+#[derive(Default)]
+struct MeshPullState {
+    started: u64,
+    completed: u64,
+    running: bool,
+    rerun: bool,
 }
 
 /// Progress of materializing `"team_report"` causal events.
@@ -79,6 +93,62 @@ enum EventOutcome {
     MissingData,
     /// Transient storage failure.
     StorageError,
+}
+
+/// Reports reserved for one hand-off to an agent (hook response, inbox reply).
+///
+/// [`TeamReportLease::confirm`] records them delivered; dropping the lease without
+/// confirming returns them to pending, so a lost or late response never consumes a report.
+/// Confirmation means the response left `tmated` in time, not that the agent read it:
+/// delivery is at least once per hand-off attempt, never claimed exactly once.
+#[must_use = "dropping a lease returns its reports to pending"]
+pub(crate) struct TeamReportLease {
+    engine: std::sync::Weak<TmatedEngine>,
+    reports: Vec<TeamReportDelivery>,
+    settled: bool,
+}
+
+impl std::fmt::Debug for TeamReportLease {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TeamReportLease")
+            .field("reports", &self.reports.len())
+            .field("settled", &self.settled)
+            .finish()
+    }
+}
+
+impl TeamReportLease {
+    pub(crate) fn reports(&self) -> &[TeamReportDelivery] {
+        &self.reports
+    }
+
+    /// Durably record the reserved reports as delivered (one transaction each: a failed
+    /// write leaves that report pending for the next hand-off).
+    pub(crate) fn confirm(mut self) -> Vec<TeamReportDelivery> {
+        self.settled = true;
+        let Some(engine) = self.engine.upgrade() else {
+            return Vec::new();
+        };
+        let mut stored = Vec::with_capacity(self.reports.len());
+        for d in &self.reports {
+            match engine.commit_team_report(None, std::slice::from_ref(d), true) {
+                Ok(s) => stored.extend(s),
+                Err(e) => tracing::warn!(error = %e, key = %d.key(), "mark team report delivered"),
+            }
+        }
+        engine.release_team_reports(&self.reports);
+        stored
+    }
+}
+
+impl Drop for TeamReportLease {
+    fn drop(&mut self) {
+        if !self.settled
+            && let Some(engine) = self.engine.upgrade()
+        {
+            engine.release_team_reports(&self.reports);
+        }
+    }
 }
 
 /// Explicit or verified reply correlation supplied by the sender.
@@ -449,7 +519,7 @@ impl TmatedEngine {
         if let Ok(Some(m)) = self.store.get_team_message(message_id) {
             return Some(m);
         }
-        let _ = tokio::time::timeout(SOURCE_MESSAGE_SYNC_WAIT, self.sync_mesh_background()).await;
+        self.await_fresh_mesh_pull(SOURCE_MESSAGE_SYNC_WAIT).await;
         self.store.get_team_message(message_id).ok().flatten()
     }
 
@@ -508,26 +578,70 @@ impl TmatedEngine {
     }
 
     fn kick_mesh_sync(&self) {
-        if self
-            .team_reports
-            .sync_kick_in_flight
-            .swap(true, Ordering::SeqCst)
-        {
-            return;
+        let _ = self.request_mesh_pull();
+    }
+
+    /// Request a Mesh pull that starts no earlier than now; returns its sequence number.
+    fn request_mesh_pull(&self) -> Option<u64> {
+        let engine = self.self_weak.get().and_then(|w| w.upgrade())?;
+        let mut st = self.team_reports.mesh_pull.lock().expect("mesh pull lock");
+        if st.running {
+            st.rerun = true;
+            return Some(st.started + 1);
         }
-        let Some(engine) = self.self_weak.get().and_then(|w| w.upgrade()) else {
-            self.team_reports
-                .sync_kick_in_flight
-                .store(false, Ordering::SeqCst);
+        st.running = true;
+        st.started += 1;
+        let target = st.started;
+        drop(st);
+        tokio::spawn(async move {
+            loop {
+                let _ = engine.sync_mesh_background().await;
+                let mut st = engine
+                    .team_reports
+                    .mesh_pull
+                    .lock()
+                    .expect("mesh pull lock");
+                st.completed = st.started;
+                if std::mem::take(&mut st.rerun) {
+                    st.started += 1;
+                    drop(st);
+                    engine.team_reports.mesh_pull_done.notify_waiters();
+                    continue;
+                }
+                st.running = false;
+                drop(st);
+                engine.team_reports.mesh_pull_done.notify_waiters();
+                break;
+            }
+        });
+        Some(target)
+    }
+
+    /// Wait (bounded) for a Mesh pull that started after this call. A timeout only stops
+    /// waiting; the shared pull keeps running for everyone else.
+    async fn await_fresh_mesh_pull(&self, wait: Duration) {
+        let deadline = tokio::time::Instant::now() + wait;
+        let Some(target) = self.request_mesh_pull() else {
             return;
         };
-        tokio::spawn(async move {
-            let _ = engine.sync_mesh_background().await;
-            engine
+        loop {
+            let done = self.team_reports.mesh_pull_done.notified();
+            tokio::pin!(done);
+            done.as_mut().enable();
+            if self
                 .team_reports
-                .sync_kick_in_flight
-                .store(false, Ordering::SeqCst);
-        });
+                .mesh_pull
+                .lock()
+                .expect("mesh pull lock")
+                .completed
+                >= target
+            {
+                return;
+            }
+            if tokio::time::timeout_at(deadline, done).await.is_err() {
+                return;
+            }
+        }
     }
 
     /// Whether this node is the authoritative owner of `pane_id`'s inbox.
@@ -539,49 +653,70 @@ impl TmatedEngine {
             .is_some_and(|p| self.resolve_owner_node_id(&p.server_id) == self.node_id)
     }
 
-    /// Hand all pending reports of a locally owned pane to the caller and mark them delivered.
-    pub(crate) fn take_team_reports(&self, pane_id: &str, via: &str) -> Vec<TeamReportDelivery> {
+    /// Reserve all unreserved pending reports of a locally owned pane for one hand-off.
+    ///
+    /// Reserving is a notification step, not a confirmation: the reports stay pending (and
+    /// are skipped by other takers) until the transport confirms the lease, and return to
+    /// pending when the lease is dropped (timeout, disconnect, cancellation).
+    pub(crate) fn reserve_team_reports(&self, pane_id: &str, via: &str) -> Option<TeamReportLease> {
         if pane_id.is_empty() || !self.owns_report_pane(pane_id) {
-            return Vec::new();
+            return None;
         }
+        let engine = self.self_weak.get()?.clone();
         let _guard = self
             .team_reports
             .take_lock
             .lock()
             .expect("team report take lock");
-        let pending: Vec<TeamReportDelivery> = match self.store.list_team_reports() {
+        let mut reserved = self
+            .team_reports
+            .reserved
+            .lock()
+            .expect("team report reservations");
+        let now = Utc::now().timestamp_millis();
+        let reports: Vec<TeamReportDelivery> = match self.store.list_team_reports() {
             Ok(all) => all
                 .into_iter()
                 .filter(|d| d.recipient_pane_id == pane_id && d.is_pending())
+                .filter(|d| !reserved.contains(&d.key()))
+                .map(|mut d| {
+                    d.delivered_at_ms = Some(now);
+                    d.delivered_via = Some(via.to_string());
+                    d
+                })
                 .collect(),
             Err(e) => {
                 tracing::warn!(error = %e, pane = %pane_id, "list team reports for take");
-                return Vec::new();
+                return None;
             }
         };
-        let now = Utc::now().timestamp_millis();
-        let mut taken = Vec::with_capacity(pending.len());
-        // One transaction per report: a failed write leaves that report pending (never handed
-        // out without a durable, replicable delivered state) and does not block the others.
-        for mut d in pending {
-            d.delivered_at_ms = Some(now);
-            d.delivered_via = Some(via.to_string());
-            match self.commit_team_report(None, std::slice::from_ref(&d), true) {
-                Ok(stored) => taken.extend(stored),
-                Err(e) => tracing::warn!(error = %e, key = %d.key(), "mark team report delivered"),
-            }
-        }
-        taken
-    }
-
-    /// Format pending reports as hidden hook context (`[Teammate Report]`) and mark them
-    /// delivered. Called only from hooks that support hidden context injection.
-    pub(crate) fn take_team_reports_as_context(&self, pane_id: &str) -> Option<String> {
-        let reports = self.take_team_reports(pane_id, DELIVERED_VIA_HOOK_CONTEXT);
         if reports.is_empty() {
             return None;
         }
-        Some(format_reports_for_context(&reports))
+        reserved.extend(reports.iter().map(TeamReportDelivery::key));
+        Some(TeamReportLease {
+            engine,
+            reports,
+            settled: false,
+        })
+    }
+
+    /// Hand all pending reports to a caller that consumes them synchronously.
+    #[cfg(test)]
+    pub(crate) fn take_team_reports(&self, pane_id: &str, via: &str) -> Vec<TeamReportDelivery> {
+        self.reserve_team_reports(pane_id, via)
+            .map(TeamReportLease::confirm)
+            .unwrap_or_default()
+    }
+
+    /// Format pending reports as hidden hook context (`[Teammate Report]`). The caller
+    /// confirms the lease only once the hook response reached the runner in time.
+    pub(crate) fn reserve_team_reports_as_context(
+        &self,
+        pane_id: &str,
+    ) -> Option<(String, TeamReportLease)> {
+        let lease = self.reserve_team_reports(pane_id, DELIVERED_VIA_HOOK_CONTEXT)?;
+        Some((format_reports_for_context(lease.reports()), lease))
     }
 
     pub(crate) async fn handle_take_team_reports(
@@ -590,16 +725,40 @@ impl TmatedEngine {
         wait_ms: Option<u64>,
         forwarded_peer_node_id: Option<&str>,
     ) -> ClientResponse {
+        let (resp, lease) = self
+            .take_team_reports_leased(pane_id, wait_ms, forwarded_peer_node_id)
+            .await;
+        // No transport to confirm against: callers of the generic path consume in-process.
+        if let Some(lease) = lease {
+            lease.confirm();
+        }
+        resp
+    }
+
+    /// `TakeTeamReports` for a caller that confirms after its response was written. The
+    /// returned reports carry their prospective delivered state.
+    pub(crate) async fn take_team_reports_leased(
+        &self,
+        pane_id: PaneId,
+        wait_ms: Option<u64>,
+        forwarded_peer_node_id: Option<&str>,
+    ) -> (ClientResponse, Option<TeamReportLease>) {
         if forwarded_peer_node_id.is_some() {
-            return error(
-                "not_supported_remote",
-                "Team reports can only be taken on the pane owner",
+            return (
+                error(
+                    "not_supported_remote",
+                    "Team reports can only be taken on the pane owner",
+                ),
+                None,
             );
         }
         if !self.owns_report_pane(&pane_id) {
-            return error(
-                "not_pane_owner",
-                format!("Pane '{pane_id}' is not owned by this node"),
+            return (
+                error(
+                    "not_pane_owner",
+                    format!("Pane '{pane_id}' is not owned by this node"),
+                ),
+                None,
             );
         }
         let wait = Duration::from_millis(wait_ms.unwrap_or(0)).min(MAX_TAKE_WAIT);
@@ -608,16 +767,33 @@ impl TmatedEngine {
             let notified = self.team_reports.notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            let taken = self.take_team_reports(&pane_id, DELIVERED_VIA_INBOX);
-            if !taken.is_empty() || tokio::time::Instant::now() >= deadline {
-                return ClientResponse::TeamReports(taken);
-            }
-            if tokio::time::timeout_at(deadline, notified).await.is_err() {
-                return ClientResponse::TeamReports(
-                    self.take_team_reports(&pane_id, DELIVERED_VIA_INBOX),
+            if let Some(lease) = self.reserve_team_reports(&pane_id, DELIVERED_VIA_INBOX) {
+                return (
+                    ClientResponse::TeamReports(lease.reports().to_vec()),
+                    Some(lease),
                 );
             }
+            if tokio::time::Instant::now() >= deadline
+                || tokio::time::timeout_at(deadline, notified).await.is_err()
+            {
+                return (ClientResponse::TeamReports(Vec::new()), None);
+            }
         }
+    }
+
+    /// Drop reservations; reports that are still pending become available again.
+    fn release_team_reports(&self, reports: &[TeamReportDelivery]) {
+        {
+            let mut reserved = self
+                .team_reports
+                .reserved
+                .lock()
+                .expect("team report reservations");
+            for d in reports {
+                reserved.remove(&d.key());
+            }
+        }
+        self.team_reports.notify.notify_waiters();
     }
 
     pub(crate) fn handle_list_team_reports(
@@ -672,17 +848,22 @@ impl TmatedEngine {
             state.cursor = state.cursor.max(rowid);
             work.push((rowid, ev));
         }
-        let horizon = Utc::now().timestamp_millis() - DELIVERED_RETENTION_MS;
+        // Delivered transitions first: a pending copy re-applied by a rescan must never be
+        // visible (and handed out) before the delivered state it was already confirmed with.
+        work.sort_by_cached_key(|(rowid, ev)| {
+            let pending = serde_json::from_str::<TeamReportDelivery>(&ev.payload_json)
+                .map(|d| d.is_pending())
+                .unwrap_or(true);
+            (pending, *rowid)
+        });
         let mut storage_failed = false;
         for (rowid, ev) in work {
-            match self.apply_team_report_event(&ev, horizon) {
+            match self.apply_team_report_event(&ev) {
                 EventOutcome::Applied | EventOutcome::Rejected => {}
                 outcome @ (EventOutcome::MissingData | EventOutcome::StorageError) => {
+                    // Undelivered reports never expire by age (a peer may stay offline for
+                    // longer than the delivered-history retention, and clocks may skew).
                     storage_failed |= outcome == EventOutcome::StorageError;
-                    let too_old = ev.hlc.wall_ms < horizon;
-                    if outcome == EventOutcome::MissingData && too_old {
-                        continue;
-                    }
                     if state.deferred.len() >= MAX_DEFERRED_EVENTS {
                         state.rescan = true;
                     } else {
@@ -709,7 +890,10 @@ impl TmatedEngine {
         !state.deferred.is_empty() || state.rescan
     }
 
-    fn apply_team_report_event(&self, ev: &CausalEvent, horizon_ms: i64) -> EventOutcome {
+    /// Pending and delivered events of one report always share the causal log (it is never
+    /// compacted), so a rescan that recreates a pruned pending copy also re-applies its
+    /// delivered transition: merges are one-way and replay cannot revive an unread report.
+    fn apply_team_report_event(&self, ev: &CausalEvent) -> EventOutcome {
         let Ok(delivery) = serde_json::from_str::<TeamReportDelivery>(&ev.payload_json) else {
             return EventOutcome::Rejected;
         };
@@ -723,10 +907,6 @@ impl TmatedEngine {
                 return EventOutcome::Rejected;
             }
         } else {
-            // Never resurrect a pending copy of a report old enough to have been pruned.
-            if delivery.created_at_ms < horizon_ms {
-                return EventOutcome::Rejected;
-            }
             match self.pending_report_origin_check(&delivery, origin) {
                 EventOutcome::Applied => {}
                 other => return other,
@@ -1024,10 +1204,19 @@ mod tests {
         assert_eq!(all[0].message_id, "tmsg-genuine");
         assert!(all[0].is_pending(), "only the owner may mark delivered");
 
-        // The owner (this node) delivers it exactly once via hook context.
-        let ctx = engine.take_team_reports_as_context(&local.id).unwrap();
+        // A reserved report is hidden from concurrent takers; dropping the lease (response
+        // never reached the agent) returns it to pending.
+        let (ctx, lease) = engine.reserve_team_reports_as_context(&local.id).unwrap();
         assert!(ctx.contains("tmsg-genuine") && ctx.contains("from peer"));
-        assert!(engine.take_team_reports_as_context(&local.id).is_none());
+        assert!(engine.reserve_team_reports_as_context(&local.id).is_none());
+        drop(lease);
+        assert!(engine.store.list_team_reports().unwrap()[0].is_pending());
+
+        // Confirming marks it delivered once.
+        let (_, lease) = engine.reserve_team_reports_as_context(&local.id).unwrap();
+        assert_eq!(lease.confirm().len(), 1);
+        assert!(!engine.store.list_team_reports().unwrap()[0].is_pending());
+        assert!(engine.reserve_team_reports_as_context(&local.id).is_none());
 
         // Re-scanning the same events after a restart never resurrects a delivered report.
         engine.init_team_reports();
@@ -1546,5 +1735,187 @@ mod tests {
             .map(|d| d.message_id)
             .collect();
         assert_eq!(left, vec!["tmsg-remote".to_string()]);
+    }
+
+    fn pending_for(engine: &TmatedEngine, pane: &PaneRecord) -> usize {
+        engine
+            .store
+            .list_team_reports()
+            .unwrap()
+            .iter()
+            .filter(|d| d.recipient_pane_id == pane.id && d.is_pending())
+            .count()
+    }
+
+    #[tokio::test]
+    async fn hook_reports_are_consumed_only_on_confirmed_delivery() {
+        use crate::agent_control::HookReply;
+        use tmate_protocol::{AgentHookEvent, AgentHookEventKind};
+
+        let (_dir, engine, [alpha, beta, _]) = fault_fixture().await;
+        let ClientResponse::TeamMessage(_) =
+            post_report(&engine, member_author(&engine, &alpha), "@beta 完成").await
+        else {
+            panic!("report rejected")
+        };
+        let turn = AgentHookEvent {
+            pane_id: beta.id.clone(),
+            agent_kind: "copilot".into(),
+            kind: Some(AgentHookEventKind::TurnStarted),
+            ..Default::default()
+        };
+
+        // A replayed hook (agent already got `{}`) and an older runner that cannot report
+        // delivery never carry or consume reports.
+        for reply in [HookReply::Replay, HookReply::Unconfirmed] {
+            let (resp, lease) = engine.process_agent_hook_event_with(&turn, reply);
+            assert!(lease.is_none(), "{reply:?}");
+            assert!(
+                resp.additional_context
+                    .as_deref()
+                    .is_none_or(|c| !c.contains("[Teammate Report]")),
+                "{reply:?}"
+            );
+            assert_eq!(pending_for(&engine, &beta), 1, "{reply:?}");
+        }
+
+        // Injected while awaiting the runner's report: hidden from other takers, and back to
+        // pending when the runner says it did not arrive (or the bridge drops).
+        let (resp, lease) = engine.process_agent_hook_event_with(&turn, HookReply::AwaitDelivery);
+        assert!(resp.additional_context.unwrap().contains("完成"));
+        assert!(
+            engine
+                .take_team_reports(&beta.id, DELIVERED_VIA_INBOX)
+                .is_empty()
+        );
+        drop(lease);
+        assert_eq!(pending_for(&engine, &beta), 1);
+
+        let (_, lease) = engine.process_agent_hook_event_with(&turn, HookReply::AwaitDelivery);
+        lease.expect("reports reserved").confirm();
+        assert_eq!(pending_for(&engine, &beta), 0);
+    }
+
+    #[tokio::test]
+    async fn inbox_waiters_that_give_up_never_consume_reports() {
+        let (_dir, engine, [alpha, beta, _]) = fault_fixture().await;
+        let wait = |engine: std::sync::Arc<TmatedEngine>, pane: String| async move {
+            engine
+                .take_team_reports_leased(pane, Some(5_000), None)
+                .await
+        };
+
+        // A waiter cancelled while waiting (caller timeout) is gone before the report arrives.
+        let cancelled = tokio::spawn(wait(engine.clone(), beta.id.clone()));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        cancelled.abort();
+        let _ = cancelled.await;
+        // A waiter that wakes but cannot hand the response over (client disconnected).
+        let disconnected = tokio::spawn(wait(engine.clone(), beta.id.clone()));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        post_report(&engine, member_author(&engine, &alpha), "@beta 第一").await;
+        let (_, lease) = disconnected.await.unwrap();
+        assert!(lease.is_some(), "the live waiter is woken");
+        drop(lease);
+        assert_eq!(pending_for(&engine, &beta), 1);
+
+        // Concurrent waiters never receive the same report twice.
+        let short = |engine: std::sync::Arc<TmatedEngine>, pane: String| async move {
+            engine.take_team_reports_leased(pane, Some(300), None).await
+        };
+        let (a, b) = tokio::join!(
+            short(engine.clone(), beta.id.clone()),
+            short(engine.clone(), beta.id.clone())
+        );
+        assert!(a.1.is_some() ^ b.1.is_some(), "exactly one waiter gets it");
+        drop((a, b));
+        assert_eq!(pending_for(&engine, &beta), 1);
+
+        let (_, lease) = engine
+            .take_team_reports_leased(beta.id.clone(), None, None)
+            .await;
+        let delivered = lease.expect("pending report").confirm();
+        assert_eq!(delivered.len(), 1);
+        assert_eq!(pending_for(&engine, &beta), 0);
+    }
+
+    #[tokio::test]
+    async fn long_offline_or_skewed_reports_still_deliver_once() {
+        let (_dir, engine, [alpha, beta, gamma]) = fault_fixture().await;
+        let node = engine.node_id.clone();
+        engine
+            .store
+            .upsert_pane(&pane("pane-peer", "node-peer"))
+            .unwrap();
+        let mut team = engine.store.get_team("team-f").unwrap().unwrap();
+        team.members.push(TeamMember {
+            server_id: "node-peer".into(),
+            workspace_id: "ws-pane-peer".into(),
+            pane_id: Some("pane-peer".into()),
+            alias: "peer".into(),
+            ..Default::default()
+        });
+        engine.store.upsert_team(&team).unwrap();
+        let day = 24 * 60 * 60 * 1000;
+        // Recipient owner was offline for 9 days; the peer's clock also runs a day ahead.
+        let mut old = peer_report("tmsg-old", "team-f", &alpha, &node);
+        old.created_at_ms -= 9 * day;
+        let mut ahead = peer_report("tmsg-ahead", "team-f", &gamma, &node);
+        ahead.created_at_ms += day;
+        for (seq, d) in [(1, &old), (2, &ahead)] {
+            engine
+                .store
+                .apply_remote_causal_event(&remote_event("node-peer", seq, d))
+                .unwrap();
+        }
+        engine.reconcile_team_report_events();
+        assert_eq!(
+            pending_for(&engine, &alpha),
+            1,
+            "first delivery after >7 days"
+        );
+        assert_eq!(
+            pending_for(&engine, &gamma),
+            1,
+            "skewed clock still accepted"
+        );
+
+        assert_eq!(
+            engine
+                .take_team_reports(&alpha.id, DELIVERED_VIA_INBOX)
+                .len(),
+            1
+        );
+        // Restart: retention prune may drop the old delivered row, but the rescan applies the
+        // delivered event first, so the pending event never resurrects it.
+        engine.init_team_reports();
+        engine.init_team_reports();
+        assert_eq!(pending_for(&engine, &alpha), 0);
+        assert!(
+            engine
+                .take_team_reports(&alpha.id, DELIVERED_VIA_INBOX)
+                .is_empty()
+        );
+        assert_eq!(pending_for(&engine, &beta), 0);
+    }
+
+    #[tokio::test]
+    async fn mesh_pulls_coalesce_and_timeouts_never_cancel_them() {
+        let (_dir, engine) = engine().await;
+        {
+            // Pretend a pull is in flight.
+            let mut st = engine.team_reports.mesh_pull.lock().unwrap();
+            st.running = true;
+            st.started = 1;
+        }
+        let targets: Vec<_> = (0..5).map(|_| engine.request_mesh_pull()).collect();
+        assert!(targets.iter().all(|t| *t == Some(2)), "{targets:?}");
+        // Waiting times out without touching the in-flight pull or the queued rerun.
+        engine
+            .await_fresh_mesh_pull(Duration::from_millis(30))
+            .await;
+        let st = engine.team_reports.mesh_pull.lock().unwrap();
+        assert!(st.running && st.rerun);
+        assert_eq!((st.started, st.completed), (1, 0));
     }
 }
