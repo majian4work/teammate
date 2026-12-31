@@ -49,10 +49,11 @@ Teammate automatically injects **OSC 7** directory reporting into launched Login
 4. **Agent Working Indicator**:
    - While any coding agent in a Workspace is handling a request — whether you typed it yourself or it arrived as a Team dispatch — the Workspace row shows a small static loader glyph (with the current tool name while a tool runs) just left of `wN`. Hovering it shows "Agent is working on a request".
    - The same glyph replaces the status dot of a **Team member** row while an agent in that member's bound Pane (or bound Workspace) is working.
-   - "Working" is decided by the owning Server's daemon from agent turn start/end hooks; a pane that is merely running, printing output, or still holding an unfinished dispatch does not count. It clears when the turn ends, the agent exits back to the shell, the pane exits or its runner restarts, or the owning Server goes offline.
+   - "Working" is decided by the owning Server's daemon from the agent's own turn signals (see below); a pane that is merely running, printing output, or still holding an unfinished dispatch does not count. It clears when the turn ends, the agent exits back to the shell, the pane exits or its runner restarts, or the owning Server goes offline.
    - Waiting for your approval takes priority (warning dot / **Needs you**), and failed panes keep their red icon. Servers running an older Teammate version never show the glyph.
    - While the owning Server is offline, its panes show neither the working glyph, the approval badge, nor a running tool name, since that last-known state can no longer be confirmed.
-   - If you interrupt an agent mid-request (for example `Ctrl+C` in Copilot CLI) and the agent sends no end-of-turn signal, the glyph stays until that agent's next request, a new session, the agent exiting, or the pane closing.
+   - **Copilot CLI** panes (launched directly or from a shell) follow Copilot's own live working-state signal (OSC 7501) as soon as Copilot reports it, so `Ctrl+C` clears the glyph within moments, while a background shell task Copilot is still waiting on keeps it lit until the task finishes. Only output produced after the pane host attached counts — scrollback is never replayed. This also works in panes started before upgrading (no pane restart needed). After the owning daemon restarts, hooks are used until Copilot next changes state.
+   - Other agents rely on hooks only: if you interrupt one mid-request and it sends no end-of-turn signal, the glyph stays until that agent's next request, a new session, the agent exiting, or the pane closing. Interrupting an approval prompt likewise leaves the approval badge until the agent's next request.
 
 ---
 

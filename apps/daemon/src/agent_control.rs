@@ -89,6 +89,9 @@ pub struct AgentControlRuntime {
     /// Serializes "dedupe mark + apply" of runner-delivered hooks across bridges so a duplicate
     /// delivery can never observe the mark before the first delivery has been applied.
     hook_apply_lock: Mutex<()>,
+    /// Latest Copilot OSC 7501 turn state per pane for the current session; while present it is
+    /// authoritative for `agent_turn_active` and hooks only fall back when it is absent.
+    osc_turns: Mutex<HashMap<String, bool>>,
     diagnostics: Mutex<DiagnosticsState>,
     turn_event_tx: broadcast::Sender<TurnEvent>,
 }
@@ -102,6 +105,7 @@ impl Default for AgentControlRuntime {
             seen_hooks: Mutex::new(HashMap::new()),
             in_turn_panes: Mutex::new(HashSet::new()),
             hook_apply_lock: Mutex::new(()),
+            osc_turns: Mutex::new(HashMap::new()),
             diagnostics: Mutex::new(DiagnosticsState::default()),
             turn_event_tx,
         }
@@ -216,6 +220,30 @@ impl AgentControlRuntime {
         self.in_turn_panes
             .lock()
             .expect("agent_control in_turn_panes lock")
+            .remove(pane_id);
+        self.clear_osc_turn(pane_id);
+    }
+
+    pub(crate) fn set_osc_turn(&self, pane_id: &str, active: bool) {
+        self.osc_turns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(pane_id.to_string(), active);
+    }
+
+    pub(crate) fn osc_turn(&self, pane_id: &str) -> Option<bool> {
+        self.osc_turns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(pane_id)
+            .copied()
+    }
+
+    /// Forget the OSC state when its Copilot session ended or a new session began.
+    pub(crate) fn clear_osc_turn(&self, pane_id: &str) {
+        self.osc_turns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
             .remove(pane_id);
     }
 
@@ -1100,12 +1128,20 @@ pub async fn handle_runner_http_request(
 /// A tool event outside an active turn re-arms the turn only when the persisted record shows
 /// the turn was *not* explicitly closed (see [`pane_turn_closed`]), so late tool events after an
 /// explicit end never revive it, even across a daemon restart.
-fn apply_hook_event_to_pane(sess: &mut PaneRecord, event: &AgentHookEvent) -> bool {
+///
+/// `osc_turn` is the current Copilot session's OSC 7501 state, if observed. It then decides
+/// whether a turn is in progress, so late hooks and a missing end hook (Ctrl+C) cannot override it.
+fn apply_hook_event_to_pane(
+    sess: &mut PaneRecord,
+    event: &AgentHookEvent,
+    osc_turn: Option<bool>,
+) -> bool {
     // An exited/closed pane is final: late or replayed hooks must not revive it.
     if !sess.status.is_live() {
         return false;
     }
     let turn_closed = pane_turn_closed(sess);
+    let osc_turn = osc_turn.filter(|_| crate::agent_osc::is_copilot_pane(sess));
     let mut changed = false;
     if sess.detected_agent.is_none()
         && !event.agent_kind.is_empty()
@@ -1128,13 +1164,15 @@ fn apply_hook_event_to_pane(sess: &mut PaneRecord, event: &AgentHookEvent) -> bo
             changed = true;
         }
         Some(AgentHookEventKind::TurnStarted) => {
-            sess.status = PaneStatus::Running;
             sess.unread_completed = false;
-            sess.agent_turn_active = true;
+            if osc_turn != Some(false) {
+                sess.status = PaneStatus::Running;
+                sess.agent_turn_active = true;
+            }
             changed = true;
         }
         Some(AgentHookEventKind::ToolStarted) => {
-            if sess.agent_turn_active || !turn_closed {
+            if osc_turn.unwrap_or(sess.agent_turn_active || !turn_closed) {
                 sess.status = PaneStatus::Running;
                 sess.agent_turn_active = true;
                 sess.active_tool = event.tool_name.clone();
@@ -1156,10 +1194,13 @@ fn apply_hook_event_to_pane(sess: &mut PaneRecord, event: &AgentHookEvent) -> bo
             changed = true;
         }
         Some(AgentHookEventKind::TurnCompleted) => {
-            sess.status = PaneStatus::Idle;
             sess.active_tool = None;
             sess.unread_completed = true;
-            sess.agent_turn_active = false;
+            // A still-attached background task keeps Copilot working after the turn ends.
+            if osc_turn != Some(true) {
+                sess.status = PaneStatus::Idle;
+                sess.agent_turn_active = false;
+            }
             changed = true;
         }
         Some(AgentHookEventKind::SessionEnded) => {
@@ -1246,9 +1287,16 @@ impl TmatedEngine {
         if !event.pane_id.is_empty() {
             // Atomic read-modify-write on the latest record (serialized with runner probes and
             // output metadata) so a concurrent whole-record write can never revert this turn.
-            if let PaneUpdate::Failed(err) =
-                self.update_local_pane(&event.pane_id, |sess| apply_hook_event_to_pane(sess, event))
-            {
+            if let PaneUpdate::Failed(err) = self.update_local_pane(&event.pane_id, |sess| {
+                if matches!(
+                    event.kind,
+                    Some(AgentHookEventKind::SessionStarted | AgentHookEventKind::SessionEnded)
+                ) {
+                    self.agent_control.clear_osc_turn(&event.pane_id);
+                }
+                let osc_turn = self.agent_control.osc_turn(&event.pane_id);
+                apply_hook_event_to_pane(sess, event, osc_turn)
+            }) {
                 tracing::warn!(pane_id = %event.pane_id, error = %err, "failed to persist agent hook state");
             }
             match event.kind {
@@ -2834,6 +2882,121 @@ mod tests {
             assert_eq!(after.version, before.version);
             assert!(!after.agent_turn_active && after.active_tool.is_none());
             assert!(!after.unread_completed);
+        }
+
+        fn osc(engine: &TmatedEngine, pane: &str, state: crate::agent_osc::CopilotOscState) {
+            engine.apply_copilot_osc_state(pane, state);
+        }
+
+        #[tokio::test]
+        async fn copilot_osc_decides_turn_over_late_and_missing_hooks() {
+            use crate::agent_osc::CopilotOscState::*;
+            let (_dir, engine) = engine().await;
+            seed(&engine, "pane-osc", RuntimeKind::LoginShell);
+
+            // Manual prompt: OSC alone lights the indicator (no hook needed).
+            osc(&engine, "pane-osc", Working);
+            let p = get(&engine, "pane-osc");
+            assert!(p.agent_turn_active && p.status == PaneStatus::Running);
+            hook(&engine, "pane-osc", "preToolUse");
+            assert_eq!(
+                get(&engine, "pane-osc").active_tool.as_deref(),
+                Some("bash")
+            );
+
+            // Ctrl+C on a foreground tool: Copilot omits agentStop but reports idle.
+            osc(&engine, "pane-osc", Idle);
+            let p = get(&engine, "pane-osc");
+            assert!(!p.agent_turn_active && p.active_tool.is_none());
+            assert_eq!(p.status, PaneStatus::Idle);
+
+            // Late hooks from the interrupted turn cannot relight it.
+            hook(&engine, "pane-osc", "preToolUse");
+            hook(&engine, "pane-osc", "userPromptSubmitted");
+            let p = get(&engine, "pane-osc");
+            assert!(
+                !p.agent_turn_active && p.active_tool.is_none(),
+                "late hooks"
+            );
+            assert_eq!(p.status, PaneStatus::Idle);
+
+            // Attached background task: the turn ends (or is interrupted) but Copilot stays
+            // working until the task finishes.
+            osc(&engine, "pane-osc", Working);
+            hook(&engine, "pane-osc", "agentStop");
+            let p = get(&engine, "pane-osc");
+            assert!(p.agent_turn_active, "background task still attached");
+            assert!(p.unread_completed && p.active_tool.is_none());
+            osc(&engine, "pane-osc", Done);
+            assert!(!get(&engine, "pane-osc").agent_turn_active);
+
+            // Approval keeps priority while blocked, and is left to its own resolution.
+            osc(&engine, "pane-osc", Working);
+            hook(&engine, "pane-osc", "permissionRequest");
+            osc(&engine, "pane-osc", Blocked);
+            let p = get(&engine, "pane-osc");
+            assert!(p.agent_turn_active && p.status == PaneStatus::NeedsApproval);
+            osc(&engine, "pane-osc", Error);
+            let p = get(&engine, "pane-osc");
+            assert!(!p.agent_turn_active && p.status == PaneStatus::NeedsApproval);
+        }
+
+        #[tokio::test]
+        async fn hooks_fall_back_until_osc_seen_and_again_after_new_session() {
+            use crate::agent_osc::CopilotOscState::*;
+            let (_dir, engine) = engine().await;
+            seed(&engine, "pane-fb", RuntimeKind::LoginShell);
+
+            // No OSC yet (older Copilot, or state not seen since daemon start): hooks decide.
+            hook(&engine, "pane-fb", "userPromptSubmitted");
+            assert!(get(&engine, "pane-fb").agent_turn_active);
+            hook(&engine, "pane-fb", "agentStop");
+            assert!(!get(&engine, "pane-fb").agent_turn_active);
+
+            osc(&engine, "pane-fb", Idle);
+            hook(&engine, "pane-fb", "userPromptSubmitted");
+            assert!(
+                !get(&engine, "pane-fb").agent_turn_active,
+                "OSC is authoritative once seen"
+            );
+
+            // A new Copilot session forgets the previous session's OSC state.
+            hook(&engine, "pane-fb", "sessionStart");
+            assert_eq!(engine.agent_control.osc_turn("pane-fb"), None);
+            hook(&engine, "pane-fb", "userPromptSubmitted");
+            assert!(get(&engine, "pane-fb").agent_turn_active);
+
+            // Copilot leaving the shell also forgets it; a non-Copilot pane ignores OSC.
+            osc(&engine, "pane-fb", Working);
+            hook(&engine, "pane-fb", "sessionEnd");
+            let p = get(&engine, "pane-fb");
+            assert!(p.detected_agent.is_none() && !p.agent_turn_active);
+            assert_eq!(engine.agent_control.osc_turn("pane-fb"), None);
+            osc(&engine, "pane-fb", Working);
+            assert!(!get(&engine, "pane-fb").agent_turn_active);
+            assert_eq!(engine.agent_control.osc_turn("pane-fb"), None);
+        }
+
+        #[tokio::test]
+        async fn osc_state_is_not_persisted_across_daemon_restart() {
+            use crate::agent_osc::CopilotOscState::*;
+            let (_dir, first) = engine().await;
+            seed(&first, "pane-rs", RuntimeKind::LoginShell);
+            osc(&first, "pane-rs", Working);
+            let busy = get(&first, "pane-rs");
+
+            // Restarted daemon: same persisted record, no in-memory OSC state.
+            let (_dir2, after) = engine().await;
+            after.persist_local_pane(&busy).unwrap();
+            // After a restart the in-flight turn persists and hooks are the fallback until
+            // Copilot reports its next state.
+            assert!(get(&after, "pane-rs").agent_turn_active);
+            assert_eq!(after.agent_control.osc_turn("pane-rs"), None);
+            hook(&after, "pane-rs", "agentStop");
+            assert!(!get(&after, "pane-rs").agent_turn_active);
+            osc(&after, "pane-rs", Working);
+            hook(&after, "pane-rs", "agentStop");
+            assert!(get(&after, "pane-rs").agent_turn_active);
         }
     }
 

@@ -211,6 +211,9 @@ impl TmatedEngine {
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(&sess.id);
             self.agent_control.forget_pane(&sess.id);
+        } else if !crate::agent_osc::is_copilot_pane(sess) {
+            // Copilot left the shell: its OSC state no longer describes this pane.
+            self.agent_control.clear_osc_turn(&sess.id);
         }
         let is_owner = self.is_local_server_id(&sess.server_id);
         if is_owner

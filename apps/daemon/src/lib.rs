@@ -7,6 +7,7 @@
 //! - Two-Zone Credentials metadata, Repo-grouped PRs, Bots, Approvals CAS, Self-Evolve, Event Bus
 
 pub mod agent_control;
+mod agent_osc;
 mod artifacts;
 pub mod boot_guard;
 pub(crate) mod dispatch;
@@ -809,6 +810,8 @@ impl TmatedEngine {
 
             let mut backoff_ms: u64 = 100;
             let mut consecutive_unreachable: u32 = 0;
+            let mut osc = agent_osc::Osc7501Scanner::default();
+            let mut osc_socket: Option<String> = None;
             loop {
                 if *shutdown_rx.borrow() {
                     break;
@@ -858,6 +861,18 @@ impl TmatedEngine {
                             || chunk.total_history_lines.is_some()
                             || chunk.history_oldest_seq.is_some()
                             || chunk.history_generation.is_some();
+                        if !is_remote {
+                            // Only the owner interprets its own live stream; drop a pending
+                            // partial sequence on a gap (evicted ring) or a replacement runner.
+                            let start = chunk.next_offset.saturating_sub(chunk.data.len() as u64);
+                            if start != cursor || osc_socket != observed_socket {
+                                osc.reset();
+                                osc_socket.clone_from(&observed_socket);
+                            }
+                            if let Some(state) = osc.feed(&chunk.data) {
+                                engine.apply_copilot_osc_state(&pane_id, state);
+                            }
+                        }
                         cursor = chunk.next_offset;
                         let exited = chunk.exited;
                         // Only broadcast raw terminal chunks when at least one L1 subscriber is
@@ -3943,7 +3958,7 @@ pub(crate) fn validate_local_self_evolve_ownership(
 }
 
 #[cfg(test)]
-mod env_sync_tests {
+pub(crate) mod env_sync_tests {
     use super::*;
     use crate::platform::merge_and_expand_windows_path;
 
@@ -5291,7 +5306,7 @@ mod env_sync_tests {
         let _ = srv.await;
     }
 
-    fn test_runner_ipc_endpoint(dir: &Path, label: &str) -> String {
+    pub(crate) fn test_runner_ipc_endpoint(dir: &Path, label: &str) -> String {
         #[cfg(windows)]
         {
             let _ = dir;
@@ -5307,7 +5322,7 @@ mod env_sync_tests {
         }
     }
 
-    fn test_mock_runner_info(
+    pub(crate) fn test_mock_runner_info(
         runner_id: &str,
         pane_id: &str,
         pid: u32,
