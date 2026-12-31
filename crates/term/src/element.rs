@@ -61,6 +61,9 @@ pub struct TerminalRenderOptions {
     pub font_size: Pixels,
     pub bg: Hsla,
     pub accent: Hsla,
+    /// Opaque, high-contrast cursor color (theme `foreground`). A block cursor repaints the glyph
+    /// under it in `bg` so the covered character stays legible.
+    pub cursor: Hsla,
     pub negotiated_size: (usize, usize),
     pub layout: Rc<Cell<TerminalLayout>>,
     pub selection: Option<SelectionRange>,
@@ -170,6 +173,7 @@ struct TerminalSnapshot {
     font_size: Pixels,
     bg: Hsla,
     accent: Hsla,
+    cursor_color: Hsla,
     negotiated_size: (usize, usize),
     focus_handle: FocusHandle,
     layout: Rc<Cell<TerminalLayout>>,
@@ -216,6 +220,7 @@ pub fn render_terminal(
         font_size: opts.font_size,
         bg: opts.bg,
         accent: opts.accent,
+        cursor_color: opts.cursor,
         negotiated_size: opts.negotiated_size,
         focus_handle: focus_handle.clone(),
         layout: opts.layout,
@@ -331,6 +336,36 @@ fn row_segments(row: &RenderRow) -> Vec<RowSegment> {
         col += run.cols();
     }
     segments
+}
+
+/// The grid cell under the cursor: a wide glyph spans two columns, and a cursor parked on its
+/// spacer column snaps back to the glyph's first column.
+struct CursorCell<'a> {
+    start_col: usize,
+    cols: usize,
+    glyph: Option<(char, &'a RenderRun)>,
+}
+
+fn cursor_cell(row: &RenderRow, col: usize) -> CursorCell<'_> {
+    let mut start = 0usize;
+    for run in &row.runs {
+        let width = if run.wide { 2 } else { 1 };
+        for ch in run.text.chars() {
+            if col < start + width {
+                return CursorCell {
+                    start_col: start,
+                    cols: width,
+                    glyph: (!ch.is_whitespace()).then_some((ch, run)),
+                };
+            }
+            start += width;
+        }
+    }
+    CursorCell {
+        start_col: col,
+        cols: 1,
+        glyph: None,
+    }
 }
 
 fn run_text_style(
@@ -958,11 +993,15 @@ fn paint_terminal(
     }
 
     // 5. Paint cursor with accurate DECSCUSR shape (unfocused Block falls back to HollowBlock).
-    if snapshot.cursor.visible && snapshot.cursor.row < snapshot.rows.len() {
-        let cx0 = origin_x + cell_width * snapshot.cursor.col as f32;
+    //    While the IME is composing, the preedit text at the caret stands in for the cursor.
+    let focused = snapshot.focus_handle.is_focused(window);
+    let composing = focused && snapshot.ime.borrow().is_composing();
+    if snapshot.cursor.visible && !composing && snapshot.cursor.row < snapshot.rows.len() {
+        let cell = cursor_cell(&snapshot.rows[snapshot.cursor.row], snapshot.cursor.col);
+        let cx0 = origin_x + cell_width * cell.start_col as f32;
         let cy0 = origin_y + line_height * snapshot.cursor.row as f32;
-        let cursor_color = snapshot.accent.opacity(0.75);
-        let focused = snapshot.focus_handle.is_focused(window);
+        let span = cell_width * cell.cols as f32;
+        let cursor_color = snapshot.cursor_color;
         let effective_shape = match (snapshot.cursor.shape, focused) {
             (TermCursorShape::Block, false) => TermCursorShape::HollowBlock,
             (s, _) => s,
@@ -972,10 +1011,53 @@ fn paint_terminal(
                 window.paint_quad(fill(
                     Bounds {
                         origin: point(cx0, cy0),
-                        size: size(cell_width, line_height),
+                        size: size(span, line_height),
                     },
-                    snapshot.accent.opacity(0.45),
+                    cursor_color,
                 ));
+                if let Some((ch, run)) = cell.glyph {
+                    let style = run_text_style(run, snapshot, palette_default_bg, default_bg);
+                    if is_geometric_cell_glyph(ch) {
+                        paint_geometric_cell_glyph(
+                            ch,
+                            cx0,
+                            cy0,
+                            span,
+                            line_height,
+                            default_bg,
+                            window,
+                        );
+                    } else {
+                        let mut buf = [0u8; 4];
+                        let glyph: &str = ch.encode_utf8(&mut buf);
+                        let shaped = window.text_system().shape_line(
+                            glyph.to_string().into(),
+                            snapshot.font_size,
+                            &[TextRun {
+                                len: glyph.len(),
+                                color: default_bg,
+                                background_color: None,
+                                underline: None,
+                                strikethrough: None,
+                                ..style
+                            }],
+                            None,
+                        );
+                        let glyph_x = if cell.cols > 1 {
+                            cx0 + ((span - shaped.width()) / 2.0).max(px(0.0))
+                        } else {
+                            cx0
+                        };
+                        let _ = shaped.paint(
+                            point(glyph_x, cy0),
+                            line_height,
+                            TextAlign::Left,
+                            None,
+                            window,
+                            cx,
+                        );
+                    }
+                }
             }
             TermCursorShape::Beam => {
                 window.paint_quad(fill(
@@ -990,7 +1072,7 @@ fn paint_terminal(
                 window.paint_quad(fill(
                     Bounds {
                         origin: point(cx0, cy0 + line_height - px(2.0)),
-                        size: size(cell_width, px(2.0)),
+                        size: size(span, px(2.0)),
                     },
                     cursor_color,
                 ));
@@ -1000,14 +1082,14 @@ fn paint_terminal(
                 window.paint_quad(fill(
                     Bounds {
                         origin: point(cx0, cy0),
-                        size: size(cell_width, t),
+                        size: size(span, t),
                     },
                     cursor_color,
                 ));
                 window.paint_quad(fill(
                     Bounds {
                         origin: point(cx0, cy0 + line_height - t),
-                        size: size(cell_width, t),
+                        size: size(span, t),
                     },
                     cursor_color,
                 ));
@@ -1020,7 +1102,7 @@ fn paint_terminal(
                 ));
                 window.paint_quad(fill(
                     Bounds {
-                        origin: point(cx0 + cell_width - t, cy0),
+                        origin: point(cx0 + span - t, cy0),
                         size: size(t, line_height),
                     },
                     cursor_color,
@@ -1422,6 +1504,24 @@ mod tests {
             segs,
             vec![(0, true, "汉".to_string()), (2, false, "x".to_string())]
         );
+    }
+
+    #[test]
+    fn block_cursor_cell_covers_whole_wide_glyph() {
+        let mut grid = TermGrid::new(40, 3);
+        grid.feed("a中 b".as_bytes());
+        let (rows, _) = grid.snapshot_rows();
+        let at = |col| {
+            let c = cursor_cell(&rows[0], col);
+            (c.start_col, c.cols, c.glyph.map(|(ch, _)| ch))
+        };
+        assert_eq!(at(0), (0, 1, Some('a')));
+        // Cursor on either half of a wide glyph covers both cells and repaints the glyph.
+        assert_eq!(at(1), (1, 2, Some('中')));
+        assert_eq!(at(2), (1, 2, Some('中')));
+        assert_eq!(at(3), (3, 1, None));
+        assert_eq!(at(4), (4, 1, Some('b')));
+        assert_eq!(at(20), (20, 1, None));
     }
 
     #[test]

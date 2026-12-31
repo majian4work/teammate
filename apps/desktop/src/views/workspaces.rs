@@ -38,6 +38,7 @@ impl TmateApp {
             font_size: px(self.terminal_font_size),
             bg: cx.theme().background,
             accent: cx.theme().primary,
+            cursor: cx.theme().foreground,
             negotiated_size,
             layout: std::rc::Rc::clone(&buf.layout),
             selection: buf.selection,
