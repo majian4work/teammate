@@ -9,8 +9,8 @@
 //! `TakeTeamReports` waiter, and then marks it delivered.
 
 use std::collections::BTreeMap;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chrono::Utc;
@@ -505,67 +505,106 @@ impl TmatedEngine {
     /// remaining time (expiring overdue ones), deliver answers lost between a decision and its
     /// report, and expire chain gates whose in-memory dispatches are gone.
     pub(crate) fn recover_owned_approvals(&self) {
+        self.recover_owned_approvals_with_backoff(RETRY_BASE);
+    }
+
+    fn recover_owned_approvals_with_backoff(&self, retry_base: Duration) {
+        let cards = self.store.list_approvals().unwrap_or_default();
+        for card in cards {
+            if card.is_team_gate() && self.is_local_server_id(&card.server_id) {
+                self.recover_owned_approval(card, retry_base);
+            }
+        }
+    }
+
+    /// Recover one owned decision card. Only a question that is really gone expires it: a
+    /// storage error while looking up its question or answer leaves the card untouched and
+    /// retries (backoff capped at `RETRY_MAX`) until it succeeds or the daemon shuts down.
+    fn recover_owned_approval(&self, card: tmate_domain::ApprovalItem, retry_delay: Duration) {
         let Some(engine) = self.self_weak.get().and_then(|w| w.upgrade()) else {
             return;
         };
-        let cards = self.store.list_approvals().unwrap_or_default();
-        for card in cards {
-            if !card.is_team_gate() || !self.is_local_server_id(&card.server_id) {
-                continue;
+        let question_id = card
+            .is_agent_needs_you()
+            .then(|| card.id.strip_prefix("apr-"))
+            .flatten();
+        let question = match question_id.map(|qid| self.store.get_team_message(qid)) {
+            None | Some(Ok(None)) => None,
+            Some(Ok(Some(question))) => Some(question),
+            Some(Err(e)) => return self.retry_recover_owned_approval(card, retry_delay, &e),
+        };
+        let Some(question) = question else {
+            if card.status == ApprovalStatus::Pending {
+                tokio::spawn(async move {
+                    let _ = engine.expire_approval_durably(&card.id, None).await;
+                });
             }
-            let question = card
-                .is_agent_needs_you()
-                .then(|| card.id.strip_prefix("apr-"))
-                .flatten()
-                .and_then(|qid| self.store.get_team_message(qid).ok().flatten());
-            let Some(question) = question else {
-                if card.status == ApprovalStatus::Pending {
-                    let engine = Arc::clone(&engine);
-                    tokio::spawn(async move {
-                        let _ = engine.expire_approval_durably(&card.id, None).await;
-                    });
-                }
-                continue;
-            };
-            let pending = card.status == ApprovalStatus::Pending;
-            if !pending
-                && self
-                    .store
-                    .get_team_message(&decision_answer_id(&question.id))
-                    .ok()
-                    .flatten()
-                    .is_some()
+            return;
+        };
+        let pending = card.status == ApprovalStatus::Pending;
+        if !pending {
+            match self
+                .store
+                .get_team_message(&decision_answer_id(&question.id))
             {
-                continue;
+                Ok(Some(_)) => return,
+                Ok(None) => {}
+                Err(e) => return self.retry_recover_owned_approval(card, retry_delay, &e),
             }
-            let remaining = (card.created_at
-                + chrono::Duration::from_std(TEAM_DECISION_TIMEOUT).unwrap_or_default()
-                - Utc::now())
-            .to_std()
-            .unwrap_or_default();
-            let rx = pending.then(|| self.register_approval_waiter(&card.id));
-            let engine = Arc::clone(&engine);
-            tokio::spawn(async move {
-                let answer = match rx {
-                    Some(rx) => {
-                        engine
-                            .await_approval_decision(&card.id, rx, remaining)
-                            .await
-                    }
-                    None if card.status == ApprovalStatus::Approved => Ok(true),
-                    None if !card.expired => Ok(false),
-                    None => Err("approval request timed out".to_string()),
-                };
-                engine
-                    .deliver_team_decision_answer(
-                        &question.team_id,
-                        &question.id,
-                        card.pane_id.clone(),
-                        answer,
-                    )
-                    .await;
-            });
         }
+        let remaining = (card.created_at
+            + chrono::Duration::from_std(TEAM_DECISION_TIMEOUT).unwrap_or_default()
+            - Utc::now())
+        .to_std()
+        .unwrap_or_default();
+        let rx = pending.then(|| self.register_approval_waiter(&card.id));
+        tokio::spawn(async move {
+            let answer = match rx {
+                Some(rx) => {
+                    engine
+                        .await_approval_decision(&card.id, rx, remaining)
+                        .await
+                }
+                None if card.status == ApprovalStatus::Approved => Ok(true),
+                None if !card.expired => Ok(false),
+                None => Err("approval request timed out".to_string()),
+            };
+            engine
+                .deliver_team_decision_answer(
+                    &question.team_id,
+                    &question.id,
+                    card.pane_id.clone(),
+                    answer,
+                )
+                .await;
+        });
+    }
+
+    fn retry_recover_owned_approval(
+        &self,
+        card: tmate_domain::ApprovalItem,
+        delay: Duration,
+        error: &tmate_storage::StorageError,
+    ) {
+        tracing::warn!(
+            error = %error,
+            approval = %card.id,
+            "recovering decision card failed; keeping it and retrying"
+        );
+        let Some(engine) = self.self_weak.get().and_then(|w| w.upgrade()) else {
+            return;
+        };
+        let mut shutdown = self.subscribe_shutdown();
+        tokio::spawn(async move {
+            if *shutdown.borrow() {
+                return;
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(delay) => {}
+                _ = shutdown.changed() => return,
+            }
+            engine.recover_owned_approval(card, (delay * 2).min(RETRY_MAX));
+        });
     }
 
     /// Persist the user's answer to a decision request as a System report to the asking pane.
@@ -1424,6 +1463,7 @@ pub(crate) fn format_reports_for_context(reports: &[TeamReportDelivery]) -> Stri
 mod tests {
     use super::*;
     use crate::DaemonConfig;
+    use std::sync::Arc;
     use tmate_domain::{CausalEvent, HlcTimestamp, PaneStatus, RuntimeKind, TeamMember};
 
     async fn engine() -> (tempfile::TempDir, std::sync::Arc<TmatedEngine>) {
@@ -2037,7 +2077,7 @@ mod tests {
             .remove("apr-race");
         engine
             .store
-            .resolve_approval_and_record(&engine.node_id, "apr-race", true, 1)
+            .resolve_approval_and_record(&engine.node_id, "apr-race", true, 1, |_| true)
             .unwrap();
         assert_eq!(task.await.unwrap(), Ok(true));
         assert_eq!(
@@ -2360,6 +2400,81 @@ mod tests {
         assert_eq!(task.await.unwrap(), Ok(false));
         let card = engine.store.get_approval("apr-flaky").unwrap().unwrap();
         assert!(!card.expired);
+    }
+
+    #[tokio::test]
+    async fn restart_recovery_keeps_cards_through_storage_errors_and_retries() {
+        let (dir, engine, [alpha, ..]) = fault_fixture().await;
+        let question = TeamMessage {
+            id: "tmsg-flaky-q".into(),
+            team_id: "team-f".into(),
+            author: member_author(&engine, &alpha),
+            body: "q".into(),
+            mentions: Vec::new(),
+            dispatches: Vec::new(),
+            reply_to_message_id: None,
+            hop_depth: 0,
+            created_at_ms: 0,
+            intent: Some(TeamPostIntent::Decision),
+            report_recipients: Vec::new(),
+            reply_to_dispatch_id: None,
+            extra: Default::default(),
+        };
+        engine.store.upsert_team_message(&question).unwrap();
+        let card_id = decision_approval_id(&question.id);
+        engine
+            .store
+            .upsert_approval(&tmate_domain::ApprovalItem {
+                id: card_id.clone(),
+                server_id: engine.node_id.clone(),
+                kind: tmate_domain::APPROVAL_KIND_TEAM_DECISION.into(),
+                pane_id: Some(alpha.id.clone()),
+                ..Default::default()
+            })
+            .unwrap();
+        let db = sqlite(&dir);
+        let good: String = db
+            .query_row(
+                "SELECT payload_json FROM team_messages WHERE id = ?1",
+                [&question.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        db.execute(
+            "UPDATE team_messages SET payload_json = '{' WHERE id = ?1",
+            [&question.id],
+        )
+        .unwrap();
+
+        engine.recover_owned_approvals_with_backoff(Duration::from_millis(1));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let card = engine.store.get_approval(&card_id).unwrap().unwrap();
+        assert_eq!(
+            card.status,
+            ApprovalStatus::Pending,
+            "a read error never closes it"
+        );
+        assert!(!card.expired);
+
+        db.execute(
+            "UPDATE team_messages SET payload_json = ?1 WHERE id = ?2",
+            [&good, &question.id],
+        )
+        .unwrap();
+        for _ in 0..200 {
+            if engine
+                .pending_approval_waiters
+                .lock()
+                .unwrap()
+                .contains_key(&card_id)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        engine.handle_resolve_approval(card_id.clone(), true, 1);
+        let answer = wait_for_answer(&engine, &question.id).await;
+        assert!(answer.body.contains("APPROVED"), "{}", answer.body);
     }
 
     #[tokio::test]

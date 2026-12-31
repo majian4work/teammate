@@ -145,6 +145,7 @@ impl TmatedEngine {
             &approval_id,
             approved,
             expected_version,
+            |owner| self.is_local_server_id(owner),
             |run| {
                 run.status = if approved {
                     BotRunStatus::Succeeded
@@ -166,6 +167,12 @@ impl TmatedEngine {
             }
             Err(e @ tmate_storage::StorageError::ApprovalDecided { .. }) => {
                 return err_resp("already_decided", e);
+            }
+            Err(e @ tmate_storage::StorageError::ApprovalNotOwner { .. }) => {
+                return err_resp("not_owner", e);
+            }
+            Err(e @ tmate_storage::StorageError::BotRunMissing { .. }) => {
+                return err_resp("bot_run_missing", e);
             }
             Err(e) => return err_resp("conflict", e),
         };
@@ -448,10 +455,25 @@ impl TmatedEngine {
         }
     }
 
+    /// Claim the run and create its approval card (if it needs one) in one transaction, so a
+    /// `NeedsApproval` run never lands without the card that gates it.
     pub(crate) fn record_bot_run_and_approval(&self, rule: &BotRule, run: &BotRun) -> bool {
-        let inserted = self.store.insert_bot_run_once(run).unwrap_or(false);
-        if !inserted {
-            return false;
+        // The card is decided where the run lives: stamping this node's ID routes a decision
+        // made on any other node back here, where the run is updated.
+        let approval = build_approval_for_bot_run(rule, run).map(|mut apr| {
+            apr.executor_node_id = Some(self.node_id.clone());
+            apr
+        });
+        match self
+            .store
+            .insert_bot_run_once_with_approval(&self.node_id, run, approval.as_ref())
+        {
+            Ok(true) => {}
+            Ok(false) => return false,
+            Err(e) => {
+                tracing::warn!(error = %e, run = %run.id, "recording bot run failed");
+                return false;
+            }
         }
         self.emit_event(
             "bot.run",
@@ -459,16 +481,7 @@ impl TmatedEngine {
             run.summary.clone(),
             serde_json::json!({ "rule_id": rule.id, "status": run.status }),
         );
-        // The card is decided where the run lives: stamping this node's ID routes a decision
-        // made on any other node back here, where the run is updated.
-        if let Some(apr) = build_approval_for_bot_run(rule, run).map(|mut apr| {
-            apr.executor_node_id = Some(self.node_id.clone());
-            apr
-        }) && self
-            .store
-            .insert_approval_and_record(&self.node_id, &apr)
-            .is_ok()
-        {
+        if let Some(apr) = approval {
             self.emit_event(
                 "approval.created",
                 &apr.id,
@@ -480,7 +493,7 @@ impl TmatedEngine {
     }
 
     /// Evaluate all enabled local scheduled Bot rules whose cron slot matches `now`.
-    /// Uses `insert_bot_run_once` with deterministic `idempotency_key` so each slot fires once.
+    /// Claims runs by deterministic `idempotency_key` so each slot fires once.
     pub fn run_scheduled_bots_tick(&self, now: DateTime<Utc>) -> usize {
         let Ok(rules) = self.store.list_bot_rules() else {
             return 0;

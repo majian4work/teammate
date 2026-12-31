@@ -4813,10 +4813,11 @@ mod tests {
             status: ApprovalStatus::Rejected,
             ..gate.clone()
         };
-        // A legacy unrouted Bot copy whose owner later stamped itself as executor.
+        // A legacy unrouted Bot copy that names its owner, which later stamped itself as
+        // executor. (A copy stored as `"local"` names no owner and is never claimed.)
         let bot = ApprovalItem {
             id: "apr-bot".into(),
-            server_id: "local".into(),
+            server_id: owner.into(),
             kind: "bot_push_gate".into(),
             bot_run_id: Some("run-1".into()),
             ..Default::default()

@@ -105,6 +105,10 @@ pub enum StorageError {
     IncompatibleSchema(String),
     #[error("approval {id} was already {}", if *approved { "approved" } else { "rejected" })]
     ApprovalDecided { id: String, approved: bool },
+    #[error("approval {id} is decided by {owner}, not this node")]
+    ApprovalNotOwner { id: String, owner: String },
+    #[error("approval {approval_id} has no local bot run {run_id}")]
+    BotRunMissing { approval_id: String, run_id: String },
 }
 
 /// Outcome of [`Store::resolve_approval_and_record`].
@@ -1513,6 +1517,51 @@ impl Store {
         Ok(changed == 1)
     }
 
+    /// [`Self::insert_bot_run_once`] that also creates the run's approval card (and its
+    /// replication event) in the **same** transaction, so a run never lands without the card
+    /// that gates it. Returns `Ok(false)` (writing nothing) when the run was already claimed.
+    pub fn insert_bot_run_once_with_approval(
+        &self,
+        origin_node_id: &str,
+        run: &BotRun,
+        approval: Option<&ApprovalItem>,
+    ) -> Result<bool, StorageError> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction()?;
+        let changed = tx.execute(
+            "INSERT OR IGNORE INTO bot_runs (id, rule_id, idempotency_key, payload_json, started_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                run.id,
+                run.rule_id,
+                run.idempotency_key,
+                serde_json::to_string(run)?,
+                run.started_at.to_rfc3339()
+            ],
+        )?;
+        if changed != 1 {
+            return Ok(false);
+        }
+        if let Some(item) = approval {
+            if Self::get_approval_locked(&tx, &item.id)?.is_some() {
+                return Err(StorageError::VersionConflict {
+                    entity: format!("approval:{}", item.id),
+                    expected: 0,
+                    actual: item.version,
+                });
+            }
+            let json = Self::write_approval_locked(&tx, item)?;
+            Self::append_local_causal_event_locked(
+                &tx,
+                origin_node_id,
+                "approval",
+                &item.id,
+                &json,
+            )?;
+        }
+        tx.commit()?;
+        Ok(true)
+    }
+
     pub fn update_bot_run(&self, run: &BotRun) -> Result<(), StorageError> {
         let conn = self.conn.lock().expect("store mutex poisoned");
         let json = serde_json::to_string(run)?;
@@ -1671,31 +1720,42 @@ impl Store {
     /// A retry of the exact decision that already won (same `expected_version`, same verdict)
     /// returns [`ApprovalResolution::AlreadyApplied`] instead of a conflict, so a lost reply
     /// never turns into a false failure; any other non-pending card reports its real decision.
+    ///
+    /// `is_local_owner(owner)` tells whether this node is the named routing owner; it is
+    /// checked on the card read inside the transaction, so an owner-routed card whose owner
+    /// changed after the caller's own check is refused with [`StorageError::ApprovalNotOwner`]
+    /// instead of being decided here. It runs under the store lock and must not call back.
     pub fn resolve_approval_and_record(
         &self,
         origin_node_id: &str,
         id: &str,
         approved: bool,
         expected_version: u64,
+        is_local_owner: impl Fn(&str) -> bool,
     ) -> Result<ApprovalResolution, StorageError> {
         self.resolve_approval_and_record_with_run(
             origin_node_id,
             id,
             approved,
             expected_version,
+            is_local_owner,
             |_| {},
         )
     }
 
     /// [`Self::resolve_approval_and_record`] that also applies `update_run` to the card's local
-    /// `BotRun` (when present) in the **same** transaction, so a decided Bot card never leaves
-    /// its run stuck. `update_run` runs under the store lock and must not call back into it.
+    /// `BotRun` in the **same** transaction, so a decided Bot card never leaves its run stuck.
+    /// An owned Bot gate (`executor_node_id` set) whose run row is missing is refused with
+    /// [`StorageError::BotRunMissing`] and nothing is written; a legacy Bot card without an
+    /// executor still decides when its run is absent. `update_run` runs under the store lock
+    /// and must not call back into it.
     pub fn resolve_approval_and_record_with_run(
         &self,
         origin_node_id: &str,
         id: &str,
         approved: bool,
         expected_version: u64,
+        is_local_owner: impl Fn(&str) -> bool,
         update_run: impl FnOnce(&mut BotRun),
     ) -> Result<ApprovalResolution, StorageError> {
         let mut conn = self.conn.lock().expect("store mutex poisoned");
@@ -1703,6 +1763,14 @@ impl Store {
         let Some(mut item) = Self::get_approval_locked(&tx, id)? else {
             return Err(StorageError::NotFound(format!("approval {id}")));
         };
+        if let Some(owner) = item.routing_owner()
+            && !is_local_owner(owner)
+        {
+            return Err(StorageError::ApprovalNotOwner {
+                id: id.to_string(),
+                owner: owner.to_string(),
+            });
+        }
         let verdict = if approved {
             ApprovalStatus::Approved
         } else {
@@ -1737,13 +1805,22 @@ impl Store {
                     |row| row.get(0),
                 )
                 .optional()?;
-            if let Some(raw) = raw {
-                let mut run: BotRun = serde_json::from_str(&raw)?;
-                update_run(&mut run);
-                tx.execute(
-                    "UPDATE bot_runs SET payload_json = ?1 WHERE id = ?2",
-                    params![serde_json::to_string(&run)?, run_id],
-                )?;
+            match raw {
+                Some(raw) => {
+                    let mut run: BotRun = serde_json::from_str(&raw)?;
+                    update_run(&mut run);
+                    tx.execute(
+                        "UPDATE bot_runs SET payload_json = ?1 WHERE id = ?2",
+                        params![serde_json::to_string(&run)?, run_id],
+                    )?;
+                }
+                None if item.is_owned_bot_gate() => {
+                    return Err(StorageError::BotRunMissing {
+                        approval_id: id.to_string(),
+                        run_id: run_id.to_string(),
+                    });
+                }
+                None => {}
             }
         }
         tx.commit()?;
@@ -2817,7 +2894,7 @@ mod tests {
         store.insert_approval_and_record("node-a", &item).unwrap();
 
         let first = store
-            .resolve_approval_and_record("node-a", &item.id, true, 1)
+            .resolve_approval_and_record("node-a", &item.id, true, 1, |_| true)
             .unwrap();
         assert!(matches!(first, ApprovalResolution::Resolved(_)));
         assert_eq!(first.item().status, ApprovalStatus::Approved);
@@ -2825,7 +2902,7 @@ mod tests {
 
         // The opposite verdict on the same version loses and learns the real decision.
         let err = store
-            .resolve_approval_and_record("node-a", &item.id, false, 1)
+            .resolve_approval_and_record("node-a", &item.id, false, 1, |_| true)
             .unwrap_err();
         assert!(matches!(
             err,
@@ -2837,7 +2914,7 @@ mod tests {
             .unwrap()
             .len();
         let retry = store
-            .resolve_approval_and_record("node-a", &item.id, true, 1)
+            .resolve_approval_and_record("node-a", &item.id, true, 1, |_| true)
             .unwrap();
         assert!(matches!(retry, ApprovalResolution::AlreadyApplied(_)));
         assert_eq!(
@@ -2849,7 +2926,7 @@ mod tests {
         );
         // A decided card is never re-decided, even with its current version.
         assert!(matches!(
-            store.resolve_approval_and_record("node-a", &item.id, false, 2),
+            store.resolve_approval_and_record("node-a", &item.id, false, 2, |_| true),
             Err(StorageError::ApprovalDecided { .. })
         ));
     }
@@ -2942,11 +3019,35 @@ mod tests {
                     .is_none()
             );
         }
-        // Legacy unprotected cards keep strictly-newer merges; only the routed copy's own
-        // owner may adopt one, and never with a different identity.
+        // Legacy unprotected cards keep strictly-newer merges. A legacy Bot card stored as
+        // `"local"` names no owner, so no peer may claim it, not even one it trusts as owner.
+        let anonymous = ApprovalItem {
+            id: "apr-anon".into(),
+            server_id: "local".into(),
+            kind: "bot_push_gate".into(),
+            bot_run_id: Some("run-1".into()),
+            ..Default::default()
+        };
+        store.upsert_approval(&anonymous).unwrap();
+        for claimant in ["node-a", "node-c"] {
+            let claim = ApprovalItem {
+                executor_node_id: Some(claimant.into()),
+                version: 2,
+                ..anonymous.clone()
+            };
+            assert!(
+                store
+                    .merge_replicated_approval(&claim, |_| true)
+                    .unwrap()
+                    .is_none(),
+                "{claimant} hijacked an unattributed legacy card"
+            );
+        }
+        // Only the owner the legacy card already names may adopt it, and never with a
+        // different identity; another peer claiming itself as executor is refused.
         let bot = ApprovalItem {
             id: "apr-bot".into(),
-            server_id: "local".into(),
+            server_id: "node-a".into(),
             kind: "bot_push_gate".into(),
             bot_run_id: Some("run-1".into()),
             ..Default::default()
@@ -2972,9 +3073,14 @@ mod tests {
             bot_run_id: Some("run-2".into()),
             ..escalated.clone()
         };
+        let hijack = ApprovalItem {
+            executor_node_id: Some("node-c".into()),
+            ..escalated.clone()
+        };
         for (candidate, from_owner) in [
             (&escalated, nobody as fn(&str) -> bool),
             (&other_identity, |sid: &str| sid == "node-a"),
+            (&hijack, |sid: &str| sid == "node-c"),
         ] {
             assert!(
                 store
@@ -3002,6 +3108,110 @@ mod tests {
     }
 
     #[test]
+    fn resolve_rechecks_the_owner_and_the_bot_run_inside_the_transaction() {
+        let store = Store::open_in_memory().unwrap();
+        let team = ApprovalItem {
+            id: "apr-t".into(),
+            server_id: "node-b".into(),
+            kind: "team_decision".into(),
+            ..Default::default()
+        };
+        store.upsert_approval(&team).unwrap();
+        // The caller thought it owned the card, but it is now routed to node-b.
+        assert!(matches!(
+            store.resolve_approval_and_record("node-a", "apr-t", true, 1, |o| o == "node-a"),
+            Err(StorageError::ApprovalNotOwner { ref owner, .. }) if owner == "node-b"
+        ));
+        let untouched = store.get_approval("apr-t").unwrap().unwrap();
+        assert_eq!(untouched.status, ApprovalStatus::Pending);
+        assert_eq!(untouched.version, 1);
+
+        // An owned Bot gate whose run is missing is refused and nothing is written.
+        let bot = ApprovalItem {
+            id: "apr-b".into(),
+            server_id: "local".into(),
+            kind: "bot_push_gate".into(),
+            bot_run_id: Some("run-gone".into()),
+            executor_node_id: Some("node-a".into()),
+            ..Default::default()
+        };
+        store.upsert_approval(&bot).unwrap();
+        let events_before = store
+            .list_causal_events_of_type_after("approval", 0)
+            .unwrap()
+            .len();
+        assert!(matches!(
+            store.resolve_approval_and_record("node-a", "apr-b", true, 1, |o| o == "node-a"),
+            Err(StorageError::BotRunMissing { .. })
+        ));
+        assert_eq!(
+            store.get_approval("apr-b").unwrap().unwrap().status,
+            ApprovalStatus::Pending
+        );
+        assert_eq!(
+            store
+                .list_causal_events_of_type_after("approval", 0)
+                .unwrap()
+                .len(),
+            events_before
+        );
+    }
+
+    #[test]
+    fn bot_run_and_its_approval_land_together_or_not_at_all() {
+        let store = Store::open_in_memory().unwrap();
+        let run = BotRun {
+            id: "run-1".into(),
+            rule_id: "rule-1".into(),
+            idempotency_key: "k".into(),
+            status: tmate_domain::BotRunStatus::NeedsApproval,
+            started_at: chrono::Utc::now(),
+            ..Default::default()
+        };
+        let card = ApprovalItem {
+            id: "apr-1".into(),
+            kind: "bot_push_gate".into(),
+            bot_run_id: Some("run-1".into()),
+            executor_node_id: Some("node-a".into()),
+            ..Default::default()
+        };
+        // A colliding card aborts the whole claim: no run without its card.
+        store.upsert_approval(&card).unwrap();
+        assert!(
+            store
+                .insert_bot_run_once_with_approval("node-a", &run, Some(&card))
+                .is_err()
+        );
+        assert!(store.get_bot_run("run-1").unwrap().is_none());
+        let card = ApprovalItem {
+            id: "apr-2".into(),
+            ..card
+        };
+        assert!(
+            store
+                .insert_bot_run_once_with_approval("node-a", &run, Some(&card))
+                .unwrap()
+        );
+        assert!(store.get_bot_run("run-1").unwrap().is_some());
+        assert!(store.get_approval("apr-2").unwrap().is_some());
+        // A second claim of the same key writes nothing.
+        let again = ApprovalItem {
+            id: "apr-3".into(),
+            ..card
+        };
+        let dup = BotRun {
+            id: "run-2".into(),
+            ..run
+        };
+        assert!(
+            !store
+                .insert_bot_run_once_with_approval("node-a", &dup, Some(&again))
+                .unwrap()
+        );
+        assert!(store.get_approval("apr-3").unwrap().is_none());
+    }
+
+    #[test]
     fn expired_card_is_not_mistaken_for_a_retried_rejection() {
         let store = Store::open_in_memory().unwrap();
         let item = ApprovalItem {
@@ -3017,7 +3227,7 @@ mod tests {
             .unwrap();
         assert!(expired.expired && expired.status == ApprovalStatus::Rejected);
         assert!(matches!(
-            store.resolve_approval_and_record("node-a", "apr-e", false, 1),
+            store.resolve_approval_and_record("node-a", "apr-e", false, 1, |_| true),
             Err(StorageError::ApprovalDecided {
                 approved: false,
                 ..
@@ -3031,12 +3241,12 @@ mod tests {
             .insert_approval_and_record("node-a", &rejected)
             .unwrap();
         store
-            .resolve_approval_and_record("node-a", "apr-r", false, 1)
+            .resolve_approval_and_record("node-a", "apr-r", false, 1, |_| true)
             .unwrap();
         let card = store.get_approval("apr-r").unwrap().unwrap();
         assert!(!card.expired);
         assert!(matches!(
-            store.resolve_approval_and_record("node-a", "apr-r", false, 1),
+            store.resolve_approval_and_record("node-a", "apr-r", false, 1, |_| true),
             Ok(ApprovalResolution::AlreadyApplied(_))
         ));
     }

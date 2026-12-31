@@ -1597,11 +1597,15 @@ impl ApprovalItem {
     }
 
     /// Same card identity except for who decides it: an owner may adopt a legacy unrouted
-    /// copy of its own card (e.g. one stored before routing existed).
-    fn same_identity(&self, other: &ApprovalItem) -> bool {
-        self.kind == other.kind
-            && self.pane_id == other.pane_id
-            && self.bot_run_id == other.bot_run_id
+    /// copy of its own card (e.g. one stored before routing existed), but only when that copy
+    /// already names the claimant as its server. A copy without such history (e.g. a Bot card
+    /// stored as `"local"`) keeps its legacy local CAS instead of being claimed by any peer.
+    fn adoptable_by(&self, routed: &ApprovalItem, owner: &str) -> bool {
+        self.kind == routed.kind
+            && self.pane_id == routed.pane_id
+            && self.bot_run_id == routed.bot_run_id
+            && self.server_id == routed.server_id
+            && self.server_id == owner
     }
 }
 
@@ -1612,8 +1616,8 @@ impl ApprovalItem {
 /// update it, its routing fields are immutable, and it can never be downgraded. The owner's
 /// copy also replaces a same-version local one (e.g. an N-1 viewer's offline CAS) but never
 /// rolls back to a lower version. A local unrouted copy is upgraded to routed only by the
-/// routed copy's own owner and only for the same card identity. Unknown `extra` fields of the
-/// local copy are kept.
+/// routed copy's own owner, only for the same card identity, and only when the local copy
+/// already names that owner as its server. Unknown `extra` fields of the local copy are kept.
 pub fn merge_replicated_approval(
     existing: Option<&ApprovalItem>,
     incoming: &ApprovalItem,
@@ -1631,7 +1635,7 @@ pub fn merge_replicated_approval(
         }
         incoming.version >= cur.version
     } else if let Some(owner) = incoming.routing_owner() {
-        if !from_owner(owner) || !cur.same_identity(incoming) {
+        if !from_owner(owner) || !cur.adoptable_by(incoming, owner) {
             return None;
         }
         incoming.version >= cur.version
