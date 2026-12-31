@@ -227,3 +227,11 @@ This log records every user-approved architectural or ownership change governed 
 - **Previous design**: Turn tracking was owner-local; replicated `Running` also described live shells.
 - **Reason**: Distinguish active requests from idle processes without polling or client-side inference, preserving owner authority and rolling compatibility (AGENTS.md §§1–2).
 - **Approver**: `@majian4work` (user)
+
+## 2026-12-31 — Non-interrupting Team Replies and Reliable Delivery
+
+- **Decision**: Separate CLI `team post` and MCP member reports from explicit task dispatch. Reports never type, paste, submit, or interrupt a PTY, even when addressed, replayed, or delivered to older peers. Explicit task dispatch retains its approval and hop controls. Route by an explicit recipient or verified reply correlation to the originating pane, never by guessing a lead or selecting the most recent sender. Unaddressed chat stays in the team history.
+- **Delivery**: The recipient's `tmated` owns durable pending reports, deduplicated by stable message and recipient IDs, not timestamps. Wake active waiters by event and notify working agents via supported hook context. Without a safe wake interface, show unread state in Desktop and deliver at the next supported interaction; never simulate input after a timeout. Only explicit decision requests use the existing Needs You flow. Preserve the user's draft, caret and IME composition; no automatic focus changes. Use additive, rolling-compatible L1/L3 and storage changes only, with no unsafe fallback.
+- **Previous design**: Team mentions created PTY dispatches even for member reports; ordinary posts stayed in chat without notifying the originating agent. See `AGENTS.md` §§1–2 and the non-PTY return principle in `docs/design/todo/DELEGATION_TREE.md`.
+- **Reason**: Prevent reports from merging with or submitting unfinished input while keeping remote replies discoverable across disconnects, retries and daemon restarts.
+- **Approver**: `@majian4work` (user)
