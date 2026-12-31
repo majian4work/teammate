@@ -1539,9 +1539,7 @@ impl TmateApp {
                     DeferredLive::RestartFromZero | DeferredLive::ResumeFromZero
                 ) {
                     self.dirty_output_panes.insert(chunk.pane_id.clone());
-                    if !gap_panes.contains(&chunk.pane_id) {
-                        gap_panes.push(chunk.pane_id.clone());
-                    }
+                    gap_panes.push(chunk.pane_id.clone());
                 }
                 continue;
             }
@@ -1630,6 +1628,9 @@ impl TmateApp {
             }
         }
 
+        // One catch-up request per pane, however many of the batch's frames asked for it.
+        let mut seen = std::collections::HashSet::new();
+        gap_panes.retain(|pid| seen.insert(pid.clone()));
         for pid in gap_panes {
             self.request_pane_catchup(pid, cx);
         }

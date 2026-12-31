@@ -132,6 +132,10 @@ struct PaneCatchup {
     from_zero: bool,
     /// The read from 0 ran out of retries; the next frame or show starts a new round.
     exhausted: bool,
+    /// Another restart frame arrived while a read from 0 was in flight: its reply may be the
+    /// old runner's screen (a replacement can report the same end), so the next round reads
+    /// from 0 again instead of from the reply's end.
+    rerun_from_zero: bool,
     failures: u32,
     retry_seq: Option<u64>,
 }
@@ -185,7 +189,7 @@ impl CatchupTracker {
     /// old stream's offset, so its reply could be appended to the wrong screen or come back empty
     /// at an equal offset) and asks for a read from 0; the frame itself never proves the restart.
     /// While a read from 0 is already owed, a repeated restart frame never voids it: an in-flight
-    /// read from 0 just runs once more afterwards, a pending retry timer keeps its backoff, and
+    /// read from 0 runs once more from 0 afterwards, a pending retry timer keeps its backoff, and
     /// only an exhausted round is resumed.
     pub(crate) fn defer_live(
         &mut self,
@@ -201,7 +205,7 @@ impl CatchupTracker {
                 && p.from_zero
             {
                 if p.in_flight {
-                    p.needs_rerun = true;
+                    p.rerun_from_zero = true;
                     return DeferredLive::Ignore;
                 }
                 return if p.exhausted {
@@ -273,13 +277,18 @@ impl CatchupTracker {
         }
         p.in_flight = false;
         let rerun = std::mem::take(&mut p.needs_rerun);
+        let rerun_from_zero = std::mem::take(&mut p.rerun_from_zero);
         if ok {
             p.failures = 0;
-            p.from_zero = false;
-            return CatchupReply::Apply { rerun };
+            p.from_zero = rerun_from_zero;
+            return CatchupReply::Apply {
+                rerun: rerun || rerun_from_zero,
+            };
         }
-        // A trigger that arrived while this read was in flight is newer than the failed round:
-        // it gets a fresh bounded budget instead of being swallowed by an exhausted one.
+        // New output that arrived while this read was in flight is newer than the failed round:
+        // it gets a fresh bounded budget instead of being swallowed by an exhausted one. A
+        // repeated restart frame does not (the failed read was already from 0), so a runner
+        // that keeps announcing while unreadable still runs out of retries.
         p.failures = if rerun { 1 } else { p.failures + 1 };
         let Some(delay) = catchup_retry_delay(p.failures) else {
             p.failures = 0;
@@ -720,8 +729,14 @@ mod tests {
                 DeferredLive::Ignore,
                 "{restart:?}"
             );
-            // The original ticket still lands and reads once more afterwards.
+            // The original ticket still lands and reads once more afterwards, from 0 again.
             assert_eq!(ok(&mut t, &read), CatchupReply::Apply { rerun: true });
+            assert!(t.defers_live("p"));
+            let again = t.begin("p").unwrap();
+            assert!(again.replaces_buffer());
+            assert_eq!(again.read_offset(buffer_end), 0);
+            assert_eq!(ok(&mut t, &again), CatchupReply::Apply { rerun: false });
+            assert!(!t.defers_live("p"));
 
             let mut t = CatchupTracker::default();
             t.restart_from_zero("p");
@@ -757,5 +772,60 @@ mod tests {
                 DeferredLive::ResumeFromZero
             );
         }
+    }
+
+    /// Review probe: runner A is read from 0 (reply end 100) while replacement B announces the
+    /// same end 100 behind our old screen (500), before its `runner_id` reaches us. The next
+    /// round must read from 0 again; reading from the reply's end (100) would return nothing
+    /// and keep A's screen.
+    #[test]
+    fn restart_during_a_read_from_zero_reads_from_zero_again_even_at_an_equal_end() {
+        let mut t = CatchupTracker::default();
+        let old_end = 500;
+        assert_eq!(
+            t.defer_live("p", old_end, &chunk(100, b"")),
+            DeferredLive::RestartFromZero
+        );
+        let a = t.begin("p").unwrap();
+        assert_eq!(a.read_offset(old_end), 0);
+        assert_eq!(
+            t.defer_live("p", old_end, &chunk(100, b"")),
+            DeferredLive::Ignore
+        );
+        assert_eq!(ok(&mut t, &a), CatchupReply::Apply { rerun: true });
+        let b = t.begin("p").unwrap();
+        assert_eq!(b.read_offset(100), 0, "not from A's end");
+        assert!(b.replaces_buffer());
+    }
+
+    /// Repeated restart frames during failing reads from 0 never refill the retry budget.
+    #[test]
+    fn repeated_restart_frames_do_not_reset_the_failure_count() {
+        let mut t = CatchupTracker::default();
+        t.restart_from_zero("p");
+        let mut retries = 0;
+        loop {
+            let r = t.begin("p").unwrap();
+            assert_eq!(
+                t.defer_live("p", 500, &chunk(10, b"")),
+                DeferredLive::Ignore
+            );
+            match t.finish(&r, false) {
+                CatchupReply::Failed {
+                    retry: Some((_, timer)),
+                } => {
+                    retries += 1;
+                    assert!(t.retry_due(&timer));
+                }
+                CatchupReply::Failed { retry: None } => break,
+                other => panic!("{other:?}"),
+            }
+            assert!(retries <= 5, "the budget kept refilling");
+        }
+        assert_eq!(retries, 5);
+        assert_eq!(
+            t.defer_live("p", 500, &chunk(10, b"")),
+            DeferredLive::ResumeFromZero
+        );
     }
 }
