@@ -1533,6 +1533,27 @@ pub struct ApprovalItem {
     pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
+/// `ApprovalItem::kind` of an Agent's decision request (`tmate team post --decision`).
+pub const APPROVAL_KIND_TEAM_DECISION: &str = "team_decision";
+/// `ApprovalItem::kind` of a cross-hop Team chain dispatch gate.
+pub const APPROVAL_KIND_TEAM_CHAIN: &str = "team_chain";
+
+impl ApprovalItem {
+    /// An Agent's Needs You question: handled only inside the asking pane, never in the global
+    /// notification bell, counter, history, or banner.
+    pub fn is_agent_needs_you(&self) -> bool {
+        self.kind == APPROVAL_KIND_TEAM_DECISION
+    }
+
+    /// A live interactive card whose waiter lives only on its owner `tmated` (`server_id` is the
+    /// owner's node ID): it is decided and replicated exclusively by that owner. Bot cards keep
+    /// their local CAS.
+    pub fn is_owner_routed(&self) -> bool {
+        self.bot_run_id.is_none()
+            && (self.kind == APPROVAL_KIND_TEAM_DECISION || self.kind == APPROVAL_KIND_TEAM_CHAIN)
+    }
+}
+
 impl Default for ApprovalItem {
     fn default() -> Self {
         Self {

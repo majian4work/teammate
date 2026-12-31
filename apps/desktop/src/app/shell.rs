@@ -96,8 +96,10 @@ impl TmateApp {
         let settings_active = self.active_view == ActiveView::Settings;
         // Self-Improve panes never appear in the Workspaces sidebar, so their approvals and
         // unread completions surface on this existing entry instead (one marker, no count).
-        let evolve_attention =
-            crate::views::agent_activity::workspace_attention(&self.self_evolve_attention_inputs());
+        let evolve_attention = crate::views::agent_activity::workspace_attention(
+            &self.self_evolve_attention_inputs(),
+            &self.needs_you_pane_ids(),
+        );
         let evolve_marker = evolve_attention.map(|(kind, _)| {
             use crate::views::agent_activity::AttentionKind;
             let dot = div()

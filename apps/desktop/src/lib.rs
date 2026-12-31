@@ -1318,8 +1318,8 @@ pub struct TmateApp {
     pub(crate) status_notice_last: Option<String>,
     pub(crate) status_notice_shown_at: Option<std::time::Instant>,
     pub(crate) last_recorded_banner: Option<String>,
-    /// In-pane Agent Needs You cards the user expanded to read the full question (approval IDs).
-    pub(crate) expanded_pane_approvals: std::collections::HashSet<String>,
+    /// In-pane Agent Needs You card state (expanded / in-flight / local errors / decided floor).
+    pub(crate) pane_needs_you: views::pane_needs_you::PaneNeedsYouState,
     pub(crate) node_update_status: BTreeMap<String, NodeUpdateUiStatus>,
     pub(crate) bootstrap_progress: BTreeMap<String, BootstrapProgressUi>,
     pub(crate) update_check: Option<tmate_protocol::UpdateCheckReport>,
@@ -2199,7 +2199,7 @@ impl TmateApp {
             status_notice_last: None,
             status_notice_shown_at: None,
             last_recorded_banner: None,
-            expanded_pane_approvals: Default::default(),
+            pane_needs_you: Default::default(),
             node_update_status: BTreeMap::new(),
             bootstrap_progress: BTreeMap::new(),
             update_check: None,

@@ -103,6 +103,25 @@ pub enum StorageError {
     NotFound(String),
     #[error("incompatible database schema: {0}")]
     IncompatibleSchema(String),
+    #[error("approval {id} was already {}", if *approved { "approved" } else { "rejected" })]
+    ApprovalDecided { id: String, approved: bool },
+}
+
+/// Outcome of [`Store::resolve_approval_and_record`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ApprovalResolution {
+    /// This call decided the card (a replication event was appended).
+    Resolved(ApprovalItem),
+    /// The same decision already won earlier (e.g. a retry after a lost reply); nothing changed.
+    AlreadyApplied(ApprovalItem),
+}
+
+impl ApprovalResolution {
+    pub fn item(&self) -> &ApprovalItem {
+        match self {
+            Self::Resolved(item) | Self::AlreadyApplied(item) => item,
+        }
+    }
 }
 
 type RecentAllocsMap = std::collections::HashMap<String, Vec<(u32, std::time::Instant)>>;
@@ -1560,6 +1579,36 @@ impl Store {
     // --- Approvals (Optimistic Concurrency Control) ---
     pub fn upsert_approval(&self, item: &ApprovalItem) -> Result<(), StorageError> {
         let conn = self.conn.lock().expect("store mutex poisoned");
+        Self::write_approval_locked(&conn, item)?;
+        Ok(())
+    }
+
+    pub fn get_approval(&self, id: &str) -> Result<Option<ApprovalItem>, StorageError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        Self::get_approval_locked(&conn, id)
+    }
+
+    fn get_approval_locked(
+        conn: &Connection,
+        id: &str,
+    ) -> Result<Option<ApprovalItem>, StorageError> {
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT payload_json FROM approvals WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(match raw {
+            Some(s) => Some(serde_json::from_str(&s)?),
+            None => None,
+        })
+    }
+
+    fn write_approval_locked(
+        conn: &Connection,
+        item: &ApprovalItem,
+    ) -> Result<String, StorageError> {
         let json = serde_json::to_string(item)?;
         let status = serde_json::to_string(&item.status)?;
         conn.execute(
@@ -1572,27 +1621,82 @@ impl Store {
                 item.created_at.to_rfc3339()
             ],
         )?;
+        Ok(json)
+    }
+
+    /// Create a new approval card and its replication event in one transaction.
+    pub fn insert_approval_and_record(
+        &self,
+        origin_node_id: &str,
+        item: &ApprovalItem,
+    ) -> Result<(), StorageError> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction()?;
+        if Self::get_approval_locked(&tx, &item.id)?.is_some() {
+            return Err(StorageError::VersionConflict {
+                entity: format!("approval:{}", item.id),
+                expected: 0,
+                actual: item.version,
+            });
+        }
+        let json = Self::write_approval_locked(&tx, item)?;
+        Self::append_local_causal_event_locked(&tx, origin_node_id, "approval", &item.id, &json)?;
+        tx.commit()?;
         Ok(())
     }
 
-    pub fn resolve_approval_cas(
+    /// Store a replicated approval only when it is strictly newer than the local copy and
+    /// `accept(existing)` allows it; the comparison and the write are atomic.
+    pub fn upsert_approval_if_newer(
         &self,
+        item: &ApprovalItem,
+        accept: impl FnOnce(Option<&ApprovalItem>) -> bool,
+    ) -> Result<bool, StorageError> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction()?;
+        let existing = Self::get_approval_locked(&tx, &item.id)?;
+        if existing
+            .as_ref()
+            .is_some_and(|cur| item.version <= cur.version)
+            || !accept(existing.as_ref())
+        {
+            return Ok(false);
+        }
+        Self::write_approval_locked(&tx, item)?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Optimistic CAS on a **Pending** card, committed together with its replication event.
+    /// A retry of the exact decision that already won (same `expected_version`, same verdict)
+    /// returns [`ApprovalResolution::AlreadyApplied`] instead of a conflict, so a lost reply
+    /// never turns into a false failure; any other non-pending card reports its real decision.
+    pub fn resolve_approval_and_record(
+        &self,
+        origin_node_id: &str,
         id: &str,
         approved: bool,
         expected_version: u64,
-    ) -> Result<ApprovalItem, StorageError> {
-        let conn = self.conn.lock().expect("store mutex poisoned");
-        let raw: Option<String> = conn
-            .query_row(
-                "SELECT payload_json FROM approvals WHERE id = ?1",
-                params![id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        let mut item: ApprovalItem = match raw {
-            Some(s) => serde_json::from_str(&s)?,
-            None => return Err(StorageError::NotFound(format!("approval {id}"))),
+    ) -> Result<ApprovalResolution, StorageError> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction()?;
+        let Some(mut item) = Self::get_approval_locked(&tx, id)? else {
+            return Err(StorageError::NotFound(format!("approval {id}")));
         };
+        let verdict = if approved {
+            ApprovalStatus::Approved
+        } else {
+            ApprovalStatus::Rejected
+        };
+        if item.status != ApprovalStatus::Pending {
+            if item.status == verdict && item.version == expected_version + 1 {
+                return Ok(ApprovalResolution::AlreadyApplied(item));
+            }
+            return Err(StorageError::ApprovalDecided {
+                id: id.to_string(),
+                approved: item.status == ApprovalStatus::Approved,
+            });
+        }
         if item.version != expected_version {
             return Err(StorageError::VersionConflict {
                 entity: format!("approval:{id}"),
@@ -1600,19 +1704,36 @@ impl Store {
                 actual: item.version,
             });
         }
-        item.status = if approved {
-            ApprovalStatus::Approved
-        } else {
-            ApprovalStatus::Rejected
-        };
+        item.status = verdict;
         item.version += 1;
-        let json = serde_json::to_string(&item)?;
-        let status = serde_json::to_string(&item.status)?;
-        conn.execute(
-            "UPDATE approvals SET status = ?1, version = ?2, payload_json = ?3 WHERE id = ?4",
-            params![status, item.version as i64, json, id],
-        )?;
-        Ok(item)
+        let json = Self::write_approval_locked(&tx, &item)?;
+        Self::append_local_causal_event_locked(&tx, origin_node_id, "approval", id, &json)?;
+        tx.commit()?;
+        Ok(ApprovalResolution::Resolved(item))
+    }
+
+    /// Expire a card that is still **Pending** (rejected, version bumped) together with its
+    /// replication event. `Ok(Err(card))` means a decision already won the race; the caller
+    /// must honor that real decision instead of reporting a timeout.
+    pub fn expire_pending_approval_and_record(
+        &self,
+        origin_node_id: &str,
+        id: &str,
+    ) -> Result<Result<ApprovalItem, ApprovalItem>, StorageError> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction()?;
+        let Some(mut item) = Self::get_approval_locked(&tx, id)? else {
+            return Err(StorageError::NotFound(format!("approval {id}")));
+        };
+        if item.status != ApprovalStatus::Pending {
+            return Ok(Err(item));
+        }
+        item.status = ApprovalStatus::Rejected;
+        item.version += 1;
+        let json = Self::write_approval_locked(&tx, &item)?;
+        Self::append_local_causal_event_locked(&tx, origin_node_id, "approval", id, &json)?;
+        tx.commit()?;
+        Ok(Ok(item))
     }
 
     pub fn list_approvals(&self) -> Result<Vec<ApprovalItem>, StorageError> {
@@ -2584,14 +2705,70 @@ mod tests {
             summary: "Sign git push".into(),
             ..Default::default()
         };
-        store.upsert_approval(&item).unwrap();
+        store.insert_approval_and_record("node-a", &item).unwrap();
 
-        let first = store.resolve_approval_cas(&item.id, true, 1).unwrap();
-        assert_eq!(first.status, ApprovalStatus::Approved);
-        assert_eq!(first.version, 2);
+        let first = store
+            .resolve_approval_and_record("node-a", &item.id, true, 1)
+            .unwrap();
+        assert!(matches!(first, ApprovalResolution::Resolved(_)));
+        assert_eq!(first.item().status, ApprovalStatus::Approved);
+        assert_eq!(first.item().version, 2);
 
-        let err = store.resolve_approval_cas(&item.id, false, 1).unwrap_err();
-        assert!(matches!(err, StorageError::VersionConflict { .. }));
+        // The opposite verdict on the same version loses and learns the real decision.
+        let err = store
+            .resolve_approval_and_record("node-a", &item.id, false, 1)
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            StorageError::ApprovalDecided { approved: true, .. }
+        ));
+        // A retry of the winning decision (lost reply) is idempotent and appends nothing.
+        let events_before = store
+            .list_causal_events_of_type_after("approval", 0)
+            .unwrap()
+            .len();
+        let retry = store
+            .resolve_approval_and_record("node-a", &item.id, true, 1)
+            .unwrap();
+        assert!(matches!(retry, ApprovalResolution::AlreadyApplied(_)));
+        assert_eq!(
+            store
+                .list_causal_events_of_type_after("approval", 0)
+                .unwrap()
+                .len(),
+            events_before
+        );
+        // A decided card is never re-decided, even with its current version.
+        assert!(matches!(
+            store.resolve_approval_and_record("node-a", &item.id, false, 2),
+            Err(StorageError::ApprovalDecided { .. })
+        ));
+    }
+
+    #[test]
+    fn approval_upsert_if_newer_is_strict_and_honors_accept() {
+        let store = Store::open_in_memory().unwrap();
+        let mut item = ApprovalItem {
+            id: "apr-x".into(),
+            server_id: "node-a".into(),
+            kind: "team_decision".into(),
+            ..Default::default()
+        };
+        assert!(store.upsert_approval_if_newer(&item, |_| true).unwrap());
+        // Same version never overwrites (an N-1 relay cannot clobber the owner's copy).
+        item.status = ApprovalStatus::Approved;
+        assert!(!store.upsert_approval_if_newer(&item, |_| true).unwrap());
+        item.version = 2;
+        assert!(!store.upsert_approval_if_newer(&item, |_| false).unwrap());
+        assert!(
+            store
+                .upsert_approval_if_newer(&item, |cur| cur.is_some_and(|c| c.version == 1))
+                .unwrap()
+        );
+        assert_eq!(
+            store.get_approval("apr-x").unwrap().unwrap().status,
+            ApprovalStatus::Approved
+        );
     }
 
     #[test]

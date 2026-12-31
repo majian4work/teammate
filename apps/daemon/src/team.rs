@@ -637,8 +637,9 @@ impl TmatedEngine {
             tokio::spawn(async move {
                 let decision = engine
                     .request_interactive_approval(
+                        new_id("apr"),
                         &engine.node_id,
-                        "team_chain",
+                        tmate_domain::APPROVAL_KIND_TEAM_CHAIN,
                         summary,
                         None,
                         Duration::from_secs(300),

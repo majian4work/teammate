@@ -2969,15 +2969,17 @@ impl MeshSyncEngine {
                     }
                     "approval" => {
                         if let Ok(apr) = serde_json::from_str::<ApprovalItem>(&ev.payload_json) {
-                            let current_ver = self
-                                .store
-                                .list_approvals()
-                                .ok()
-                                .and_then(|list| list.into_iter().find(|a| a.id == apr.id))
-                                .map(|a| a.version)
-                                .unwrap_or(0);
-                            if apr.version >= current_ver {
-                                let _ = self.store.upsert_approval(&apr);
+                            // An owner-routed card is decided only by its owner: a non-owner's
+                            // (e.g. an N-1 peer's local fallback) copy never overwrites it, and
+                            // its owner can never be reassigned by a replicated update.
+                            let from_owner = !apr.is_owner_routed()
+                                || self.is_origin_owner(&ev.origin_node_id, &apr.server_id);
+                            if from_owner {
+                                let _ = self.store.upsert_approval_if_newer(&apr, |cur| {
+                                    cur.is_none_or(|c| {
+                                        !c.is_owner_routed() || c.server_id == apr.server_id
+                                    })
+                                });
                             }
                         }
                     }
@@ -4658,6 +4660,74 @@ mod tests {
         assert!(store.get_workspace("ws-peer-a").unwrap().is_none());
         assert!(store.get_pane("pane-peer-a").unwrap().is_none());
         assert!(store.get_pane("pane-standalone").unwrap().is_none());
+    }
+
+    #[test]
+    fn owner_routed_approval_merges_only_strictly_newer_owner_updates() {
+        use tmate_domain::ApprovalStatus;
+        let store = Store::open_in_memory().unwrap();
+        let id = NodeIdentity::generate_ephemeral().unwrap();
+        let engine =
+            MeshSyncEngine::new(id, "local".into(), "0.4.0".into(), store.clone()).unwrap();
+        let owner = "node-peer-a";
+        let other = "node-peer-b";
+        let card = |server_id: &str, status, version| ApprovalItem {
+            id: "apr-tmsg-q1".into(),
+            server_id: server_id.into(),
+            kind: tmate_domain::APPROVAL_KIND_TEAM_DECISION.into(),
+            pane_id: Some("pane-asker".into()),
+            status,
+            version,
+            ..Default::default()
+        };
+        let ev = |origin: &str, seq: u64, item: &ApprovalItem| CausalEvent {
+            origin_node_id: origin.into(),
+            origin_seq: seq,
+            hlc: tmate_domain::HlcTimestamp::now(origin),
+            entity_type: "approval".into(),
+            entity_id: item.id.clone(),
+            payload_json: serde_json::to_string(item).unwrap(),
+            extra: Default::default(),
+        };
+        let status = || store.get_approval("apr-tmsg-q1").unwrap().map(|a| a.status);
+
+        engine
+            .apply_causal_batch(&[ev(owner, 1, &card(owner, ApprovalStatus::Pending, 1))])
+            .unwrap();
+        assert_eq!(status(), Some(ApprovalStatus::Pending));
+        // An N-1 non-owner's local fallback decision (even claiming itself as owner) is ignored.
+        engine
+            .apply_causal_batch(&[
+                ev(other, 1, &card(owner, ApprovalStatus::Approved, 2)),
+                ev(other, 2, &card(other, ApprovalStatus::Approved, 3)),
+            ])
+            .unwrap();
+        assert_eq!(status(), Some(ApprovalStatus::Pending));
+        // The owner's decision wins; a stale same-version replay never flips it back.
+        engine
+            .apply_causal_batch(&[ev(owner, 2, &card(owner, ApprovalStatus::Rejected, 2))])
+            .unwrap();
+        assert_eq!(status(), Some(ApprovalStatus::Rejected));
+        engine
+            .apply_causal_batch(&[ev(owner, 3, &card(owner, ApprovalStatus::Approved, 2))])
+            .unwrap();
+        assert_eq!(status(), Some(ApprovalStatus::Rejected));
+        // A card the local node owns is never decided by a remote origin.
+        let mine = ApprovalItem {
+            id: "apr-tmsg-q2".into(),
+            ..card(&engine.local_node_id, ApprovalStatus::Pending, 1)
+        };
+        store.upsert_approval(&mine).unwrap();
+        let forged = ApprovalItem {
+            status: ApprovalStatus::Approved,
+            version: 2,
+            ..mine.clone()
+        };
+        engine.apply_causal_batch(&[ev(owner, 4, &forged)]).unwrap();
+        assert_eq!(
+            store.get_approval("apr-tmsg-q2").unwrap().unwrap().status,
+            ApprovalStatus::Pending
+        );
     }
 
     #[test]

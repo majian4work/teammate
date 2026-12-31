@@ -46,8 +46,11 @@ impl TmatedEngine {
         }
     }
 
-    /// Resolve an approval on its owner `tmated`: only the owner holds the live waiter, so a
-    /// remote-owned card is forwarded there; an unreachable owner falls back to a local resolve.
+    /// Resolve an approval. An owner-routed card (Team decision / chain gate) is decided only
+    /// by its owner `tmated`, which holds the live waiter: a remote-owned card is forwarded there
+    /// and an offline or unroutable owner is refused, never decided locally. A forwarded request
+    /// may not be relayed again, and a non-owner that receives one refuses it. Bot cards keep
+    /// their local CAS.
     pub(crate) async fn handle_resolve_approval_routed(
         &self,
         approval_id: String,
@@ -55,48 +58,71 @@ impl TmatedEngine {
         expected_version: u64,
         is_forwarded: bool,
     ) -> ClientResponse {
-        let owner = (!is_forwarded)
-            .then(|| self.store.list_approvals().ok())
-            .flatten()
-            .and_then(|list| list.into_iter().find(|a| a.id == approval_id))
-            .map(|a| a.server_id)
-            .filter(|sid| !self.is_local_server_id(sid));
-        if let Some(peer_addr) = owner.as_deref().and_then(|sid| self.peer_mesh_addr(sid)) {
-            let resp = self
-                .forward_request_to_peer(
-                    &peer_addr,
-                    tmate_protocol::ClientRequest::ResolveApproval {
-                        approval_id: approval_id.clone(),
-                        approved,
-                        expected_version,
-                    },
-                )
-                .await;
-            if let ClientResponse::Approval(item) = &resp {
-                self.apply_resolved_remote_approval(item, approved);
-            }
-            return resp;
+        let card = match self.store.get_approval(&approval_id) {
+            Ok(card) => card,
+            Err(e) => return err_resp("storage", e),
+        };
+        let remote_owner = card
+            .filter(|c| c.is_owner_routed() && !self.is_local_server_id(&c.server_id))
+            .map(|c| c.server_id);
+        let Some(owner) = remote_owner else {
+            return self.handle_resolve_approval(approval_id, approved, expected_version);
+        };
+        if is_forwarded {
+            return ClientResponse::Error {
+                code: "not_owner".into(),
+                message: format!("approval {approval_id} is owned by another server"),
+            };
         }
-        self.handle_resolve_approval(approval_id, approved, expected_version)
+        let Some(peer_addr) = self.peer_mesh_addr(&owner) else {
+            return ClientResponse::Error {
+                code: "owner_offline".into(),
+                message: format!("the server that owns approval {approval_id} is offline"),
+            };
+        };
+        let resp = self
+            .forward_request_to_peer(
+                &peer_addr,
+                tmate_protocol::ClientRequest::ResolveApproval {
+                    approval_id,
+                    approved,
+                    expected_version,
+                },
+            )
+            .await;
+        if let ClientResponse::Approval(item) = &resp {
+            self.apply_resolved_remote_approval(item, &owner);
+        }
+        resp
     }
 
-    /// Mirror the owner's resolved card locally right away instead of waiting for Mesh sync.
-    fn apply_resolved_remote_approval(&self, item: &tmate_domain::ApprovalItem, approved: bool) {
-        let current = self
-            .store
-            .list_approvals()
-            .ok()
-            .and_then(|list| list.into_iter().find(|a| a.id == item.id))
-            .map(|a| a.version)
-            .unwrap_or(0);
-        if item.version >= current && self.store.upsert_approval(item).is_ok() {
-            self.emit_event(
-                "approval.resolved",
-                &item.id,
-                format!("Approval {} resolved", item.id),
-                serde_json::json!({ "approved": approved }),
-            );
+    /// Mirror the owner's resolved card locally right away instead of waiting for Mesh sync,
+    /// only when it is strictly newer and still belongs to the same owner.
+    fn apply_resolved_remote_approval(&self, item: &tmate_domain::ApprovalItem, owner: &str) {
+        if item.server_id != owner {
+            return;
         }
+        let applied = self
+            .store
+            .upsert_approval_if_newer(item, |cur| cur.is_none_or(|c| c.server_id == owner))
+            .unwrap_or(false);
+        if applied {
+            self.emit_approval_resolved(item, false);
+        }
+    }
+
+    fn emit_approval_resolved(&self, item: &tmate_domain::ApprovalItem, expired: bool) {
+        let approved = item.status == ApprovalStatus::Approved;
+        self.emit_event(
+            "approval.resolved",
+            &item.id,
+            if expired {
+                format!("Approval {} expired", item.id)
+            } else {
+                format!("Approval {} resolved", item.id)
+            },
+            serde_json::json!({ "approved": approved, "expired": expired, "kind": item.kind }),
+        );
     }
 
     pub(crate) fn handle_resolve_approval(
@@ -105,57 +131,54 @@ impl TmatedEngine {
         approved: bool,
         expected_version: u64,
     ) -> ClientResponse {
-        match self
-            .store
-            .resolve_approval_cas(&approval_id, approved, expected_version)
-        {
-            Ok(item) => {
-                if let Some(run_id) = item.bot_run_id.as_deref()
-                    && let Ok(Some(mut run)) = self.store.get_bot_run(run_id)
-                {
-                    run.status = if approved {
-                        BotRunStatus::Succeeded
-                    } else {
-                        BotRunStatus::Failed
-                    };
-                    run.summary = format!(
-                        "{} — {} by user",
-                        run.summary,
-                        if approved { "Approved" } else { "Rejected" }
-                    );
-                    run.finished_at = Some(Utc::now());
-                    let _ = self.store.update_bot_run(&run);
-                }
-                let _ = self.store.append_local_causal_event(
-                    &self.node_id,
-                    "approval",
-                    &item.id,
-                    &serde_json::to_string(&item).unwrap_or_default(),
-                );
-                if let Some(tx) = self
-                    .pending_approval_waiters
-                    .lock()
-                    .expect("pending_approval_waiters lock")
-                    .remove(&approval_id)
-                {
-                    let _ = tx.send(approved);
-                }
-                self.record_audit(
-                    "client",
-                    "approval.resolve",
-                    &approval_id,
-                    if approved { "approved" } else { "rejected" },
-                );
-                self.emit_event(
-                    "approval.resolved",
-                    &approval_id,
-                    format!("Approval {approval_id} resolved"),
-                    serde_json::json!({ "approved": approved }),
-                );
-                ClientResponse::Approval(item)
+        let item = match self.store.resolve_approval_and_record(
+            &self.node_id,
+            &approval_id,
+            approved,
+            expected_version,
+        ) {
+            Ok(tmate_storage::ApprovalResolution::Resolved(item)) => item,
+            // The same decision already won (e.g. a retry after a lost reply): report it as is.
+            Ok(tmate_storage::ApprovalResolution::AlreadyApplied(item)) => {
+                return ClientResponse::Approval(item);
             }
-            Err(e) => err_resp("conflict", e),
+            Err(e @ tmate_storage::StorageError::ApprovalDecided { .. }) => {
+                return err_resp("already_decided", e);
+            }
+            Err(e) => return err_resp("conflict", e),
+        };
+        if let Some(run_id) = item.bot_run_id.as_deref()
+            && let Ok(Some(mut run)) = self.store.get_bot_run(run_id)
+        {
+            run.status = if approved {
+                BotRunStatus::Succeeded
+            } else {
+                BotRunStatus::Failed
+            };
+            run.summary = format!(
+                "{} — {} by user",
+                run.summary,
+                if approved { "Approved" } else { "Rejected" }
+            );
+            run.finished_at = Some(Utc::now());
+            let _ = self.store.update_bot_run(&run);
         }
+        if let Some(tx) = self
+            .pending_approval_waiters
+            .lock()
+            .expect("pending_approval_waiters lock")
+            .remove(&approval_id)
+        {
+            let _ = tx.send(approved);
+        }
+        self.record_audit(
+            "client",
+            "approval.resolve",
+            &approval_id,
+            if approved { "approved" } else { "rejected" },
+        );
+        self.emit_approval_resolved(&item, false);
+        ClientResponse::Approval(item)
     }
 
     pub(crate) fn credential_catalog_view(
@@ -250,9 +273,11 @@ impl TmatedEngine {
 
     /// Create a live **Needs You** approval card and suspend until any user client resolves it
     /// via optimistic CAS `ResolveApproval` (or until `timeout` expires). `pane_id` binds the
-    /// card to the verified asking pane so clients surface it inside that pane only.
+    /// card to the verified asking pane so clients surface it inside that pane only. The waiter
+    /// is registered before the card becomes visible, so no early decision is ever missed.
     pub async fn request_interactive_approval(
         &self,
+        approval_id: String,
         server_id: &str,
         kind: &str,
         summary: String,
@@ -260,7 +285,7 @@ impl TmatedEngine {
         timeout: std::time::Duration,
     ) -> Result<bool, String> {
         let item = tmate_domain::ApprovalItem {
-            id: new_id("apr"),
+            id: approval_id.clone(),
             pane_id,
             bot_run_id: None,
             server_id: server_id.to_string(),
@@ -271,53 +296,78 @@ impl TmatedEngine {
             created_at: Utc::now(),
             extra: Default::default(),
         };
-        let approval_id = item.id.clone();
-        self.store
-            .upsert_approval(&item)
-            .map_err(|e| e.to_string())?;
-        let _ = self.store.append_local_causal_event(
-            &self.node_id,
-            "approval",
-            &item.id,
-            &serde_json::to_string(&item).unwrap_or_default(),
-        );
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        self.pending_approval_waiters
-            .lock()
-            .expect("pending_approval_waiters lock")
-            .insert(approval_id.clone(), tx);
+        let rx = self.register_approval_waiter(&approval_id);
+        if let Err(e) = self.store.insert_approval_and_record(&self.node_id, &item) {
+            self.pending_approval_waiters
+                .lock()
+                .expect("pending_approval_waiters lock")
+                .remove(&approval_id);
+            return Err(e.to_string());
+        }
         self.emit_event(
             "approval.created",
             &approval_id,
             summary,
-            serde_json::json!({ "kind": kind, "server_id": server_id }),
+            serde_json::json!({
+                "kind": kind,
+                "server_id": server_id,
+                "pane_id": item.pane_id,
+            }),
         );
+        self.await_approval_decision(&approval_id, rx, timeout)
+            .await
+    }
 
+    pub(crate) fn register_approval_waiter(
+        &self,
+        approval_id: &str,
+    ) -> tokio::sync::oneshot::Receiver<bool> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.pending_approval_waiters
+            .lock()
+            .expect("pending_approval_waiters lock")
+            .insert(approval_id.to_string(), tx);
+        rx
+    }
+
+    /// Wait for the user's decision on an existing card; on timeout expire it unless a decision
+    /// won the race, in which case that real decision is returned.
+    pub(crate) async fn await_approval_decision(
+        &self,
+        approval_id: &str,
+        rx: tokio::sync::oneshot::Receiver<bool>,
+        timeout: std::time::Duration,
+    ) -> Result<bool, String> {
         match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(approved)) => Ok(approved),
-            Ok(Err(_)) => Err("approval waiter canceled".to_string()),
+            Ok(Err(_)) => match self.store.get_approval(approval_id) {
+                Ok(Some(card)) if card.status != ApprovalStatus::Pending => {
+                    Ok(card.status == ApprovalStatus::Approved)
+                }
+                _ => Err("approval waiter canceled".to_string()),
+            },
             Err(_) => {
                 self.pending_approval_waiters
                     .lock()
                     .expect("pending_approval_waiters lock")
-                    .remove(&approval_id);
-                // Replicate and announce the expiry so no client keeps a stale pending card.
-                if let Ok(item) = self.store.resolve_approval_cas(&approval_id, false, 1) {
-                    let _ = self.store.append_local_causal_event(
-                        &self.node_id,
-                        "approval",
-                        &item.id,
-                        &serde_json::to_string(&item).unwrap_or_default(),
-                    );
-                    self.emit_event(
-                        "approval.resolved",
-                        &approval_id,
-                        format!("Approval {approval_id} expired"),
-                        serde_json::json!({ "approved": false, "expired": true }),
-                    );
-                }
+                    .remove(approval_id);
+                self.expire_approval(approval_id)
+            }
+        }
+    }
+
+    /// Expire a pending card (replicated and announced so no client keeps a stale card).
+    pub(crate) fn expire_approval(&self, approval_id: &str) -> Result<bool, String> {
+        match self
+            .store
+            .expire_pending_approval_and_record(&self.node_id, approval_id)
+        {
+            Ok(Ok(expired)) => {
+                self.emit_approval_resolved(&expired, true);
                 Err("approval request timed out".to_string())
             }
+            Ok(Err(decided)) => Ok(decided.status == ApprovalStatus::Approved),
+            Err(e) => Err(e.to_string()),
         }
     }
 
@@ -380,14 +430,11 @@ impl TmatedEngine {
             serde_json::json!({ "rule_id": rule.id, "status": run.status }),
         );
         if let Some(apr) = build_approval_for_bot_run(rule, run)
-            && self.store.upsert_approval(&apr).is_ok()
+            && self
+                .store
+                .insert_approval_and_record(&self.node_id, &apr)
+                .is_ok()
         {
-            let _ = self.store.append_local_causal_event(
-                &self.node_id,
-                "approval",
-                &apr.id,
-                &serde_json::to_string(&apr).unwrap_or_default(),
-            );
             self.emit_event(
                 "approval.created",
                 &apr.id,

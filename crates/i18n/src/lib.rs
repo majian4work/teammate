@@ -41,6 +41,9 @@ pub enum TextKey {
     PaneNeedsYouLabel,
     PaneNeedsYouExpand,
     PaneNeedsYouCollapse,
+    PaneNeedsYouOwnerOffline,
+    PaneNeedsYouAlreadyDecided,
+    PaneNeedsYouSubmitFailed,
     NavBots,
     NavServers,
     NavCredentials,
@@ -536,6 +539,18 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
         (Locale::ZhCn, TextKey::PaneNeedsYouExpand) => "展开完整问题",
         (Locale::En, TextKey::PaneNeedsYouCollapse) => "Collapse",
         (Locale::ZhCn, TextKey::PaneNeedsYouCollapse) => "收起",
+        (Locale::En, TextKey::PaneNeedsYouOwnerOffline) => {
+            "This pane's server is offline; decide after it reconnects."
+        }
+        (Locale::ZhCn, TextKey::PaneNeedsYouOwnerOffline) => {
+            "此窗格所在服务器离线，重新连接后再决定。"
+        }
+        (Locale::En, TextKey::PaneNeedsYouAlreadyDecided) => {
+            "This request was already decided elsewhere."
+        }
+        (Locale::ZhCn, TextKey::PaneNeedsYouAlreadyDecided) => "该请求已在别处决定。",
+        (Locale::En, TextKey::PaneNeedsYouSubmitFailed) => "Could not submit: {error}",
+        (Locale::ZhCn, TextKey::PaneNeedsYouSubmitFailed) => "提交失败：{error}",
         (Locale::En, TextKey::NavBots) => "Bots & Rules",
         (Locale::ZhCn, TextKey::NavBots) => "自动化 Bot",
 

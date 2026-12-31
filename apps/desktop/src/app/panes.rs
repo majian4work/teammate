@@ -328,6 +328,7 @@ impl TmateApp {
     }
 
     pub(crate) fn sync_tabs_with_snapshot(&mut self, snap: &WorkbenchSnapshot) {
+        self.pane_needs_you.prune(&snap.approvals);
         // Incompatible / Foreign servers are surfaced inline on their server cards
         // rather than auto-opening a modal dialog over the current view.
         self.open_terminal_tabs.retain(|id| {
@@ -1314,6 +1315,9 @@ impl TmateApp {
                                 if matches!(
                                     ev.event_type.as_str(),
                                     "pr.auto_linked" | "mesh.peer_joined" | "workspace.handed_off"
+                                ) || crate::views::pane_needs_you::approval_event_wants_banner(
+                                    &ev.event_type,
+                                    &ev.payload,
                                 ) {
                                     latest_banner = Some(ev.summary);
                                 }

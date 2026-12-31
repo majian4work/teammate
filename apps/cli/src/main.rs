@@ -253,8 +253,9 @@ enum TeamCmd {
         /// chain approval apply).
         #[arg(long, default_value_t = false, conflicts_with = "decision")]
         dispatch: bool,
-        /// Ask the user for a decision via Needs You; the answer comes back to this pane as a
-        /// report. Never dispatches to any terminal.
+        /// Ask the user for a decision on a Needs You card shown inside this agent's own pane
+        /// (must run inside a Team member pane); the answer comes back to this pane as a report.
+        /// Never dispatches to any terminal.
         #[arg(long, default_value_t = false)]
         decision: bool,
         /// Team message ID (`tmsg-...`) this report answers.
@@ -1933,7 +1934,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                     println!("{}", serde_json::to_string_pretty(&msg)?);
                 } else if msg.intent == Some(tmate_domain::TeamPostIntent::Decision) {
                     println!(
-                        "Posted decision request {} (waiting in Needs You; the answer returns to this pane as a report)",
+                        "Posted decision request {} (waiting on a Needs You card inside this pane; the answer returns here as a report)",
                         msg.id
                     );
                 } else if msg.is_report() && msg.report_recipients.is_empty() {

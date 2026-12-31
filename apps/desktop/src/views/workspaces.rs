@@ -268,6 +268,7 @@ impl TmateApp {
 
     pub(crate) fn render_panes_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let loc = self.locale;
+        let needs_you = self.needs_you_pane_ids();
 
         // 1. Left Session Sidebar — shows active sessions aligned with the top terminal tabs.
         let active_panes: Vec<(usize, &tmate_domain::PaneRecord)> = self
@@ -583,8 +584,10 @@ impl TmateApp {
                         .map(|(_, s)| (*s, self.pane_owner_online(s)))
                         .collect();
                     // Clickable hint: approval outranks unread, counted within this workspace.
-                    let ws_attention =
-                        crate::views::agent_activity::workspace_attention(&ws_panes_online);
+                    let ws_attention = crate::views::agent_activity::workspace_attention(
+                        &ws_panes_online,
+                        &needs_you,
+                    );
                     let has_approval = matches!(
                         ws_attention,
                         Some((crate::views::agent_activity::AttentionKind::Approval, _))
@@ -1095,13 +1098,21 @@ impl TmateApp {
                         })
                         .map(|s| (s, this.pane_owner_online(s)))
                         .collect();
+                    let needs_you = this.needs_you_pane_ids();
                     if let Some(sid) = crate::views::agent_activity::next_workspace_attention_pane(
                         &panes,
+                        &needs_you,
                         this.selected_pane_id.as_deref(),
                     ) {
                         this.session_context_menu = None;
+                        // A terminal approval prompt is answered by typing, so it takes focus.
+                        // An in-pane Needs You card is answered by clicking it; leave keyboard
+                        // focus where it was so a jump never lands keystrokes in the agent's draft.
+                        let wants_terminal = !needs_you.contains(&sid);
                         this.select_pane(sid, cx);
-                        window.focus(&this.term_focus_handle, cx);
+                        if wants_terminal {
+                            window.focus(&this.term_focus_handle, cx);
+                        }
                     }
                 }),
             )

@@ -61,11 +61,13 @@ impl TmateApp {
     pub(crate) fn open_self_evolve_attention(&mut self, was_open: bool) {
         let target = {
             let panes = self.self_evolve_attention_inputs();
+            let needs_you = self.needs_you_pane_ids();
             let current = self.active_self_evolve_pane().map(|p| p.id.clone());
             let current_has_attention = current.as_deref().is_some_and(|cur| {
                 panes.iter().any(|(s, online)| {
                     s.id == cur
-                        && crate::views::agent_activity::pane_attention(s, *online).is_some()
+                        && crate::views::agent_activity::pane_attention(s, *online, &needs_you)
+                            .is_some()
                 })
             });
             if current_has_attention && !was_open {
@@ -73,6 +75,7 @@ impl TmateApp {
             } else {
                 crate::views::agent_activity::next_workspace_attention_pane(
                     &panes,
+                    &needs_you,
                     current.as_deref(),
                 )
             }
@@ -532,6 +535,9 @@ impl TmateApp {
         .detach();
     }
 
+    /// Submit a decision. An Agent's in-pane card is locked while in flight and reports
+    /// failures on the card itself; other approvals keep the banner. A snapshot fetched later
+    /// can never revive a card this client already decided (see `PaneNeedsYouState::decided`).
     pub(crate) fn resolve_approval_item(
         &mut self,
         id: String,
@@ -539,28 +545,52 @@ impl TmateApp {
         expected_version: u64,
         cx: &mut Context<Self>,
     ) {
+        let in_pane = self
+            .snapshot
+            .approvals
+            .iter()
+            .any(|a| a.id == id && a.is_agent_needs_you());
+        if in_pane && !self.pane_needs_you.in_flight.insert(id.clone()) {
+            return;
+        }
+        self.pane_needs_you.errors.remove(&id);
+        cx.notify();
         let client = Arc::clone(&self.client);
         let rt = Arc::clone(&self.runtime);
+        let req_id = id.clone();
         cx.spawn(async move |weak, cx| {
             let res = cx
                 .background_executor()
                 .spawn(async move {
                     rt.block_on(async move {
-                        client
-                            .resolve_approval(id, approved, expected_version)
-                            .await
-                            .map_err(|e| e.to_string())?;
-                        Ok::<_, String>(fetch_snapshot(client).await.ok())
+                        let item = client
+                            .resolve_approval(req_id, approved, expected_version)
+                            .await?;
+                        Ok::<_, tmate_client::ClientError>((
+                            item,
+                            fetch_snapshot(client).await.ok(),
+                        ))
                     })
                 })
                 .await;
             let _ = weak.update(cx, |this, cx| {
+                this.pane_needs_you.in_flight.remove(&id);
                 match res {
-                    Ok(maybe_snap) => {
+                    Ok((item, maybe_snap)) => {
+                        this.pane_needs_you
+                            .decided
+                            .insert(item.id.clone(), item.version);
                         if let Some(snap) = maybe_snap {
                             this.sync_tabs_with_snapshot(&snap);
                             this.snapshot = snap;
                         }
+                    }
+                    Err(e) if in_pane => {
+                        let text = crate::views::pane_needs_you::pane_needs_you_error_text(
+                            this.locale,
+                            &e,
+                        );
+                        this.pane_needs_you.errors.insert(id.clone(), text);
                     }
                     Err(e) => this.banner_message = Some(format!("Approval conflict: {e}")),
                 }

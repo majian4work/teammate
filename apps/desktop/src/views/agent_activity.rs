@@ -4,6 +4,8 @@
 //! renders it, so the sidebar and Team member rows never guess "working" from output or PTY
 //! liveness.
 
+use std::collections::HashSet;
+
 use tmate_domain::{PaneRecord, PaneStatus};
 
 /// Display priority for an agent indicator: waiting on the user outranks working.
@@ -57,33 +59,49 @@ pub(crate) enum AttentionKind {
 
 /// Approvals count only while the owner is online (an offline mirror may be stale); an unread
 /// completion is a persisted marker and stays visible regardless. An exited pane has no view to
-/// jump to, so it never counts.
-fn pane_has_attention(sess: &PaneRecord, owner_online: bool, kind: AttentionKind) -> bool {
+/// jump to, so it never counts. `needs_you` holds the panes with an Agent Needs You card (already
+/// gated on a live pane with an online owner), which count as approvals too.
+fn pane_has_attention(
+    sess: &PaneRecord,
+    owner_online: bool,
+    kind: AttentionKind,
+    needs_you: &HashSet<String>,
+) -> bool {
     if matches!(sess.status, PaneStatus::Completed | PaneStatus::Failed) {
         return false;
     }
     match kind {
-        AttentionKind::Approval => owner_online && sess.status == PaneStatus::NeedsApproval,
+        AttentionKind::Approval => {
+            (owner_online && sess.status == PaneStatus::NeedsApproval)
+                || needs_you.contains(&sess.id)
+        }
         AttentionKind::Unread => sess.unread_completed,
     }
 }
 
 /// Attention of a single pane, approval first (e.g. one row of the Self-Improve session list).
-pub(crate) fn pane_attention(sess: &PaneRecord, owner_online: bool) -> Option<AttentionKind> {
+pub(crate) fn pane_attention(
+    sess: &PaneRecord,
+    owner_online: bool,
+    needs_you: &HashSet<String>,
+) -> Option<AttentionKind> {
     [AttentionKind::Approval, AttentionKind::Unread]
         .into_iter()
-        .find(|&kind| pane_has_attention(sess, owner_online, kind))
+        .find(|&kind| pane_has_attention(sess, owner_online, kind, needs_you))
 }
 
 /// The hint a Workspace row shows for its own `panes`: the highest-priority kind and how many
 /// of this Workspace's panes have it.
-pub(crate) fn workspace_attention(panes: &[(&PaneRecord, bool)]) -> Option<(AttentionKind, usize)> {
+pub(crate) fn workspace_attention(
+    panes: &[(&PaneRecord, bool)],
+    needs_you: &HashSet<String>,
+) -> Option<(AttentionKind, usize)> {
     [AttentionKind::Approval, AttentionKind::Unread]
         .into_iter()
         .find_map(|kind| {
             let n = panes
                 .iter()
-                .filter(|(s, online)| pane_has_attention(s, *online, kind))
+                .filter(|(s, online)| pane_has_attention(s, *online, kind, needs_you))
                 .count();
             (n > 0).then_some((kind, n))
         })
@@ -93,12 +111,13 @@ pub(crate) fn workspace_attention(panes: &[(&PaneRecord, bool)]) -> Option<(Atte
 /// through this Workspace's panes of the shown kind, in tab/pane order, starting after `current`.
 pub(crate) fn next_workspace_attention_pane(
     panes: &[(&PaneRecord, bool)],
+    needs_you: &HashSet<String>,
     current: Option<&str>,
 ) -> Option<String> {
-    let (kind, _) = workspace_attention(panes)?;
+    let (kind, _) = workspace_attention(panes, needs_you)?;
     let mut candidates: Vec<&PaneRecord> = panes
         .iter()
-        .filter(|(s, online)| pane_has_attention(s, *online, kind))
+        .filter(|(s, online)| pane_has_attention(s, *online, kind, needs_you))
         .map(|(s, _)| *s)
         .collect();
     candidates.sort_by(|a, b| {
@@ -113,6 +132,10 @@ pub(crate) fn next_workspace_attention_pane(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn none() -> HashSet<String> {
+        HashSet::new()
+    }
 
     fn ws_pane(id: &str, tab: u32, pane_num: u32, status: PaneStatus, unread: bool) -> PaneRecord {
         PaneRecord {
@@ -131,21 +154,24 @@ mod tests {
         let b = ws_pane("pane-b", 1, 2, PaneStatus::NeedsApproval, false);
         let c = ws_pane("pane-c", 2, 1, PaneStatus::NeedsApproval, true);
         let ws = [(&a, true), (&b, true), (&c, true)];
-        assert_eq!(workspace_attention(&ws), Some((AttentionKind::Approval, 2)));
+        assert_eq!(
+            workspace_attention(&ws, &none()),
+            Some((AttentionKind::Approval, 2))
+        );
         // Approvals resolved: the unread completions surface with their own count.
         let b2 = ws_pane("pane-b", 1, 2, PaneStatus::Running, false);
         let c2 = ws_pane("pane-c", 2, 1, PaneStatus::Idle, true);
         assert_eq!(
-            workspace_attention(&[(&a, true), (&b2, true), (&c2, true)]),
+            workspace_attention(&[(&a, true), (&b2, true), (&c2, true)], &none()),
             Some((AttentionKind::Unread, 2))
         );
         // An offline owner's stale approval never shows; its unread marker still does.
         assert_eq!(
-            workspace_attention(&[(&c, false)]),
+            workspace_attention(&[(&c, false)], &none()),
             Some((AttentionKind::Unread, 1))
         );
         let idle = ws_pane("pane-d", 1, 1, PaneStatus::Running, false);
-        assert_eq!(workspace_attention(&[(&idle, true)]), None);
+        assert_eq!(workspace_attention(&[(&idle, true)], &none()), None);
     }
 
     #[test]
@@ -155,24 +181,27 @@ mod tests {
         let early = ws_pane("pane-early", 1, 2, PaneStatus::NeedsApproval, false);
         let ws = [(&unread, true), (&late, true), (&early, true)];
         assert_eq!(
-            next_workspace_attention_pane(&ws, None).as_deref(),
+            next_workspace_attention_pane(&ws, &none(), None).as_deref(),
             Some("pane-early")
         );
         assert_eq!(
-            next_workspace_attention_pane(&ws, Some("pane-early")).as_deref(),
+            next_workspace_attention_pane(&ws, &none(), Some("pane-early")).as_deref(),
             Some("pane-late")
         );
         // Wraps around and never lands on the unread pane while approvals are shown.
         assert_eq!(
-            next_workspace_attention_pane(&ws, Some("pane-late")).as_deref(),
+            next_workspace_attention_pane(&ws, &none(), Some("pane-late")).as_deref(),
             Some("pane-early")
         );
         assert_eq!(
-            next_workspace_attention_pane(&ws, Some("pane-u")).as_deref(),
+            next_workspace_attention_pane(&ws, &none(), Some("pane-u")).as_deref(),
             Some("pane-early")
         );
         let quiet = ws_pane("pane-q", 1, 1, PaneStatus::Running, false);
-        assert_eq!(next_workspace_attention_pane(&[(&quiet, true)], None), None);
+        assert_eq!(
+            next_workspace_attention_pane(&[(&quiet, true)], &none(), None),
+            None
+        );
     }
 
     #[test]
@@ -180,29 +209,61 @@ mod tests {
         let done = ws_pane("pane-done", 1, 1, PaneStatus::Completed, true);
         let failed = ws_pane("pane-failed", 1, 2, PaneStatus::Failed, true);
         let live = ws_pane("pane-live", 2, 1, PaneStatus::Idle, true);
-        assert_eq!(pane_attention(&done, true), None);
-        assert_eq!(pane_attention(&failed, true), None);
+        assert_eq!(pane_attention(&done, true, &none()), None);
+        assert_eq!(pane_attention(&failed, true, &none()), None);
         assert_eq!(
-            workspace_attention(&[(&done, true), (&failed, true)]),
+            workspace_attention(&[(&done, true), (&failed, true)], &none()),
             None,
             "a lingering unread marker on an exited pane must not raise a hint"
         );
         let ws = [(&done, true), (&failed, true), (&live, true)];
-        assert_eq!(workspace_attention(&ws), Some((AttentionKind::Unread, 1)));
+        assert_eq!(
+            workspace_attention(&ws, &none()),
+            Some((AttentionKind::Unread, 1))
+        );
         for cur in [None, Some("pane-live"), Some("pane-done")] {
             assert_eq!(
-                next_workspace_attention_pane(&ws, cur).as_deref(),
+                next_workspace_attention_pane(&ws, &none(), cur).as_deref(),
                 Some("pane-live")
             );
         }
         let approval = ws_pane("pane-a", 1, 1, PaneStatus::NeedsApproval, true);
         assert_eq!(
-            pane_attention(&approval, true),
+            pane_attention(&approval, true, &none()),
             Some(AttentionKind::Approval)
         );
         assert_eq!(
-            pane_attention(&approval, false),
+            pane_attention(&approval, false, &none()),
             Some(AttentionKind::Unread)
+        );
+    }
+
+    #[test]
+    fn agent_needs_you_card_counts_as_approval_and_is_a_jump_target() {
+        let asker = ws_pane("pane-asker", 2, 1, PaneStatus::Running, false);
+        let unread = ws_pane("pane-u", 1, 1, PaneStatus::Idle, true);
+        let tool = ws_pane("pane-tool", 1, 2, PaneStatus::NeedsApproval, false);
+        let cards: HashSet<String> = ["pane-asker".to_string()].into();
+        let ws = [(&unread, true), (&asker, true)];
+        assert_eq!(
+            workspace_attention(&ws, &cards),
+            Some((AttentionKind::Approval, 1)),
+            "the card outranks an unread completion in the same workspace"
+        );
+        assert_eq!(
+            next_workspace_attention_pane(&ws, &cards, None).as_deref(),
+            Some("pane-asker")
+        );
+        // Counted once per pane, together with a terminal approval prompt elsewhere.
+        let ws = [(&asker, true), (&tool, true)];
+        assert_eq!(
+            workspace_attention(&ws, &cards),
+            Some((AttentionKind::Approval, 2))
+        );
+        // Decided / expired: the card leaves the set and the row falls back to unread.
+        assert_eq!(
+            workspace_attention(&[(&unread, true), (&asker, true)], &none()),
+            Some((AttentionKind::Unread, 1))
         );
     }
 

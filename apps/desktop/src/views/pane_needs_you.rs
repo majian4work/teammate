@@ -1,12 +1,52 @@
 //! Agent **Needs You** requests shown inside the asking pane instead of the global bell.
 //!
 //! The owner `tmated` binds a decision card to the verified asking pane (`ApprovalItem.pane_id`,
-//! stable `pane-*` ID). Desktop only routes by that ID: a pending card whose pane is live is
-//! handled in that pane; unbound cards (other approval kinds, records from older daemons) and
-//! cards whose pane is gone stay in the global Needs You popover so nothing is silently lost.
+//! stable `pane-*` ID). An Agent's request (`ApprovalItem::is_agent_needs_you`) is handled in
+//! that pane only and never enters the global bell, counter, history, or banner; when its pane
+//! is gone it stays hidden and the owner answers the agent with a timeout. Every other approval
+//! (Bot, Team chain, Self-Improve) keeps the global Needs You popover.
+
+use std::collections::{HashMap, HashSet};
 
 use super::*;
 use tmate_domain::{ApprovalItem, PaneRecord};
+
+/// Desktop-local state of in-pane cards (pure UI state, never synced).
+#[derive(Debug, Default)]
+pub(crate) struct PaneNeedsYouState {
+    /// Cards expanded to show the full question.
+    pub(crate) expanded: HashSet<String>,
+    /// Cards with a decision in flight (buttons disabled to prevent double submits).
+    pub(crate) in_flight: HashSet<String>,
+    /// Card-local submit errors, already localized.
+    pub(crate) errors: HashMap<String, String>,
+    /// Version a card reached after this client decided it: an older snapshot that still holds
+    /// the card as pending must never revive it.
+    pub(crate) decided: HashMap<String, u64>,
+}
+
+impl PaneNeedsYouState {
+    pub(crate) fn is_superseded(&self, item: &ApprovalItem) -> bool {
+        self.decided
+            .get(&item.id)
+            .is_some_and(|v| item.version < *v)
+    }
+
+    /// Drop state of cards that were decided, expired, or removed (e.g. remotely).
+    pub(crate) fn prune(&mut self, approvals: &[ApprovalItem]) {
+        let pending: HashSet<&str> = approvals
+            .iter()
+            .filter(|a| a.status == ApprovalStatus::Pending && !self.is_superseded(a))
+            .map(|a| a.id.as_str())
+            .collect();
+        self.expanded.retain(|id| pending.contains(id.as_str()));
+        self.errors.retain(|id, _| pending.contains(id.as_str()));
+        // A floor outlives the snapshot that caught up with it: a slower fetch started before
+        // the decision may still land afterwards.
+        self.decided
+            .retain(|id, _| approvals.iter().any(|a| &a.id == id));
+    }
+}
 
 /// Where a single approval card belongs in the UI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -15,24 +55,26 @@ pub(crate) enum ApprovalPlacement<'a> {
     Pane(&'a str),
     /// Listed in the global Needs You popover (and counted by the bell when pending).
     Global,
-    /// A finished pane-bound card: neither the pane nor the global history shows it.
+    /// An Agent's request that is finished, stale, or whose pane is gone: shown nowhere.
     Hidden,
 }
 
 pub(crate) fn approval_placement<'a>(
     item: &'a ApprovalItem,
     panes: &[PaneRecord],
+    state: &PaneNeedsYouState,
 ) -> ApprovalPlacement<'a> {
-    let Some(pane_id) = item.pane_id.as_deref().filter(|id| !id.is_empty()) else {
+    if !item.is_agent_needs_you() {
         return ApprovalPlacement::Global;
-    };
-    if item.status != ApprovalStatus::Pending {
+    }
+    if item.status != ApprovalStatus::Pending || state.is_superseded(item) {
         return ApprovalPlacement::Hidden;
     }
-    if panes.iter().any(|p| p.id == pane_id && p.status.is_live()) {
-        ApprovalPlacement::Pane(pane_id)
-    } else {
-        ApprovalPlacement::Global
+    match item.pane_id.as_deref().filter(|id| !id.is_empty()) {
+        Some(pid) if panes.iter().any(|p| p.id == pid && p.status.is_live()) => {
+            ApprovalPlacement::Pane(pid)
+        }
+        _ => ApprovalPlacement::Hidden,
     }
 }
 
@@ -40,31 +82,57 @@ pub(crate) fn approval_placement<'a>(
 pub(crate) fn pane_needs_you_items<'a>(
     approvals: &'a [ApprovalItem],
     panes: &[PaneRecord],
+    state: &PaneNeedsYouState,
     pane_id: &str,
 ) -> Vec<&'a ApprovalItem> {
     let mut items: Vec<&ApprovalItem> = approvals
         .iter()
-        .filter(|a| approval_placement(a, panes) == ApprovalPlacement::Pane(pane_id))
+        .filter(|a| approval_placement(a, panes, state) == ApprovalPlacement::Pane(pane_id))
         .collect();
     items.sort_by_key(|a| a.created_at);
     items
 }
 
-/// The question text of a team decision, without the routing prefix that only repeats the
-/// asking pane (`Team '<name>' decision request from <alias>: <question>`).
+/// The question of an Agent's request: the owner puts a one-line routing header (`Team '<name>'
+/// decision request from <alias>:`) before the first newline, which only repeats the asking
+/// pane. A summary without a newline (older owners) is shown whole.
 pub(crate) fn decision_question_text(item: &ApprovalItem) -> &str {
-    if item.kind == "team_decision"
-        && let Some(from) = item.summary.find("' decision request from ")
-        && let Some(sep) = item.summary[from..].find(": ")
+    if item.is_agent_needs_you()
+        && let Some((_, body)) = item.summary.split_once('\n')
     {
-        return &item.summary[from + sep + 2..];
+        return body;
     }
     &item.summary
 }
 
+/// Only non-Agent approvals announce themselves with a banner; an Agent's card is its own notice
+/// inside the asking pane. `kind` is carried by every interactive `approval.created` event.
+pub(crate) fn approval_event_wants_banner(event_type: &str, payload: &serde_json::Value) -> bool {
+    event_type == "approval.created"
+        && payload.get("kind").and_then(|k| k.as_str())
+            != Some(tmate_domain::APPROVAL_KIND_TEAM_DECISION)
+}
+
+/// Localized card error for a failed decision submit.
+pub(crate) fn pane_needs_you_error_text(loc: Locale, err: &tmate_client::ClientError) -> String {
+    match err {
+        tmate_client::ClientError::Remote { code, .. } if code == "owner_offline" => {
+            t(loc, TextKey::PaneNeedsYouOwnerOffline).to_string()
+        }
+        tmate_client::ClientError::Remote { code, .. }
+            if code == "already_decided" || code == "conflict" =>
+        {
+            t(loc, TextKey::PaneNeedsYouAlreadyDecided).to_string()
+        }
+        other => t(loc, TextKey::PaneNeedsYouSubmitFailed).replace("{error}", &other.to_string()),
+    }
+}
+
 impl TmateApp {
     pub(crate) fn approval_is_global(&self, item: &ApprovalItem) -> bool {
-        approval_placement(item, &self.snapshot.sessions) == ApprovalPlacement::Global
+        approval_placement(item, &self.snapshot.sessions, &self.pane_needs_you)
+            == ApprovalPlacement::Global
+            && !(item.status == ApprovalStatus::Pending && self.pane_needs_you.is_superseded(item))
     }
 
     pub(crate) fn global_pending_approval_count(&self) -> usize {
@@ -75,42 +143,53 @@ impl TmateApp {
             .count()
     }
 
-    /// Workspace locator hook: live panes in workspace `ws_key` (`PaneRecord::workspace_key`)
-    /// that currently hold an Agent Needs You request, oldest request first.
-    #[allow(dead_code)]
-    pub(crate) fn workspace_needs_you_pane_ids(&self, ws_key: &str) -> Vec<String> {
-        let mut out: Vec<String> = Vec::new();
-        let mut cards: Vec<&ApprovalItem> = self.snapshot.approvals.iter().collect();
-        cards.sort_by_key(|a| a.created_at);
-        for card in cards {
-            if let ApprovalPlacement::Pane(pid) = approval_placement(card, &self.snapshot.sessions)
-                && self
-                    .snapshot
+    /// Live panes holding an Agent Needs You card whose owner is online (an offline owner's
+    /// card cannot be decided yet). Feeds the Workspace row hint and its jump target.
+    pub(crate) fn needs_you_pane_ids(&self) -> HashSet<String> {
+        self.snapshot
+            .approvals
+            .iter()
+            .filter_map(|card| {
+                match approval_placement(card, &self.snapshot.sessions, &self.pane_needs_you) {
+                    ApprovalPlacement::Pane(pid) => Some(pid),
+                    _ => None,
+                }
+            })
+            .filter(|pid| {
+                self.snapshot
                     .sessions
                     .iter()
-                    .any(|p| p.id == pid && p.workspace_key() == ws_key)
-                && !out.iter().any(|o| o == pid)
-            {
-                out.push(pid.to_string());
-            }
-        }
-        out
+                    .any(|p| p.id == *pid && self.pane_owner_online(p))
+            })
+            .map(str::to_string)
+            .collect()
     }
 
     /// Compact in-pane card: one-line question preview, expand toggle, Reject / Approve.
     /// Overlays the top of the terminal (no PTY resize) and never takes keyboard focus, so a
-    /// half-typed draft in the agent's prompt stays untouched.
+    /// half-typed draft in the agent's prompt stays untouched. In a narrow split the actions wrap
+    /// below the preview instead of being clipped.
     pub(crate) fn render_pane_needs_you(
         &self,
         pane_id: &str,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let items =
-            pane_needs_you_items(&self.snapshot.approvals, &self.snapshot.sessions, pane_id);
+        let items = pane_needs_you_items(
+            &self.snapshot.approvals,
+            &self.snapshot.sessions,
+            &self.pane_needs_you,
+            pane_id,
+        );
         if items.is_empty() {
             return None;
         }
         let loc = self.locale;
+        let owner_online = self
+            .snapshot
+            .sessions
+            .iter()
+            .find(|p| p.id == pane_id)
+            .is_some_and(|p| self.pane_owner_online(p));
         let mut stack = v_flex()
             .id(SharedString::from(format!("pane-needs-you-{pane_id}")))
             .absolute()
@@ -127,7 +206,9 @@ impl TmateApp {
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_scroll(|_, _, cx| cx.stop_propagation());
         for (index, item) in items.into_iter().enumerate() {
-            let expanded = self.expanded_pane_approvals.contains(&item.id);
+            let expanded = self.pane_needs_you.expanded.contains(&item.id);
+            let busy = self.pane_needs_you.in_flight.contains(&item.id);
+            let error = self.pane_needs_you.errors.get(&item.id).cloned();
             let question = decision_question_text(item).trim().to_string();
             let preview = question.lines().next().unwrap_or_default().to_string();
             let id_toggle = item.id.clone();
@@ -135,8 +216,11 @@ impl TmateApp {
             let id_no = item.id.clone();
             let ver = item.version;
             let key = SharedString::from(item.id.clone());
+            let can_decide = owner_online && !busy;
 
-            let header = h_flex()
+            let title = h_flex()
+                .flex_1()
+                .min_w(px(120.0))
                 .gap_2()
                 .items_center()
                 .child(
@@ -160,7 +244,12 @@ impl TmateApp {
                         .truncate()
                         .text_color(cx.theme().foreground)
                         .when(!expanded, |el| el.child(preview)),
-                )
+                );
+            let actions = h_flex()
+                .flex_none()
+                .ml_auto()
+                .gap_2()
+                .items_center()
                 .child(
                     Button::new(SharedString::from(format!("pane-ny-toggle-{key}")))
                         .ghost()
@@ -179,8 +268,9 @@ impl TmateApp {
                             },
                         ))
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            if !this.expanded_pane_approvals.remove(&id_toggle) {
-                                this.expanded_pane_approvals.insert(id_toggle.clone());
+                            let state = &mut this.pane_needs_you;
+                            if !state.expanded.remove(&id_toggle) {
+                                state.expanded.insert(id_toggle.clone());
                             }
                             cx.notify();
                         })),
@@ -190,8 +280,8 @@ impl TmateApp {
                         .danger()
                         .xsmall()
                         .label(t(loc, TextKey::ActionReject))
+                        .disabled(!can_decide)
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.expanded_pane_approvals.remove(&id_no);
                             this.resolve_approval_item(id_no.clone(), false, ver, cx);
                         })),
                 )
@@ -200,11 +290,18 @@ impl TmateApp {
                         .primary()
                         .xsmall()
                         .label(t(loc, TextKey::ActionApprove))
+                        .disabled(!can_decide)
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.expanded_pane_approvals.remove(&id_ok);
                             this.resolve_approval_item(id_ok.clone(), true, ver, cx);
                         })),
                 );
+            let header = h_flex()
+                .flex_wrap()
+                .gap_x_2()
+                .gap_y_1()
+                .items_center()
+                .child(title)
+                .child(actions);
 
             // One opaque surface for the whole stack: gaps between separate cards would
             // let half-covered terminal rows show through.
@@ -230,6 +327,23 @@ impl TmateApp {
                         .child(question),
                 );
             }
+            let notice = if !owner_online {
+                Some((
+                    t(loc, TextKey::PaneNeedsYouOwnerOffline).to_string(),
+                    cx.theme().muted_foreground,
+                ))
+            } else {
+                error.map(|e| (e, cx.theme().danger))
+            };
+            if let Some((text, color)) = notice {
+                card = card.child(
+                    div()
+                        .text_xs()
+                        .text_color(color)
+                        .whitespace_normal()
+                        .child(text),
+                );
+            }
             stack = stack.child(card);
         }
         Some(stack.into_any_element())
@@ -239,7 +353,8 @@ impl TmateApp {
 #[cfg(test)]
 mod tests {
     use super::{
-        ApprovalPlacement, approval_placement, decision_question_text, pane_needs_you_items,
+        ApprovalPlacement, PaneNeedsYouState, approval_event_wants_banner, approval_placement,
+        decision_question_text, pane_needs_you_items,
     };
     use tmate_domain::{ApprovalItem, ApprovalStatus, PaneRecord, PaneStatus};
 
@@ -255,45 +370,83 @@ mod tests {
         ApprovalItem {
             id: id.into(),
             pane_id: pane.map(str::to_string),
-            kind: "team_decision".into(),
-            summary: "Team 'dev: core' decision request from alpha: 合并吗？\n第二行".into(),
+            kind: tmate_domain::APPROVAL_KIND_TEAM_DECISION.into(),
+            summary: "Team 'dev: core' decision request from alpha:\n合并吗？\n第二行".into(),
             status,
+            version: 1,
             ..Default::default()
         }
+    }
+
+    fn place<'a>(c: &'a ApprovalItem, panes: &[PaneRecord]) -> ApprovalPlacement<'a> {
+        approval_placement(c, panes, &PaneNeedsYouState::default())
     }
 
     #[test]
     fn pending_card_for_live_pane_stays_in_that_pane_only() {
         let panes = [pane("pane-a", PaneStatus::Running)];
         let c = card("apr-1", Some("pane-a"), ApprovalStatus::Pending);
-        assert_eq!(
-            approval_placement(&c, &panes),
-            ApprovalPlacement::Pane("pane-a")
-        );
+        assert_eq!(place(&c, &panes), ApprovalPlacement::Pane("pane-a"));
     }
 
     #[test]
-    fn unbound_or_orphaned_cards_fall_back_to_global() {
+    fn agent_cards_never_fall_back_to_global() {
         let panes = [pane("pane-a", PaneStatus::Completed)];
         let legacy = card("apr-1", None, ApprovalStatus::Pending);
         let orphan = card("apr-2", Some("pane-a"), ApprovalStatus::Pending);
         let missing = card("apr-3", Some("pane-gone"), ApprovalStatus::Pending);
-        let legacy_done = card("apr-4", None, ApprovalStatus::Approved);
-        for c in [&legacy, &orphan, &missing, &legacy_done] {
-            assert_eq!(
-                approval_placement(c, &panes),
-                ApprovalPlacement::Global,
-                "{}",
-                c.id
-            );
+        let done = card("apr-4", Some("pane-a"), ApprovalStatus::Rejected);
+        for c in [&legacy, &orphan, &missing, &done] {
+            assert_eq!(place(c, &panes), ApprovalPlacement::Hidden, "{}", c.id);
         }
     }
 
     #[test]
-    fn finished_pane_card_never_enters_global_history() {
+    fn non_agent_approvals_keep_the_global_popover() {
         let panes = [pane("pane-a", PaneStatus::Running)];
-        let done = card("apr-1", Some("pane-a"), ApprovalStatus::Rejected);
-        assert_eq!(approval_placement(&done, &panes), ApprovalPlacement::Hidden);
+        let mut chain = card("apr-1", Some("pane-a"), ApprovalStatus::Pending);
+        chain.kind = tmate_domain::APPROVAL_KIND_TEAM_CHAIN.into();
+        let mut bot = card("apr-2", Some("pane-a"), ApprovalStatus::Pending);
+        bot.kind = "bot_action".into();
+        bot.bot_run_id = Some("run-1".into());
+        for c in [&chain, &bot] {
+            assert_eq!(place(c, &panes), ApprovalPlacement::Global, "{}", c.id);
+        }
+    }
+
+    #[test]
+    fn decided_floor_blocks_a_stale_snapshot_from_reviving_the_card() {
+        let panes = [pane("pane-a", PaneStatus::Running)];
+        let stale = card("apr-1", Some("pane-a"), ApprovalStatus::Pending);
+        let mut state = PaneNeedsYouState::default();
+        state.expanded.insert("apr-1".into());
+        state.errors.insert("apr-1".into(), "x".into());
+        state.decided.insert("apr-1".into(), 2);
+        assert_eq!(
+            approval_placement(&stale, &panes, &state),
+            ApprovalPlacement::Hidden
+        );
+        // Pruning against the stale snapshot drops UI state but keeps the floor.
+        state.prune(std::slice::from_ref(&stale));
+        assert!(state.expanded.is_empty() && state.errors.is_empty());
+        assert_eq!(state.decided.get("apr-1"), Some(&2));
+        assert!(
+            pane_needs_you_items(std::slice::from_ref(&stale), &panes, &state, "pane-a").is_empty()
+        );
+        // Once the card is gone from the snapshot the floor is released (bounded state).
+        state.prune(&[]);
+        assert!(state.decided.is_empty());
+    }
+
+    #[test]
+    fn prune_keeps_state_of_live_pending_cards() {
+        let live = card("apr-1", Some("pane-a"), ApprovalStatus::Pending);
+        let mut state = PaneNeedsYouState::default();
+        state.expanded.insert("apr-1".into());
+        state.expanded.insert("apr-gone".into());
+        state.prune(std::slice::from_ref(&live));
+        assert!(state.expanded.contains("apr-1"));
+        assert!(!state.expanded.contains("apr-gone"));
     }
 
     #[test]
@@ -308,7 +461,8 @@ mod tests {
         first.created_at = chrono::DateTime::from_timestamp(10, 0).unwrap();
         second.created_at = chrono::DateTime::from_timestamp(20, 0).unwrap();
         let all = [second.clone(), other, first.clone()];
-        let ids: Vec<&str> = pane_needs_you_items(&all, &panes, "pane-a")
+        let state = PaneNeedsYouState::default();
+        let ids: Vec<&str> = pane_needs_you_items(&all, &panes, &state, "pane-a")
             .iter()
             .map(|a| a.id.as_str())
             .collect();
@@ -316,18 +470,27 @@ mod tests {
     }
 
     #[test]
-    fn decision_text_drops_only_the_routing_prefix() {
+    fn decision_text_drops_only_the_routing_header_line() {
         let c = card("apr-1", Some("pane-a"), ApprovalStatus::Pending);
         assert_eq!(decision_question_text(&c), "合并吗？\n第二行");
-        let mut other = c.clone();
-        other.kind = "team_chain".into();
-        assert_eq!(decision_question_text(&other), other.summary);
+        // Names containing ": " no longer confuse the split; an older single-line summary
+        // is shown whole.
+        let mut legacy = c.clone();
+        legacy.summary = "Team 'a: b' decision request from x: 问题".into();
+        assert_eq!(decision_question_text(&legacy), legacy.summary);
+        let mut chain = c.clone();
+        chain.kind = tmate_domain::APPROVAL_KIND_TEAM_CHAIN.into();
+        assert_eq!(decision_question_text(&chain), chain.summary);
     }
 
     #[test]
-    fn approval_created_is_never_echoed_as_a_banner() {
-        // The card itself is the notice; a banner copy re-entered the bell history and status bar.
-        let panes_src = include_str!("../app/panes.rs");
-        assert!(!panes_src.contains("\"approval.created\""));
+    fn only_non_agent_approvals_raise_a_banner() {
+        let ev = "approval.created";
+        let decision = serde_json::json!({ "kind": tmate_domain::APPROVAL_KIND_TEAM_DECISION });
+        let chain = serde_json::json!({ "kind": tmate_domain::APPROVAL_KIND_TEAM_CHAIN });
+        assert!(!approval_event_wants_banner(ev, &decision));
+        assert!(approval_event_wants_banner(ev, &chain));
+        assert!(approval_event_wants_banner(ev, &serde_json::json!({})));
+        assert!(!approval_event_wants_banner("approval.resolved", &chain));
     }
 }

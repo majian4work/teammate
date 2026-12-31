@@ -9,14 +9,14 @@
 //! `TakeTeamReports` waiter, and then marks it delivered.
 
 use std::collections::BTreeMap;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chrono::Utc;
 use tmate_domain::{
-    CausalEvent, DispatchOrigin, MAX_DISPATCH_PAYLOAD_BYTES, PaneId, PaneRecord, Team, TeamId,
-    TeamMessage, TeamMessageAuthor, TeamPostIntent, TeamReportDelivery, new_id,
+    ApprovalStatus, CausalEvent, DispatchOrigin, MAX_DISPATCH_PAYLOAD_BYTES, PaneId, PaneRecord,
+    Team, TeamId, TeamMessage, TeamMessageAuthor, TeamPostIntent, TeamReportDelivery, new_id,
 };
 use tmate_protocol::ClientResponse;
 use tokio::sync::Notify;
@@ -256,6 +256,15 @@ impl TmatedEngine {
             }
         }
         let sender_pane_id = sender_pane.as_ref().map(|p| p.id.clone());
+        // A decision is answered inside the asking pane only, so it needs a verified asker.
+        if intent == TeamPostIntent::Decision && sender_pane.is_none() {
+            return error(
+                "decision_requires_pane",
+                "A decision request must be posted from a Team member's own pane (run it inside \
+                 the agent's pane so TMATE_PANE_ID identifies the asker)"
+                    .to_string(),
+            );
+        }
 
         let sessions = self.store.list_panes().unwrap_or_default();
         let workspaces = self.store.list_workspaces().unwrap_or_default();
@@ -368,18 +377,18 @@ impl TmatedEngine {
         }
     }
 
-    /// Ask the user through the existing Needs You approval card, then return the answer to
-    /// the asking pane as a System report (never typed into its terminal).
+    /// Ask the user through the asking pane's Needs You card, then return the answer to the
+    /// asking pane as a System report (never typed into its terminal).
     fn spawn_team_decision(&self, team: &Team, msg: &TeamMessage, asker_pane: Option<String>) {
         let Some(engine) = self.self_weak.get().and_then(|w| w.upgrade()) else {
             return;
         };
-        // The full question (already bounded by the report payload limit) so the asking pane can
-        // expand it; clients show a one-line preview by default.
+        // Header line + the full question (already bounded by the report payload limit); clients
+        // split at the first newline and show a one-line preview by default.
         let summary = format!(
-            "Team '{}' decision request from {}: {}",
-            team.name,
-            author_label(&msg.author),
+            "Team '{}' decision request from {}:\n{}",
+            one_line(&team.name),
+            one_line(&author_label(&msg.author)),
             msg.body
         );
         let team_id = team.id.clone();
@@ -387,37 +396,114 @@ impl TmatedEngine {
         tokio::spawn(async move {
             let answer = engine
                 .request_interactive_approval(
+                    decision_approval_id(&question_id),
                     &engine.node_id,
-                    "team_decision",
+                    tmate_domain::APPROVAL_KIND_TEAM_DECISION,
                     summary,
                     asker_pane.clone(),
                     TEAM_DECISION_TIMEOUT,
                 )
                 .await;
-            // The answer message keeps one ID across retries so a late success never duplicates.
-            let answer_id = new_id("tmsg");
-            let mut delay = RETRY_BASE;
-            for attempt in 1..=20u32 {
-                match engine.record_team_decision_answer(
-                    &team_id,
-                    &question_id,
-                    &answer_id,
-                    asker_pane.clone(),
-                    &answer,
-                ) {
-                    Ok(()) => return,
-                    Err(e) => tracing::warn!(
-                        error = %e,
-                        question = %question_id,
-                        attempt,
-                        "recording team decision answer failed; retrying"
-                    ),
-                }
-                tokio::time::sleep(delay).await;
-                delay = (delay * 2).min(RETRY_MAX);
-            }
-            tracing::error!(question = %question_id, "gave up recording team decision answer");
+            engine
+                .deliver_team_decision_answer(&team_id, &question_id, asker_pane, answer)
+                .await;
         });
+    }
+
+    /// Record the answer to the asking pane, retrying storage failures. The answer keeps one
+    /// stable ID derived from the question so retries and restarts never duplicate it.
+    pub(crate) async fn deliver_team_decision_answer(
+        &self,
+        team_id: &str,
+        question_id: &str,
+        asker_pane: Option<String>,
+        answer: Result<bool, String>,
+    ) {
+        let answer_id = decision_answer_id(question_id);
+        let mut delay = RETRY_BASE;
+        for attempt in 1..=20u32 {
+            match self.record_team_decision_answer(
+                team_id,
+                question_id,
+                &answer_id,
+                asker_pane.clone(),
+                &answer,
+            ) {
+                Ok(()) => return,
+                Err(e) => tracing::warn!(
+                    error = %e,
+                    question = %question_id,
+                    attempt,
+                    "recording team decision answer failed; retrying"
+                ),
+            }
+            tokio::time::sleep(delay).await;
+            delay = (delay * 2).min(RETRY_MAX);
+        }
+        tracing::error!(question = %question_id, "gave up recording team decision answer");
+    }
+
+    /// After a restart no waiter survives: re-arm every decision card this node owns for its
+    /// remaining time (expiring overdue ones), deliver answers lost between a decision and its
+    /// report, and expire chain gates whose in-memory dispatches are gone.
+    pub(crate) fn recover_owned_approvals(&self) {
+        let Some(engine) = self.self_weak.get().and_then(|w| w.upgrade()) else {
+            return;
+        };
+        let cards = self.store.list_approvals().unwrap_or_default();
+        for card in cards {
+            if !card.is_owner_routed() || !self.is_local_server_id(&card.server_id) {
+                continue;
+            }
+            let question = card
+                .is_agent_needs_you()
+                .then(|| card.id.strip_prefix("apr-"))
+                .flatten()
+                .and_then(|qid| self.store.get_team_message(qid).ok().flatten());
+            let Some(question) = question else {
+                if card.status == ApprovalStatus::Pending {
+                    let _ = self.expire_approval(&card.id);
+                }
+                continue;
+            };
+            let pending = card.status == ApprovalStatus::Pending;
+            if !pending
+                && self
+                    .store
+                    .get_team_message(&decision_answer_id(&question.id))
+                    .ok()
+                    .flatten()
+                    .is_some()
+            {
+                continue;
+            }
+            let remaining = (card.created_at
+                + chrono::Duration::from_std(TEAM_DECISION_TIMEOUT).unwrap_or_default()
+                - Utc::now())
+            .to_std()
+            .unwrap_or_default();
+            let rx = pending.then(|| self.register_approval_waiter(&card.id));
+            let engine = Arc::clone(&engine);
+            tokio::spawn(async move {
+                let answer = match rx {
+                    Some(rx) => {
+                        engine
+                            .await_approval_decision(&card.id, rx, remaining)
+                            .await
+                    }
+                    None if card.status == ApprovalStatus::Approved => Ok(true),
+                    None => Err("rejected or expired before the daemon restarted".to_string()),
+                };
+                engine
+                    .deliver_team_decision_answer(
+                        &question.team_id,
+                        &question.id,
+                        card.pane_id.clone(),
+                        answer,
+                    )
+                    .await;
+            });
+        }
     }
 
     /// Persist the user's answer to a decision request as a System report to the asking pane.
@@ -1202,6 +1288,19 @@ fn member_author_pane(author: &TeamMessageAuthor) -> Option<String> {
     }
 }
 
+/// Stable approval ID of a decision request, so a restarted owner can find its question.
+pub(crate) fn decision_approval_id(question_id: &str) -> String {
+    format!("apr-{question_id}")
+}
+
+fn decision_answer_id(question_id: &str) -> String {
+    format!("{question_id}-answer")
+}
+
+fn one_line(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 fn author_label(author: &TeamMessageAuthor) -> String {
     match author {
         TeamMessageAuthor::User => "user".into(),
@@ -1687,8 +1786,9 @@ mod tests {
         let mut events = engine.subscribe_internal_events();
         let answer = engine
             .request_interactive_approval(
+                "apr-q".into(),
                 &engine.node_id,
-                "team_decision",
+                tmate_domain::APPROVAL_KIND_TEAM_DECISION,
                 "q".into(),
                 Some(alpha.id.clone()),
                 Duration::from_millis(30),
@@ -1711,6 +1811,342 @@ mod tests {
             resolved |= ev.event_type == "approval.resolved" && ev.entity_id == card.id;
         }
         assert!(resolved, "clients must drop the stale pending card");
+    }
+
+    async fn wait_for_card(engine: &TmatedEngine, id: &str) -> tmate_domain::ApprovalItem {
+        for _ in 0..200 {
+            if let Some(card) = engine.store.get_approval(id).unwrap() {
+                return card;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("approval {id} never appeared");
+    }
+
+    async fn wait_for_answer(engine: &TmatedEngine, question_id: &str) -> TeamMessage {
+        for _ in 0..200 {
+            if let Some(m) = engine
+                .store
+                .get_team_message(&decision_answer_id(question_id))
+                .unwrap()
+            {
+                return m;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("decision {question_id} was never answered");
+    }
+
+    #[tokio::test]
+    async fn decision_card_is_bound_to_asker_and_resolve_is_idempotent() {
+        let (_dir, engine, [alpha, ..]) = fault_fixture().await;
+        let resp = engine
+            .handle_send_team_report(
+                "team-f".into(),
+                "Ship it?\nline two".into(),
+                Some(member_author(&engine, &alpha)),
+                ReportCorrelation::default(),
+                1,
+                TeamPostIntent::Decision,
+                None,
+            )
+            .await;
+        let ClientResponse::TeamMessage(q) = resp else {
+            panic!("decision post failed: {resp:?}");
+        };
+        let card = wait_for_card(&engine, &decision_approval_id(&q.id)).await;
+        assert_eq!(card.pane_id.as_deref(), Some(alpha.id.as_str()));
+        assert!(card.is_agent_needs_you() && card.is_owner_routed());
+        assert_eq!(
+            card.summary.split_once('\n').map(|(_, body)| body),
+            Some("Ship it?\nline two"),
+            "the header ends at the first newline and the body is kept intact"
+        );
+        let resolved = engine
+            .handle_resolve_approval_routed(card.id.clone(), true, 1, false)
+            .await;
+        assert!(
+            matches!(resolved, ClientResponse::Approval(_)),
+            "{resolved:?}"
+        );
+        let answer = wait_for_answer(&engine, &q.id).await;
+        assert!(answer.body.contains("APPROVED"));
+        assert_eq!(answer.report_recipients, vec![alpha.id.clone()]);
+        // Lost-reply retry of the same decision succeeds; the opposite one learns the truth.
+        let events = engine
+            .store
+            .list_causal_events_of_type_after("approval", 0)
+            .unwrap()
+            .len();
+        assert!(matches!(
+            engine
+                .handle_resolve_approval_routed(card.id.clone(), true, 1, false)
+                .await,
+            ClientResponse::Approval(_)
+        ));
+        let ClientResponse::Error { code, message } = engine
+            .handle_resolve_approval_routed(card.id.clone(), false, 1, false)
+            .await
+        else {
+            panic!("an opposite decision must conflict");
+        };
+        assert_eq!(code, "already_decided");
+        assert!(message.contains("approved"), "{message}");
+        assert_eq!(
+            engine
+                .store
+                .list_causal_events_of_type_after("approval", 0)
+                .unwrap()
+                .len(),
+            events
+        );
+    }
+
+    #[tokio::test]
+    async fn decision_without_verified_asker_pane_is_refused_before_commit() {
+        let (_dir, engine, _) = fault_fixture().await;
+        let resp = engine
+            .handle_send_team_report(
+                "team-f".into(),
+                "Ship it?".into(),
+                Some(TeamMessageAuthor::User),
+                ReportCorrelation::default(),
+                1,
+                TeamPostIntent::Decision,
+                None,
+            )
+            .await;
+        assert!(
+            matches!(&resp, ClientResponse::Error { code, .. } if code == "decision_requires_pane"),
+            "{resp:?}"
+        );
+        assert!(
+            engine
+                .store
+                .list_team_messages("team-f", 10, None)
+                .unwrap()
+                .is_empty()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(engine.store.list_approvals().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn expiry_that_loses_to_a_user_decision_returns_the_real_decision() {
+        let (_dir, engine, [alpha, ..]) = fault_fixture().await;
+        let eng = Arc::clone(&engine);
+        let alpha_id = alpha.id.clone();
+        let task = tokio::spawn(async move {
+            eng.request_interactive_approval(
+                "apr-race".into(),
+                &eng.node_id,
+                tmate_domain::APPROVAL_KIND_TEAM_DECISION,
+                "q".into(),
+                Some(alpha_id),
+                Duration::from_millis(150),
+            )
+            .await
+        });
+        wait_for_card(&engine, "apr-race").await;
+        // The user's CAS lands but its waiter notification is lost (removed by the expiring
+        // side first): the timeout must still report the user's real decision.
+        engine
+            .pending_approval_waiters
+            .lock()
+            .unwrap()
+            .remove("apr-race");
+        engine
+            .store
+            .resolve_approval_and_record(&engine.node_id, "apr-race", true, 1)
+            .unwrap();
+        assert_eq!(task.await.unwrap(), Ok(true));
+        assert_eq!(
+            engine
+                .store
+                .get_approval("apr-race")
+                .unwrap()
+                .unwrap()
+                .status,
+            ApprovalStatus::Approved
+        );
+    }
+
+    #[tokio::test]
+    async fn waiter_is_registered_before_the_card_is_visible() {
+        let (_dir, engine, [alpha, ..]) = fault_fixture().await;
+        let eng = Arc::clone(&engine);
+        let task = tokio::spawn(async move {
+            eng.request_interactive_approval(
+                "apr-early".into(),
+                &eng.node_id,
+                tmate_domain::APPROVAL_KIND_TEAM_DECISION,
+                "q".into(),
+                Some(alpha.id.clone()),
+                Duration::from_secs(30),
+            )
+            .await
+        });
+        wait_for_card(&engine, "apr-early").await;
+        assert!(
+            engine
+                .pending_approval_waiters
+                .lock()
+                .unwrap()
+                .contains_key("apr-early")
+        );
+        engine.handle_resolve_approval("apr-early".into(), false, 1);
+        assert_eq!(task.await.unwrap(), Ok(false));
+    }
+
+    fn remote_owner_card(engine: &TmatedEngine, online: bool) -> tmate_domain::ApprovalItem {
+        engine
+            .store
+            .upsert_server(&tmate_domain::ServerRecord {
+                id: "peer-a".into(),
+                node_id: Some("node-peer-a".into()),
+                display_name: "peer-a".into(),
+                source: tmate_domain::ServerSource::MeshPeer,
+                status: if online {
+                    tmate_domain::ServerStatus::Online
+                } else {
+                    tmate_domain::ServerStatus::Offline
+                },
+                mesh_addr: online.then(|| "127.0.0.1:9".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let card = tmate_domain::ApprovalItem {
+            id: "apr-remote".into(),
+            server_id: "node-peer-a".into(),
+            kind: tmate_domain::APPROVAL_KIND_TEAM_DECISION.into(),
+            pane_id: Some("pane-remote".into()),
+            ..Default::default()
+        };
+        engine.store.upsert_approval(&card).unwrap();
+        card
+    }
+
+    #[tokio::test]
+    async fn remote_owned_card_is_never_decided_locally() {
+        let (_dir, engine, _) = fault_fixture().await;
+        let card = remote_owner_card(&engine, false);
+        let resp = engine
+            .handle_resolve_approval_routed(card.id.clone(), true, 1, false)
+            .await;
+        assert!(
+            matches!(&resp, ClientResponse::Error { code, .. } if code == "owner_offline"),
+            "{resp:?}"
+        );
+        // A forwarded request reaching a non-owner is refused rather than decided here.
+        let resp = engine
+            .handle_resolve_approval_routed(card.id.clone(), true, 1, true)
+            .await;
+        assert!(
+            matches!(&resp, ClientResponse::Error { code, .. } if code == "not_owner"),
+            "{resp:?}"
+        );
+        assert_eq!(
+            engine.store.get_approval(&card.id).unwrap().unwrap().status,
+            ApprovalStatus::Pending
+        );
+        assert!(
+            engine
+                .store
+                .list_causal_events_of_type_after("approval", 0)
+                .unwrap()
+                .is_empty(),
+            "no local decision may be replicated"
+        );
+    }
+
+    #[tokio::test]
+    async fn bot_card_keeps_local_cas_even_with_a_remote_target() {
+        let (_dir, engine, _) = fault_fixture().await;
+        remote_owner_card(&engine, false);
+        let bot = tmate_domain::ApprovalItem {
+            id: "apr-bot".into(),
+            server_id: "node-peer-a".into(),
+            kind: "bot_push_gate".into(),
+            bot_run_id: Some("run-1".into()),
+            ..Default::default()
+        };
+        engine
+            .store
+            .insert_approval_and_record(&engine.node_id, &bot)
+            .unwrap();
+        let resp = engine
+            .handle_resolve_approval_routed(bot.id.clone(), true, 1, false)
+            .await;
+        assert!(matches!(resp, ClientResponse::Approval(_)), "{resp:?}");
+    }
+
+    #[tokio::test]
+    async fn restart_rearms_live_decisions_and_expires_overdue_ones() {
+        let (_dir, engine, [alpha, ..]) = fault_fixture().await;
+        let question = |id: &str| TeamMessage {
+            id: id.into(),
+            team_id: "team-f".into(),
+            author: member_author(&engine, &alpha),
+            body: "q".into(),
+            mentions: Vec::new(),
+            dispatches: Vec::new(),
+            reply_to_message_id: None,
+            hop_depth: 0,
+            created_at_ms: 0,
+            intent: Some(TeamPostIntent::Decision),
+            report_recipients: Vec::new(),
+            reply_to_dispatch_id: None,
+            extra: Default::default(),
+        };
+        let card = |qid: &str, age: Duration| tmate_domain::ApprovalItem {
+            id: decision_approval_id(qid),
+            server_id: engine.node_id.clone(),
+            kind: tmate_domain::APPROVAL_KIND_TEAM_DECISION.into(),
+            pane_id: Some(alpha.id.clone()),
+            created_at: Utc::now() - chrono::Duration::from_std(age).unwrap(),
+            ..Default::default()
+        };
+        for (qid, age) in [
+            ("tmsg-live", Duration::from_secs(60)),
+            (
+                "tmsg-overdue",
+                TEAM_DECISION_TIMEOUT + Duration::from_secs(1),
+            ),
+        ] {
+            engine.store.upsert_team_message(&question(qid)).unwrap();
+            engine.store.upsert_approval(&card(qid, age)).unwrap();
+        }
+        let chain = tmate_domain::ApprovalItem {
+            id: "apr-chain".into(),
+            server_id: engine.node_id.clone(),
+            kind: tmate_domain::APPROVAL_KIND_TEAM_CHAIN.into(),
+            ..Default::default()
+        };
+        engine.store.upsert_approval(&chain).unwrap();
+
+        engine.recover_owned_approvals();
+
+        let overdue = wait_for_answer(&engine, "tmsg-overdue").await;
+        assert!(overdue.body.contains("NOT ANSWERED"), "{}", overdue.body);
+        assert_eq!(overdue.report_recipients, vec![alpha.id.clone()]);
+        assert_eq!(
+            engine
+                .store
+                .get_approval("apr-chain")
+                .unwrap()
+                .unwrap()
+                .status,
+            ApprovalStatus::Rejected
+        );
+        // The live card got its waiter back: the user's later decision reaches the asker.
+        let live = decision_approval_id("tmsg-live");
+        assert_eq!(
+            engine.store.get_approval(&live).unwrap().unwrap().status,
+            ApprovalStatus::Pending
+        );
+        engine.handle_resolve_approval(live, true, 1);
+        let answer = wait_for_answer(&engine, "tmsg-live").await;
+        assert!(answer.body.contains("APPROVED"), "{}", answer.body);
     }
 
     #[tokio::test]

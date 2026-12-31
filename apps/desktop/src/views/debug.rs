@@ -203,6 +203,7 @@ impl TmateApp {
         let show_switcher_menu =
             is_improve && self.self_improve_switcher_open && !evolve_panes.is_empty();
         let active_evolve_id = active_evolve.map(|p| p.id.clone());
+        let needs_you = self.needs_you_pane_ids();
         let switcher_items: Vec<(
             String,
             String,
@@ -220,7 +221,11 @@ impl TmateApp {
                     slug,
                     agent,
                     is_running,
-                    crate::views::agent_activity::pane_attention(p, self.pane_owner_online(p)),
+                    crate::views::agent_activity::pane_attention(
+                        p,
+                        self.pane_owner_online(p),
+                        &needs_you,
+                    ),
                 )
             })
             .collect();

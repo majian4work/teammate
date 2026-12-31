@@ -637,6 +637,7 @@ impl TmatedEngine {
         engine.reattach_existing_runners().await;
         engine.ensure_pane_output_pumps();
         engine.recover_inflight_dispatches();
+        engine.recover_owned_approvals();
         if let Ok(initial_servers) = engine.store.list_servers()
             && initial_servers.iter().any(|s| {
                 !engine.is_local_server_id(&s.id)
