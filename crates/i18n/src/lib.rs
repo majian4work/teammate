@@ -390,6 +390,9 @@ pub enum TextKey {
     TeamAuthorYou,
     TeamAuthorSystem,
     TeamNoteBadge,
+    TeamReportBadge,
+    TeamReportChatOnlyTooltip,
+    TeamReportPendingTooltip,
     TeamHopLimitReached,
     TeamSend,
     TeamDispatchQueued,
@@ -1616,6 +1619,20 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
 
         (Locale::En, TextKey::TeamNoteBadge) => "Note",
         (Locale::ZhCn, TextKey::TeamNoteBadge) => "备注",
+        (Locale::En, TextKey::TeamReportBadge) => "Report",
+        (Locale::ZhCn, TextKey::TeamReportBadge) => "回报",
+        (Locale::En, TextKey::TeamReportChatOnlyTooltip) => {
+            "No addressed recipient: kept in chat only, never typed into a terminal"
+        }
+        (Locale::ZhCn, TextKey::TeamReportChatOnlyTooltip) => {
+            "没有明确收件人：只保留在聊天中，不会输入到任何终端"
+        }
+        (Locale::En, TextKey::TeamReportPendingTooltip) => {
+            "Unread Team report: the agent receives it on its next turn without any terminal input"
+        }
+        (Locale::ZhCn, TextKey::TeamReportPendingTooltip) => {
+            "未读团队回报：Agent 会在下一次回合中收到，不会向终端输入任何内容"
+        }
 
         (Locale::En, TextKey::TeamHopLimitReached) => "Hop limit reached",
         (Locale::ZhCn, TextKey::TeamHopLimitReached) => "已达转发上限",

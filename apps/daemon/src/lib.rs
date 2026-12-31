@@ -19,6 +19,7 @@ pub(crate) use artifacts::*;
 pub(crate) use release::*;
 pub use release::{UpgradeResultRecord, check_storage_schema_downgrade};
 pub mod team;
+mod team_reports;
 pub use platform::{
     ShellEnvHookPaths, ensure_shell_env_hooks, join_windows_cmdline_args, quote_windows_cmdline_arg,
 };
@@ -480,6 +481,7 @@ pub struct TmatedEngine {
         Arc<Mutex<std::collections::HashMap<String, std::time::Instant>>>,
     file_watcher: std::sync::OnceLock<Arc<file_watcher::WorkspaceFileWatcher>>,
     self_weak: std::sync::OnceLock<std::sync::Weak<Self>>,
+    pub(crate) team_reports: team_reports::TeamReportRuntime,
     shutdown_tx: watch::Sender<bool>,
 }
 
@@ -603,6 +605,7 @@ impl TmatedEngine {
             demoted_delegate_peers: Arc::new(Mutex::new(std::collections::HashMap::new())),
             file_watcher: std::sync::OnceLock::new(),
             self_weak: std::sync::OnceLock::new(),
+            team_reports: team_reports::TeamReportRuntime::default(),
             shutdown_tx,
         });
         let _ = engine.self_weak.set(Arc::downgrade(&engine));
@@ -2948,17 +2951,52 @@ impl TmatedEngine {
                     author,
                     reply_to_message_id,
                     hop_depth,
-                } => {
-                    self.handle_send_team_message(
-                        team_id,
-                        body,
-                        mentions,
-                        author,
-                        reply_to_message_id,
-                        hop_depth,
-                    )
-                    .await
+                    intent,
+                    reply_to_dispatch_id,
+                } => match intent
+                    // COMPAT(sunset: v0.6.0, scope: l1, reason: pre-report CLI/MCP member posts omit `intent`; never let them reach a PTY)
+                    .or_else(|| {
+                        matches!(author, Some(tmate_domain::TeamMessageAuthor::Member { .. }))
+                            .then_some(tmate_domain::TeamPostIntent::Report)
+                    })
+                    .filter(|i| i.is_report())
+                {
+                    Some(intent) => {
+                        self.handle_send_team_report(
+                            team_id,
+                            body,
+                            author,
+                            team_reports::ReportCorrelation {
+                                reply_to_message_id,
+                                reply_to_dispatch_id,
+                            },
+                            hop_depth,
+                            intent,
+                            forwarded_peer_node_id,
+                        )
+                        .await
+                    }
+                    None => {
+                        self.handle_send_team_message(
+                            team_id,
+                            body,
+                            mentions,
+                            author,
+                            reply_to_message_id,
+                            hop_depth,
+                        )
+                        .await
+                    }
+                },
+                ClientRequest::TakeTeamReports { pane_id, wait_ms } => {
+                    self.handle_take_team_reports(pane_id, wait_ms, forwarded_peer_node_id)
+                        .await
                 }
+                ClientRequest::ListTeamReports {
+                    team_id,
+                    pane_id,
+                    include_delivered,
+                } => self.handle_list_team_reports(team_id, pane_id, include_delivered),
                 ClientRequest::CreateDispatch {
                     target_pane_id,
                     payload,
@@ -3178,6 +3216,23 @@ where
             )
             .await;
             return;
+        }
+
+        if let ClientRequest::TakeTeamReports { pane_id, wait_ms } = &env.request
+            && is_compatible_version(env.protocol_version)
+        {
+            // Reports are marked delivered only once the response frame was written; a
+            // client that gave up (Ctrl+C, timeout) leaves them pending via the dropped lease.
+            let (resp, lease) = engine
+                .take_team_reports_leased(pane_id.clone(), *wait_ms, None)
+                .await;
+            if write_frame(&mut stream, &resp).await.is_err() {
+                break;
+            }
+            if let Some(lease) = lease {
+                lease.confirm();
+            }
+            continue;
         }
 
         let resp = engine.handle_request(env).await;
@@ -3535,6 +3590,9 @@ pub async fn run_daemon(engine: Arc<TmatedEngine>) -> Result<(), ServerError> {
             }
         });
     }
+
+    // Materialize replicated Team reports (including ones stored by an older build) and prune.
+    engine.init_team_reports();
 
     // 2. Start background Mesh anti-entropy & heartbeat liveness loop (every 15s, reusing
     //    pooled persistent mTLS keep-alive streams with offline backoff & bounded gossip fan-out).

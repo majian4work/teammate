@@ -1393,6 +1393,9 @@ pub struct TmateApp {
     pub(crate) active_team_id: Option<String>,
     pub(crate) team_messages: Vec<tmate_domain::TeamMessage>,
     pub(crate) dispatches: Vec<tmate_domain::Dispatch>,
+    /// Owner-authoritative pending (undelivered) Team report count per recipient pane.
+    pub(crate) pending_team_reports: std::collections::HashMap<String, usize>,
+    pub(crate) team_reports_fetch_seq: u64,
     pub(crate) dispatch_acked_flash: std::collections::HashMap<String, std::time::Instant>,
     pub(crate) dispatch_anim_running: bool,
     pub(crate) highlighted_team_message_id: Option<String>,
@@ -2250,6 +2253,8 @@ impl TmateApp {
             active_team_id: None,
             team_messages: Vec::new(),
             dispatches: Vec::new(),
+            pending_team_reports: std::collections::HashMap::new(),
+            team_reports_fetch_seq: 0,
             dispatch_acked_flash: std::collections::HashMap::new(),
             dispatch_anim_running: false,
             highlighted_team_message_id: None,
@@ -2340,6 +2345,7 @@ impl TmateApp {
             // Start single long-lived L1 push subscription stream seeded from Stage-1 snapshot revision.
             app.start_l1_subscription(cx);
             app.refresh_dispatches_async(cx);
+            app.refresh_team_reports_async(cx);
 
             // Stage 2 (async background): hydrate secondary panels (credentials, bots,
             // audit log) right after first paint without slowing down window open.

@@ -1235,6 +1235,7 @@ impl TmateApp {
                     Vec::new();
                 let mut files_changed_events: Vec<(String, String)> = Vec::new();
                 let mut dispatch_updates: Vec<tmate_domain::Dispatch> = Vec::new();
+                let mut team_reports_changed = false;
                 let mut latest_banner: Option<String> = None;
                 let mut need_snapshot_refresh = false;
                 let mut need_resync_catchup = false;
@@ -1290,6 +1291,8 @@ impl TmateApp {
                                     .unwrap_or("")
                                     .to_string();
                                 files_changed_events.push((ws_id, rel_dir));
+                            } else if ev.event_type == "team.report_updated" {
+                                team_reports_changed = true;
                             } else if ev.event_type == "dispatch.updated" {
                                 if let Ok(d) =
                                     serde_json::from_value::<tmate_domain::Dispatch>(ev.payload)
@@ -1429,6 +1432,9 @@ impl TmateApp {
                     );
                     if connect_needs_snapshot {
                         this.refresh_dispatches_async(cx);
+                    }
+                    if team_reports_changed || connect_needs_snapshot || need_resync_catchup {
+                        this.refresh_team_reports_async(cx);
                     }
                     if changed {
                         this.sync_status_notice_timer(cx);

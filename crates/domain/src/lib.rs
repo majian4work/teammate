@@ -1907,6 +1907,10 @@ pub enum TeamMessageAuthor {
     System,
 }
 
+/// Agent-to-agent Team hop guard: `Member` posts at or beyond this depth never dispatch.
+/// Shared with clients so report posts can fence pre-report daemons (see `post_team_report`).
+pub const MAX_TEAM_HOP_DEPTH: u32 = 3;
+
 /// Maximum full dispatch payload size accepted on creation (64 KiB).
 pub const MAX_DISPATCH_PAYLOAD_BYTES: usize = 64 * 1024;
 /// Maximum payload preview length carried over wire / mirrors / list responses.
@@ -2061,8 +2065,88 @@ pub struct TeamMessage {
     /// Hop counter for agent-to-agent `@mention` loop prevention.
     pub hop_depth: u32,
     pub created_at_ms: i64,
+    /// Post intent. `None` is a legacy post (pre-report peers): `@mentions` may dispatch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intent: Option<TeamPostIntent>,
+    /// Stable pane IDs that received a durable [`TeamReportDelivery`] for this report.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub report_recipients: Vec<PaneId>,
+    /// Dispatch (`dsp-*`) this report answers, verified against the sender pane.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to_dispatch_id: Option<String>,
     #[serde(flatten, default, skip_serializing_if = "serde_json::Map::is_empty")]
     pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+impl TeamMessage {
+    pub fn is_report(&self) -> bool {
+        self.intent.is_some_and(TeamPostIntent::is_report)
+    }
+}
+
+/// Why a Team post was sent. Reports never reach a terminal; only `Dispatch` may.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TeamPostIntent {
+    /// Explicit task dispatch: `@mentions` create PTY dispatches under hop/approval guards.
+    Dispatch,
+    /// Member report: delivered via durable inbox + hook context, never typed into a PTY.
+    Report,
+    /// Explicit decision request for the user: goes to Needs You; the answer returns to the
+    /// asking pane as a report. Never creates a dispatch.
+    Decision,
+    /// Unknown future intent from a newer peer; handled as a non-dispatching report.
+    #[serde(other)]
+    Unknown,
+}
+
+impl TeamPostIntent {
+    pub fn is_report(self) -> bool {
+        !matches!(self, Self::Dispatch)
+    }
+}
+
+/// Durable per-recipient Team report record, keyed by `(message_id, recipient_pane_id)`.
+/// Replicated as the `"team_report"` causal entity; only the recipient's owner may set
+/// `delivered_at_ms`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TeamReportDelivery {
+    pub message_id: String,
+    pub team_id: TeamId,
+    pub recipient_pane_id: PaneId,
+    /// Canonical owner node of `recipient_pane_id` at creation time.
+    pub recipient_server_id: ServerId,
+    pub author: TeamMessageAuthor,
+    pub body: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reply_to_message_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reply_to_dispatch_id: Option<String>,
+    pub created_at_ms: i64,
+    /// Set by the recipient owner once the report was handed to the agent. Queuing never
+    /// sets it; it is not a "read by the model" acknowledgement.
+    pub delivered_at_ms: Option<i64>,
+    /// How it was handed over: `"hook_context"` (injected at a turn boundary) or `"inbox"`
+    /// (fetched by the agent via `team inbox` / `tmate_team_inbox`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delivered_via: Option<String>,
+    #[serde(flatten, default, skip_serializing_if = "serde_json::Map::is_empty")]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+impl TeamReportDelivery {
+    pub fn key(&self) -> String {
+        team_report_key(&self.message_id, &self.recipient_pane_id)
+    }
+
+    pub fn is_pending(&self) -> bool {
+        self.delivered_at_ms.is_none()
+    }
+}
+
+pub fn team_report_key(message_id: &str, recipient_pane_id: &str) -> String {
+    format!("{message_id}:{recipient_pane_id}")
 }
 
 #[cfg(test)]

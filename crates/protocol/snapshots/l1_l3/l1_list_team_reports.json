@@ -1,0 +1,6 @@
+{
+  "type": "list_team_reports",
+  "team_id": "team-1",
+  "pane_id": null,
+  "include_delivered": false
+}

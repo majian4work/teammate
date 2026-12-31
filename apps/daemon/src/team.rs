@@ -14,7 +14,7 @@ use tmate_protocol::ClientResponse;
 use crate::{TmatedEngine, err_resp};
 
 /// Maximum agent-to-agent `@mention` hop depth before fan-out is halted to prevent loops.
-pub const MAX_TEAM_HOP_DEPTH: u32 = 3;
+pub use tmate_domain::MAX_TEAM_HOP_DEPTH;
 
 const MAX_EXCERPT_LINES: usize = 40;
 const MAX_EXCERPT_BYTES: usize = 64 * 1024;
@@ -589,6 +589,9 @@ impl TmatedEngine {
             reply_to_message_id,
             hop_depth,
             created_at_ms: now,
+            intent: None,
+            report_recipients: Vec::new(),
+            reply_to_dispatch_id: None,
             extra: Default::default(),
         };
 
@@ -816,6 +819,10 @@ impl TmatedEngine {
                 self.store
                     .append_local_causal_event(&self.node_id, "team_message", &msg.id, &json);
         }
+        self.emit_team_message_created(msg);
+    }
+
+    pub(crate) fn emit_team_message_created(&self, msg: &TeamMessage) {
         self.emit_event(
             "team.message_created",
             &msg.id,
@@ -1443,7 +1450,7 @@ pub fn pane_matches_team_kind(s: &PaneRecord, kind: Option<TeamKind>) -> bool {
     }
 }
 
-fn member_matches_pane(member: &TeamMember, s: &PaneRecord) -> bool {
+pub(crate) fn member_matches_pane(member: &TeamMember, s: &PaneRecord) -> bool {
     if let Some(sid) = member.pane_id.as_deref().filter(|s| !s.is_empty()) {
         s.id == sid
     } else {

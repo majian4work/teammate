@@ -38,7 +38,8 @@ use tmate_domain::{
     DispatchMode, DispatchOrigin, DispatchStatus, DynamicCredentialKind, DynamicCredentialState,
     LocalVenv, MentionTarget, NodeId, PaneId, PaneRecord, PathAlias, RuntimeKind,
     ServerCapabilities, ServerId, ServerRecord, Team, TeamId, TeamMember, TeamMessage,
-    TeamMessageAuthor, VersionVector, WorkspaceId, WorkspaceRecord,
+    TeamMessageAuthor, TeamPostIntent, TeamReportDelivery, VersionVector, WorkspaceId,
+    WorkspaceRecord,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
@@ -625,6 +626,28 @@ pub enum ClientRequest {
         reply_to_message_id: Option<String>,
         #[serde(default)]
         hop_depth: u32,
+        /// `None`/`Dispatch` keep legacy mention dispatch; `Report` never reaches a PTY.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        intent: Option<TeamPostIntent>,
+        /// Dispatch (`dsp-*`) the sender pane is answering; verified by the daemon.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reply_to_dispatch_id: Option<String>,
+    },
+    /// Durable Team report inbox of `pane_id` (owner only). Returns pending reports and marks
+    /// them delivered. `wait_ms` blocks event-driven until a report arrives or the wait ends.
+    TakeTeamReports {
+        pane_id: PaneId,
+        #[serde(default)]
+        wait_ms: Option<u64>,
+    },
+    /// List Team report deliveries known to this node (pending only unless `include_delivered`).
+    ListTeamReports {
+        #[serde(default)]
+        team_id: Option<TeamId>,
+        #[serde(default)]
+        pane_id: Option<PaneId>,
+        #[serde(default)]
+        include_delivered: bool,
     },
     CreateDispatch {
         target_pane_id: PaneId,
@@ -1001,6 +1024,10 @@ pub struct RemoteBootstrapOutcome {
 
 /// L2 capability advertising runner-authoritative paginated scrollback & history search.
 pub const CAP_SCROLLBACK_PAGING: &str = "scrollback_paging";
+/// L2 runner capability: the runner reports `HookDelivery` / `HttpDelivery` once a daemon
+/// response was (or could not be) handed to the agent, so `tmated` confirms Team report
+/// hand-offs only on actual delivery.
+pub const CAP_AGENT_DELIVERY_ACK: &str = "agent_delivery_ack";
 /// Default runner scrollback limit (`terminal.scrollback_lines`).
 pub const DEFAULT_SCROLLBACK_LINES: u32 = 10_000;
 /// Minimum allowed `terminal.scrollback_lines`.
@@ -1028,6 +1055,7 @@ pub fn clamp_scrollback_lines(lines: u32) -> u32 {
 pub fn default_runner_control_capabilities() -> Vec<String> {
     let mut caps = crate::l0::default_control_capabilities();
     caps.push(CAP_SCROLLBACK_PAGING.to_string());
+    caps.push(CAP_AGENT_DELIVERY_ACK.to_string());
     caps
 }
 
@@ -1188,6 +1216,7 @@ pub enum ClientResponse {
     Team(Box<Team>),
     TeamMessages(Vec<TeamMessage>),
     TeamMessage(Box<TeamMessage>),
+    TeamReports(Vec<TeamReportDelivery>),
     Dispatch(Box<Dispatch>),
     Dispatches(Vec<Dispatch>),
     AwaitDispatchResult {

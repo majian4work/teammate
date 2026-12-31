@@ -1,0 +1,17 @@
+{
+  "message_id": "tmsg-1",
+  "team_id": "team-1",
+  "recipient_pane_id": "pane-lead",
+  "recipient_server_id": "node-a",
+  "author": {
+    "kind": "member",
+    "server_id": "node-b",
+    "pane_id": "pane-dev",
+    "label": "dev"
+  },
+  "body": "build green",
+  "reply_to_message_id": "tmsg-0",
+  "reply_to_dispatch_id": "dsp-0",
+  "created_at_ms": 1700000000000,
+  "delivered_at_ms": null
+}

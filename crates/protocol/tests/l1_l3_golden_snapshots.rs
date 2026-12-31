@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use serde::{Serialize, de::DeserializeOwned};
 use tmate_domain::{
     Dispatch, DispatchMode, DispatchOrigin, DispatchStatus, MentionTarget, RuntimeKind,
-    WorkspaceRecord,
+    TeamMessage, TeamMessageAuthor, TeamPostIntent, TeamReportDelivery, WorkspaceRecord,
 };
 use tmate_protocol::{ClientRequest, MeshFrame};
 
@@ -318,4 +318,139 @@ fn l1_and_l3_workspace_container_golden_snapshots_and_n_minus_1_compat() {
         reserialized.contains("\"future_l3_field\":\"keep-me\""),
         "N-1 relay must preserve unknown L3 fields via extra"
     );
+}
+
+fn team_report_delivery() -> TeamReportDelivery {
+    TeamReportDelivery {
+        message_id: "tmsg-1".into(),
+        team_id: "team-1".into(),
+        recipient_pane_id: "pane-lead".into(),
+        recipient_server_id: "node-a".into(),
+        author: TeamMessageAuthor::Member {
+            server_id: "node-b".into(),
+            pane_id: "pane-dev".into(),
+            label: "dev".into(),
+        },
+        body: "build green".into(),
+        reply_to_message_id: Some("tmsg-0".into()),
+        reply_to_dispatch_id: Some("dsp-0".into()),
+        created_at_ms: 1_700_000_000_000,
+        delivered_at_ms: None,
+        delivered_via: None,
+        extra: Default::default(),
+    }
+}
+
+#[test]
+fn l1_and_l3_team_report_golden_snapshots_match() {
+    assert_golden(
+        "l1_send_team_message_report",
+        &ClientRequest::SendTeamMessage {
+            team_id: "team-1".into(),
+            body: "build green".into(),
+            mentions: Vec::new(),
+            author: Some(TeamMessageAuthor::Member {
+                server_id: "local".into(),
+                pane_id: "pane-dev".into(),
+                label: "dev".into(),
+            }),
+            reply_to_message_id: None,
+            hop_depth: 3,
+            intent: Some(TeamPostIntent::Report),
+            reply_to_dispatch_id: Some("dsp-0".into()),
+        },
+    );
+    assert_golden(
+        "l1_take_team_reports",
+        &ClientRequest::TakeTeamReports {
+            pane_id: "pane-lead".into(),
+            wait_ms: Some(30_000),
+        },
+    );
+    assert_golden(
+        "l1_list_team_reports",
+        &ClientRequest::ListTeamReports {
+            team_id: Some("team-1".into()),
+            pane_id: None,
+            include_delivered: false,
+        },
+    );
+    assert_golden("l3_team_report_delivery", &team_report_delivery());
+}
+
+#[test]
+fn l1_and_l3_team_report_minimal_defaults_and_n_minus_1_compat() {
+    // An N-1 client's SendTeamMessage carries no intent; the daemon treats member-authored
+    // ones as reports and only user-authored ones as legacy dispatches.
+    let legacy: ClientRequest =
+        serde_json::from_str(r#"{"type":"send_team_message","team_id":"team-1","body":"@dev go"}"#)
+            .expect("legacy SendTeamMessage");
+    assert!(matches!(
+        legacy,
+        ClientRequest::SendTeamMessage {
+            intent: None,
+            reply_to_dispatch_id: None,
+            ..
+        }
+    ));
+    // Requests without new fields serialize exactly as before (no new keys for N-1 peers).
+    let json = serde_json::to_value(&legacy).unwrap();
+    assert!(json.get("intent").is_none());
+    assert!(json.get("reply_to_dispatch_id").is_none());
+
+    // Unknown future intents never fall back to the interrupting dispatch path.
+    let future: ClientRequest = serde_json::from_str(
+        r#"{"type":"send_team_message","team_id":"t","body":"b","intent":"handoff_v9"}"#,
+    )
+    .expect("unknown intent");
+    match future {
+        ClientRequest::SendTeamMessage {
+            intent: Some(intent),
+            ..
+        } => assert!(intent.is_report()),
+        other => panic!("unexpected: {other:?}"),
+    }
+    let decision: tmate_domain::TeamPostIntent = serde_json::from_str("\"decision\"").unwrap();
+    assert_eq!(decision, tmate_domain::TeamPostIntent::Decision);
+    assert!(decision.is_report(), "decision requests never dispatch");
+    let delivered: TeamReportDelivery = serde_json::from_str(
+        r#"{"message_id":"m","recipient_pane_id":"p","delivered_at_ms":5,"delivered_via":"inbox"}"#,
+    )
+    .unwrap();
+    assert_eq!(delivered.delivered_via.as_deref(), Some("inbox"));
+    assert!(!delivered.is_pending());
+
+    let take: ClientRequest =
+        serde_json::from_str(r#"{"type":"take_team_reports","pane_id":"pane-1"}"#).unwrap();
+    assert!(matches!(
+        take,
+        ClientRequest::TakeTeamReports { wait_ms: None, .. }
+    ));
+    let list: ClientRequest = serde_json::from_str(r#"{"type":"list_team_reports"}"#).unwrap();
+    assert!(matches!(
+        list,
+        ClientRequest::ListTeamReports {
+            team_id: None,
+            pane_id: None,
+            include_delivered: false
+        }
+    ));
+
+    // N-1 TeamMessage JSON has no report fields; the old reader keeps unknown ones in `extra`.
+    let old_msg: TeamMessage =
+        serde_json::from_str(r#"{"id":"tmsg-1","team_id":"team-1","body":"hi","created_at_ms":1}"#)
+            .unwrap();
+    assert!(old_msg.intent.is_none() && old_msg.report_recipients.is_empty());
+    assert!(!old_msg.is_report());
+
+    // Payloads from a newer node survive a round-trip with unknown fields preserved.
+    let mut newer = serde_json::to_value(team_report_delivery()).unwrap();
+    newer["future_field"] = serde_json::json!({"x": 1});
+    let parsed: TeamReportDelivery = serde_json::from_value(newer).unwrap();
+    assert_eq!(
+        parsed.extra.get("future_field"),
+        Some(&serde_json::json!({"x": 1}))
+    );
+    let minimal: TeamReportDelivery = serde_json::from_str(r#"{"message_id":"tmsg-1"}"#).unwrap();
+    assert!(minimal.is_pending());
 }

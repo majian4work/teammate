@@ -8,6 +8,7 @@
 //! - Pane identity is strictly bound to the L2 runner connection (`bound_pane_id`); forgeable
 //!   `X-Tmate-Pane-Id` / `?pane=` values are never trusted.
 
+use crate::team_reports::TeamReportLease;
 use crate::{DAEMON_VERSION, TmatedEngine};
 use chrono::Utc;
 use serde_json::{Value, json};
@@ -17,7 +18,9 @@ use std::time::Instant;
 use tmate_agent_adapters::{
     format_agent_hook_response, parse_raw_agent_hook_payload, supports_hidden_context_injection,
 };
-use tmate_domain::{PaneRecord, PaneStatus, RuntimeKind, TargetAddr, TeamMessageAuthor, new_id};
+use tmate_domain::{
+    PaneRecord, PaneStatus, RuntimeKind, TargetAddr, TeamMessageAuthor, TeamPostIntent, new_id,
+};
 use tmate_protocol::{
     AgentBridgeDaemonFrame, AgentBridgeRunnerFrame, AgentDiagnosticEvent, AgentDiagnosticKind,
     AgentDiagnosticsSnapshot, AgentHookEvent, AgentHookEventKind, AgentHookResponse,
@@ -378,12 +381,27 @@ pub async fn run_runner_agent_bridge(
         _ => return,
     }
 
+    let delivery_reports = engine
+        .ensure_runner_control_caps(&endpoint)
+        .await
+        .iter()
+        .any(|c| c == tmate_protocol::CAP_AGENT_DELIVERY_ACK);
+    let waits: Option<Arc<Mutex<DeliveryWaits>>> =
+        delivery_reports.then(|| Arc::new(Mutex::new(DeliveryWaits::default())));
     let (mut reader, mut writer) = tokio::io::split(stream);
-    let (tx, mut rx) = mpsc::unbounded_channel::<AgentBridgeDaemonFrame>();
+    let (tx, mut rx) = mpsc::unbounded_channel::<BridgeOut>();
 
     let write_task = async move {
-        while let Some(frame) = rx.recv().await {
-            if write_frame(&mut writer, &frame).await.is_err() {
+        while let Some(out) = rx.recv().await {
+            let written = write_frame(&mut writer, &out.frame).await.is_ok();
+            // Legacy runners only: confirm once written, else the lease returns to pending.
+            if let Some(pending) = out.lease
+                && written
+                && !pending.cancel.is_cancelled()
+            {
+                pending.lease.confirm();
+            }
+            if !written {
                 break;
             }
         }
@@ -397,6 +415,11 @@ pub async fn run_runner_agent_bridge(
         body: Vec<u8>,
     }
 
+    // Also runs when this task is aborted (bridge replaced, daemon shutdown).
+    let teardown = BridgeTeardown {
+        waits: waits.clone(),
+        inflight: Mutex::new(HashMap::new()),
+    };
     let read_task = async {
         let mut pending_reqs: HashMap<u64, PendingHttpReq> = HashMap::new();
         while let Ok(frame) = read_frame::<_, AgentBridgeRunnerFrame>(&mut reader).await {
@@ -408,7 +431,8 @@ pub async fn run_runner_agent_bridge(
                     expects_response,
                     ..
                 } => {
-                    let reply = if !engine.agent_control.mark_hook_seen(&runner_id, seq) {
+                    let reply: BridgeOut = if !engine.agent_control.mark_hook_seen(&runner_id, seq)
+                    {
                         // Duplicate snapshot replay for an already-applied (runner_id, seq).
                         if expects_response {
                             AgentBridgeDaemonFrame::HookResponse {
@@ -420,12 +444,29 @@ pub async fn run_runner_agent_bridge(
                                 )],
                                 body: b"{}".to_vec(),
                             }
+                            .into()
                         } else {
-                            AgentBridgeDaemonFrame::HookAck { seq }
+                            AgentBridgeDaemonFrame::HookAck { seq }.into()
                         }
                     } else {
-                        let (status, headers, resp_body) =
-                            handle_runner_hook_event(&engine, &pane_id, query.as_deref(), &body);
+                        let hook_reply = match (expects_response, &waits) {
+                            (false, _) => HookReply::Replay,
+                            (true, Some(_)) => HookReply::AwaitDelivery,
+                            (true, None) => HookReply::Unconfirmed,
+                        };
+                        let (status, headers, resp_body, lease) = handle_runner_hook_event_with(
+                            &engine,
+                            &pane_id,
+                            query.as_deref(),
+                            &body,
+                            hook_reply,
+                        );
+                        if let (Some(lease), Some(waits)) = (lease, &waits) {
+                            let mut w = waits.lock().expect("delivery waits");
+                            if !w.closed {
+                                w.hooks.insert(seq, lease);
+                            }
+                        }
                         if expects_response {
                             AgentBridgeDaemonFrame::HookResponse {
                                 seq,
@@ -433,8 +474,9 @@ pub async fn run_runner_agent_bridge(
                                 headers,
                                 body: resp_body,
                             }
+                            .into()
                         } else {
-                            AgentBridgeDaemonFrame::HookAck { seq }
+                            AgentBridgeDaemonFrame::HookAck { seq }.into()
                         }
                     };
                     if tx.send(reply).is_err() {
@@ -453,6 +495,8 @@ pub async fn run_runner_agent_bridge(
                         let eng = Arc::clone(&engine);
                         let pid = pane_id.clone();
                         let reply_tx = tx.clone();
+                        let cancel = track_http_stream(&teardown.inflight, stream_id);
+                        let waits = waits.clone();
                         tokio::spawn(async move {
                             dispatch_forwarded_http(
                                 eng,
@@ -464,6 +508,8 @@ pub async fn run_runner_agent_bridge(
                                 &headers,
                                 &[],
                                 reply_tx,
+                                cancel,
+                                waits,
                             )
                             .await;
                         });
@@ -492,6 +538,8 @@ pub async fn run_runner_agent_bridge(
                         let eng = Arc::clone(&engine);
                         let pid = pane_id.clone();
                         let reply_tx = tx.clone();
+                        let cancel = track_http_stream(&teardown.inflight, stream_id);
+                        let waits = waits.clone();
                         tokio::spawn(async move {
                             dispatch_forwarded_http(
                                 eng,
@@ -503,6 +551,8 @@ pub async fn run_runner_agent_bridge(
                                 &req.headers,
                                 &req.body,
                                 reply_tx,
+                                cancel,
+                                waits,
                             )
                             .await;
                         });
@@ -510,6 +560,44 @@ pub async fn run_runner_agent_bridge(
                 }
                 AgentBridgeRunnerFrame::HttpRequestCancel { stream_id } => {
                     pending_reqs.remove(&stream_id);
+                    let cancel = teardown
+                        .inflight
+                        .lock()
+                        .expect("inflight streams")
+                        .remove(&stream_id);
+                    if let Some(cancel) = cancel {
+                        cancel.cancel();
+                    }
+                    if let Some(waits) = &waits {
+                        waits
+                            .lock()
+                            .expect("delivery waits")
+                            .http
+                            .remove(&stream_id);
+                    }
+                }
+                AgentBridgeRunnerFrame::HookDelivery { seq, delivered } => {
+                    let lease = waits
+                        .as_ref()
+                        .and_then(|w| w.lock().expect("delivery waits").hooks.remove(&seq));
+                    if let Some(lease) = lease
+                        && delivered
+                    {
+                        lease.confirm();
+                    }
+                }
+                AgentBridgeRunnerFrame::HttpDelivery {
+                    stream_id,
+                    delivered,
+                } => {
+                    let lease = waits
+                        .as_ref()
+                        .and_then(|w| w.lock().expect("delivery waits").http.remove(&stream_id));
+                    if let Some(lease) = lease
+                        && delivered
+                    {
+                        lease.confirm();
+                    }
                 }
                 AgentBridgeRunnerFrame::Unknown => {}
             }
@@ -519,6 +607,28 @@ pub async fn run_runner_agent_bridge(
     tokio::select! {
         _ = write_task => {}
         _ = read_task => {}
+    }
+}
+
+/// When a bridge ends no delivery report can arrive any more: stop in-flight MCP handlers
+/// (inbox waits) and return every unconfirmed lease to pending at once, instead of when the
+/// last long-running handler holding the shared table finishes.
+pub(crate) struct BridgeTeardown {
+    pub(crate) waits: Option<Arc<Mutex<DeliveryWaits>>>,
+    pub(crate) inflight: Mutex<HashMap<u64, Arc<StreamCancel>>>,
+}
+
+impl Drop for BridgeTeardown {
+    fn drop(&mut self) {
+        let inflight =
+            std::mem::take(&mut *self.inflight.lock().unwrap_or_else(|e| e.into_inner()));
+        for cancel in inflight.values() {
+            cancel.cancel();
+        }
+        if let Some(waits) = &self.waits {
+            let released = waits.lock().unwrap_or_else(|e| e.into_inner()).close();
+            drop(released);
+        }
     }
 }
 
@@ -532,26 +642,199 @@ async fn dispatch_forwarded_http(
     query: Option<&str>,
     headers: &[(String, String)],
     body: &[u8],
-    tx: mpsc::UnboundedSender<AgentBridgeDaemonFrame>,
+    tx: mpsc::UnboundedSender<BridgeOut>,
+    cancel: Arc<StreamCancel>,
+    waits: Option<Arc<Mutex<DeliveryWaits>>>,
 ) {
-    let (status, reason, resp_headers, resp_body) =
-        handle_runner_http_request(&engine, bound_pane_id, method, path, query, headers, body)
+    let ctx = McpCallCtx {
+        lease: std::cell::RefCell::new(None),
+        cancel: Arc::clone(&cancel),
+    };
+    let ((status, reason, resp_headers, resp_body), lease) = MCP_CALL_CTX
+        .scope(ctx, async {
+            let resp = handle_runner_http_request(
+                &engine,
+                bound_pane_id,
+                method,
+                path,
+                query,
+                headers,
+                body,
+            )
             .await;
+            let lease = MCP_CALL_CTX.with(|c| c.lease.borrow_mut().take());
+            (resp, lease)
+        })
+        .await;
+    let lease = match (lease, waits) {
+        (Some(lease), Some(waits)) => {
+            // Confirmed by the runner's `HttpDelivery`; a cancel racing with this insert
+            // drops the lease either here or in the reader.
+            let mut w = waits.lock().expect("delivery waits");
+            if !w.closed && !cancel.is_cancelled() {
+                w.http.insert(stream_id, lease);
+            }
+            None
+        }
+        (Some(lease), None) => Some(PendingConfirm { lease, cancel }),
+        (None, _) => None,
+    };
     let empty_body = resp_body.is_empty();
-    let _ = tx.send(AgentBridgeDaemonFrame::HttpResponseHead {
-        stream_id,
-        status,
-        reason,
-        headers: resp_headers,
-        end_of_stream: empty_body,
+    let (head_lease, body_lease) = if empty_body {
+        (lease, None)
+    } else {
+        (None, lease)
+    };
+    let _ = tx.send(BridgeOut {
+        frame: AgentBridgeDaemonFrame::HttpResponseHead {
+            stream_id,
+            status,
+            reason,
+            headers: resp_headers,
+            end_of_stream: empty_body,
+        },
+        lease: head_lease,
     });
     if !empty_body {
-        let _ = tx.send(AgentBridgeDaemonFrame::HttpResponseBody {
-            stream_id,
-            chunk: resp_body,
-            end_of_stream: true,
+        let _ = tx.send(BridgeOut {
+            frame: AgentBridgeDaemonFrame::HttpResponseBody {
+                stream_id,
+                chunk: resp_body,
+                end_of_stream: true,
+            },
+            lease: body_lease,
         });
     }
+}
+
+/// Warning for a report that reached nobody, so the posting agent notices it.
+fn chat_only_notice(msg: &tmate_domain::TeamMessage) -> Option<&'static str> {
+    (msg.is_report()
+        && msg.intent != Some(TeamPostIntent::Decision)
+        && msg.report_recipients.is_empty())
+    .then_some(
+        "NOT DELIVERED to anyone: no @mention and no verifiable request to reply to, so it stays in chat only. Repost with @member or reply_to_dispatch_id to reach someone.",
+    )
+}
+
+/// Longest `tmate_team_inbox` wait that still answers inside the runner's MCP budget.
+pub(crate) const MCP_MAX_TAKE_WAIT_S: u64 = 20;
+
+/// How a hook response reaches the agent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HookReply {
+    /// Consumed in-process by the caller.
+    Immediate,
+    /// Replay of a queued hook: the agent already received `{}`.
+    Replay,
+    /// The runner reports whether the response reached the agent (`HookDelivery`).
+    AwaitDelivery,
+    /// Older runner without delivery reports: no Team reports are injected (the inbox and
+    /// Desktop unread state still surface them).
+    Unconfirmed,
+}
+
+impl HookReply {
+    fn awaits_response(self) -> bool {
+        self != HookReply::Replay
+    }
+
+    fn may_inject_reports(self) -> bool {
+        matches!(self, HookReply::Immediate | HookReply::AwaitDelivery)
+    }
+}
+
+/// Team report leases waiting for the runner's delivery report, per bridge connection.
+/// Dropped (reports back to pending) when the bridge disconnects.
+#[derive(Default)]
+pub(crate) struct DeliveryWaits {
+    hooks: HashMap<u64, TeamReportLease>,
+    pub(crate) http: HashMap<u64, TeamReportLease>,
+    /// The bridge is gone: late handlers drop their lease instead of parking it.
+    closed: bool,
+}
+
+impl DeliveryWaits {
+    fn close(&mut self) -> Vec<TeamReportLease> {
+        self.closed = true;
+        self.hooks
+            .drain()
+            .chain(self.http.drain())
+            .map(|(_, lease)| lease)
+            .collect()
+    }
+}
+
+/// One frame for the runner plus the Team reports it hands to the agent, if any.
+struct BridgeOut {
+    frame: AgentBridgeDaemonFrame,
+    lease: Option<PendingConfirm>,
+}
+
+impl From<AgentBridgeDaemonFrame> for BridgeOut {
+    fn from(frame: AgentBridgeDaemonFrame) -> Self {
+        Self { frame, lease: None }
+    }
+}
+
+/// Legacy runners: confirm once the response frame was written, unless cancelled.
+struct PendingConfirm {
+    lease: TeamReportLease,
+    cancel: Arc<StreamCancel>,
+}
+
+/// Cancellation of one forwarded MCP stream by the runner.
+#[derive(Default)]
+pub(crate) struct StreamCancel {
+    cancelled: std::sync::atomic::AtomicBool,
+    notify: tokio::sync::Notify,
+}
+
+impl StreamCancel {
+    pub(crate) fn cancel(&self) {
+        self.cancelled
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.notify.notify_waiters();
+    }
+
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.cancelled.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub(crate) async fn cancelled(&self) {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.is_cancelled() {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+fn track_http_stream(
+    inflight: &Mutex<HashMap<u64, Arc<StreamCancel>>>,
+    stream_id: u64,
+) -> Arc<StreamCancel> {
+    let mut inflight = inflight.lock().expect("inflight streams");
+    // Entries whose handler finished hold the only remaining reference.
+    inflight.retain(|_, c| Arc::strong_count(c) > 1);
+    let cancel = Arc::new(StreamCancel::default());
+    inflight.insert(stream_id, Arc::clone(&cancel));
+    cancel
+}
+
+/// Per forwarded MCP call: where a Team report lease is parked until the response is
+/// written, and the runner's cancellation of the call.
+struct McpCallCtx {
+    lease: std::cell::RefCell<Option<TeamReportLease>>,
+    cancel: Arc<StreamCancel>,
+}
+
+tokio::task_local! {
+    static MCP_CALL_CTX: McpCallCtx;
 }
 
 /// Process a Layer 1 Hook event forwarded from a runner over L2.
@@ -562,6 +845,25 @@ pub fn handle_runner_hook_event(
     query: Option<&str>,
     body: &[u8],
 ) -> (u16, Vec<(String, String)>, Vec<u8>) {
+    let (status, headers, body, lease) =
+        handle_runner_hook_event_with(engine, bound_pane_id, query, body, HookReply::Immediate);
+    if let Some(lease) = lease {
+        lease.confirm();
+    }
+    (status, headers, body)
+}
+
+/// Hook HTTP reply (`status`, `headers`, `body`) plus Team reports awaiting confirmation.
+type HookHttpReply = (u16, Vec<(String, String)>, Vec<u8>, Option<TeamReportLease>);
+
+/// [`handle_runner_hook_event`] for a transport that confirms injected Team reports itself.
+pub(crate) fn handle_runner_hook_event_with(
+    engine: &TmatedEngine,
+    bound_pane_id: &str,
+    query: Option<&str>,
+    body: &[u8],
+    reply: HookReply,
+) -> HookHttpReply {
     let started = Instant::now();
     let params = parse_query_params(query);
     let agent_hint = params.get("agent").map(String::as_str);
@@ -592,6 +894,7 @@ pub fn handle_runner_hook_event(
                     400,
                     vec![("Content-Type".to_string(), "application/json".to_string())],
                     err,
+                    None,
                 );
             }
         }
@@ -600,7 +903,7 @@ pub fn handle_runner_hook_event(
     let mut event = parse_raw_agent_hook_payload(agent_hint, Some(bound_pane_id), &raw);
     // Strictly enforce runner-bound pane identity regardless of any payload fields.
     event.pane_id = bound_pane_id.to_string();
-    let resp = engine.process_agent_hook_event(&event);
+    let (resp, lease) = engine.process_agent_hook_event_with(&event, reply);
     let action = event
         .kind
         .map(hook_kind_label)
@@ -638,6 +941,7 @@ pub fn handle_runner_hook_event(
         200,
         vec![("Content-Type".to_string(), "application/json".to_string())],
         bytes,
+        lease,
     )
 }
 
@@ -773,7 +1077,25 @@ pub async fn handle_runner_http_request(
 impl TmatedEngine {
     /// Apply a normalized Layer 1 [`AgentHookEvent`] to session state, event bus,
     /// deterministic Team Chat turn completion, and invisible `additionalContext` draining.
+    /// Process a hook whose response is consumed in-process (tests, direct callers): any
+    /// injected Team reports are confirmed immediately.
     pub fn process_agent_hook_event(&self, event: &AgentHookEvent) -> AgentHookResponse {
+        let (response, lease) = self.process_agent_hook_event_with(event, HookReply::Immediate);
+        if let Some(lease) = lease {
+            lease.confirm();
+        }
+        response
+    }
+
+    /// Process a hook and report how its response will reach the agent. Hidden context is
+    /// only injected when a response is still awaited in time; Team reports injected into it
+    /// are returned as a lease that the transport confirms once the response left in time.
+    pub(crate) fn process_agent_hook_event_with(
+        &self,
+        event: &AgentHookEvent,
+        reply: HookReply,
+    ) -> (AgentHookResponse, Option<TeamReportLease>) {
+        let mut lease = None;
         let mut response = AgentHookResponse {
             ok: true,
             ..Default::default()
@@ -867,7 +1189,23 @@ impl TmatedEngine {
             && supports_hidden_context_injection(&event.agent_kind, event.kind)
         {
             self.enqueue_dynamic_scenario_context(event);
-            response.additional_context = self.agent_control.drain_context(&event.pane_id);
+            // A replayed hook (agent already got `{}`) keeps queued context for the next one.
+            if reply.awaits_response() {
+                let queued = self.agent_control.drain_context(&event.pane_id);
+                let reports = if reply.may_inject_reports() {
+                    self.reserve_team_reports_as_context(&event.pane_id)
+                        .map(|(text, l)| {
+                            lease = Some(l);
+                            text
+                        })
+                } else {
+                    None
+                };
+                response.additional_context = match (queued, reports) {
+                    (Some(a), Some(b)) => Some(format!("{a}\n\n{b}")),
+                    (a, b) => a.or(b),
+                };
+            }
         }
 
         self.emit_event(
@@ -887,7 +1225,7 @@ impl TmatedEngine {
             }),
         );
 
-        response
+        (response, lease)
     }
 
     /// Scenario-aware dynamic context injection (zero-noise pull-first):
@@ -1106,15 +1444,29 @@ fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "tmate_team_post",
-            "description": "Post a message into a Teammate Team Chat, triggering @mention routing with built-in hop guard.",
+            "description": "Post a report into a Teammate Team Chat. Reports never type into any terminal: @mentioned members, or the member whose request you are answering, receive it as hidden context on their next turn (or via tmate_team_inbox). Unaddressed reports without a verifiable reply stay in chat only. Set dispatch=true only to deliberately hand work to @mentioned members as a tracked terminal prompt (hop guard and approval apply).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "team_id": { "type": "string", "description": "Target Team ID." },
                     "body": { "type": "string", "description": "Message body (supports @alias mentions)." },
-                    "author": { "type": "string", "description": "Optional display name for the sending agent." }
+                    "author": { "type": "string", "description": "Optional display name for the sending agent." },
+                    "dispatch": { "type": "boolean", "description": "Explicitly dispatch work to @mentioned members as a terminal prompt (default false = non-interrupting report)." },
+                    "decision": { "type": "boolean", "description": "Ask the user to approve or reject via Needs You; the answer returns to your pane as a report. Mutually exclusive with dispatch." },
+                    "reply_to_message_id": { "type": "string", "description": "Optional Team message ID (tmsg-...) this report answers." },
+                    "reply_to_dispatch_id": { "type": "string", "description": "Optional dispatch ID (dsp-...) this report answers; must have been delivered to your pane." }
                 },
                 "required": ["team_id", "body"]
+            }
+        },
+        {
+            "name": "tmate_team_inbox",
+            "description": "Take Team reports addressed to your pane that have not been delivered yet; they are marked delivered once this response is sent. Optionally wait (event-driven, no polling) up to wait_s seconds for the next report.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "wait_s": { "type": "integer", "description": "Optional seconds to wait for a report when none is pending (max 20)." }
+                }
             }
         },
         {
@@ -1383,28 +1735,106 @@ async fn execute_mcp_tool(
                 pane_id: caller_pane.unwrap_or("mcp").to_string(),
                 label: author_label,
             };
+            let dispatch = args.get("dispatch").and_then(Value::as_bool) == Some(true);
+            let decision = args.get("decision").and_then(Value::as_bool) == Some(true);
+            if dispatch && decision {
+                return (
+                    "tmate_team_post: 'dispatch' and 'decision' are mutually exclusive".to_string(),
+                    true,
+                );
+            }
+            let opt_str = |key: &str| {
+                args.get(key)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            };
             match engine
                 .handle_request(wrap_envelope(ClientRequest::SendTeamMessage {
                     team_id: team_id.to_string(),
                     body: body.to_string(),
                     mentions: Vec::new(),
                     author: Some(author),
-                    reply_to_message_id: None,
+                    reply_to_message_id: opt_str("reply_to_message_id"),
                     hop_depth: 1,
+                    intent: Some(if dispatch {
+                        TeamPostIntent::Dispatch
+                    } else if decision {
+                        TeamPostIntent::Decision
+                    } else {
+                        TeamPostIntent::Report
+                    }),
+                    reply_to_dispatch_id: opt_str("reply_to_dispatch_id"),
                 }))
                 .await
             {
-                ClientResponse::TeamMessage(msg) => (
-                    serde_json::to_string_pretty(&json!({
+                ClientResponse::TeamMessage(msg) => {
+                    let mut out = json!({
                         "message_id": msg.id,
                         "team_id": msg.team_id,
                         "dispatches": msg.dispatches.len(),
-                    }))
-                    .unwrap_or_else(|_| "ok".to_string()),
+                        "report_recipients": msg.report_recipients,
+                    });
+                    if let Some(note) = chat_only_notice(&msg) {
+                        out["notice"] = json!(note);
+                    }
+                    (
+                        serde_json::to_string_pretty(&out).unwrap_or_else(|_| "ok".to_string()),
+                        false,
+                    )
+                }
+                ClientResponse::Error { message, .. } => (message, true),
+                _ => ("unexpected response posting team message".to_string(), true),
+            }
+        }
+        "tmate_team_inbox" => {
+            let Some(pane_id) = caller_pane.filter(|p| !p.is_empty()) else {
+                return (
+                    "tmate_team_inbox requires a Teammate pane".to_string(),
+                    true,
+                );
+            };
+            let wait_ms = args
+                .get("wait_s")
+                .and_then(Value::as_u64)
+                .map(|s| s.min(MCP_MAX_TAKE_WAIT_S).saturating_mul(1000));
+            let cancel = MCP_CALL_CTX.try_with(|c| Arc::clone(&c.cancel)).ok();
+            let take = engine.take_team_reports_leased(pane_id.to_string(), wait_ms, None);
+            let (resp, lease) = match cancel {
+                // The runner gave up on this call: never hand reports to an abandoned wait.
+                Some(cancel) => tokio::select! {
+                    r = take => r,
+                    _ = cancel.cancelled() => {
+                        return ("cancelled".to_string(), true);
+                    }
+                },
+                None => take.await,
+            };
+            if let Some(lease) = lease {
+                // Park the lease until the response is written; confirm now without a bridge.
+                // Several inbox calls in one MCP request share the response, so one lease.
+                let mut slot = Some(lease);
+                let _ = MCP_CALL_CTX.try_with(|c| {
+                    let mut parked = c.lease.borrow_mut();
+                    match (parked.as_mut(), slot.take()) {
+                        (Some(cur), Some(next)) => cur.absorb(next),
+                        (None, next) => *parked = next,
+                        (Some(_), None) => {}
+                    }
+                });
+                if let Some(lease) = slot {
+                    lease.confirm();
+                }
+            }
+            match resp {
+                ClientResponse::TeamReports(reports) => (
+                    serde_json::to_string_pretty(&json!({ "reports": reports }))
+                        .unwrap_or_else(|_| "ok".to_string()),
                     false,
                 ),
                 ClientResponse::Error { message, .. } => (message, true),
-                _ => ("unexpected response posting team message".to_string(), true),
+                _ => ("unexpected response taking team reports".to_string(), true),
             }
         }
         "tmate_dispatch_pane" => {

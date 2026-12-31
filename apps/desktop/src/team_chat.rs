@@ -1076,6 +1076,33 @@ impl TmateApp {
         .detach();
     }
 
+    /// Fetch pending Team reports (owner-authoritative) off the UI thread; only the newest
+    /// request may apply so out-of-order responses never resurrect delivered reports.
+    pub(crate) fn refresh_team_reports_async(&mut self, cx: &mut Context<Self>) {
+        self.team_reports_fetch_seq = self.team_reports_fetch_seq.wrapping_add(1);
+        let seq = self.team_reports_fetch_seq;
+        let client = self.client.clone();
+        let runtime = self.runtime.clone();
+        cx.spawn(async move |this, cx| {
+            let res = runtime
+                .spawn(async move { client.list_team_reports(None, None, false).await })
+                .await;
+            if let Ok(Ok(list)) = res {
+                let _ = this.update(cx, |this, cx| {
+                    if this.team_reports_fetch_seq != seq {
+                        return;
+                    }
+                    let next = pending_team_report_counts(&list);
+                    if next != this.pending_team_reports {
+                        this.pending_team_reports = next;
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
     pub(crate) fn apply_dispatch_update(&mut self, dispatch: Dispatch, cx: &mut Context<Self>) {
         let prev_status = self
             .dispatches
@@ -3090,7 +3117,9 @@ impl TmateApp {
         };
         let is_plain_note =
             matches!(msg.author, TeamMessageAuthor::User) && msg.dispatches.is_empty();
+        // Reports carry a forced hop depth (old-daemon guard) but were never forwarded.
         let is_hop_blocked = matches!(msg.author, TeamMessageAuthor::Member { .. })
+            && !msg.is_report()
             && msg.hop_depth >= 3
             && !msg.mentions.is_empty()
             && msg.dispatches.is_empty();
@@ -3154,6 +3183,32 @@ impl TmateApp {
                                             t(loc, TextKey::TeamHopLabel),
                                             msg.hop_depth
                                         )),
+                                )
+                            })
+                            .when(msg.is_report(), |el| {
+                                let chat_only = msg.report_recipients.is_empty();
+                                let tip = t(
+                                    loc,
+                                    if chat_only {
+                                        TextKey::TeamReportChatOnlyTooltip
+                                    } else {
+                                        TextKey::TeamReportPendingTooltip
+                                    },
+                                );
+                                el.child(
+                                    div()
+                                        .id(gpui::SharedString::from(format!("report-{}", msg.id)))
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded_sm()
+                                        .bg(cx.theme().secondary)
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(t(loc, TextKey::TeamReportBadge))
+                                        .tooltip(move |window, cx| {
+                                            gpui_kit::component::tooltip::Tooltip::new(tip)
+                                                .build(window, cx)
+                                        }),
                                 )
                             })
                             .when(is_hop_blocked, |el| {
@@ -3629,6 +3684,26 @@ impl TmateApp {
     }
 }
 
+/// Count undelivered Team reports per recipient pane.
+pub(crate) fn pending_team_report_counts(
+    reports: &[tmate_domain::TeamReportDelivery],
+) -> std::collections::HashMap<String, usize> {
+    let mut out = std::collections::HashMap::new();
+    for r in reports.iter().filter(|r| r.is_pending()) {
+        *out.entry(r.recipient_pane_id.clone()).or_insert(0) += 1;
+    }
+    out
+}
+
+/// Total pending Team reports addressed to any of `pane_ids`, if any.
+pub(crate) fn pending_reports_for_panes(
+    pending: &std::collections::HashMap<String, usize>,
+    pane_ids: &[&str],
+) -> Option<usize> {
+    let n: usize = pane_ids.iter().filter_map(|p| pending.get(*p)).sum();
+    (n > 0).then_some(n)
+}
+
 #[cfg(test)]
 mod tests {
     use super::atomic_mention_backspace_range;
@@ -3703,5 +3778,29 @@ mod tests {
         d.status = DispatchStatus::Done;
         d.last_activity_ms = Some(now_ms);
         assert!(!dispatch_is_actively_animating(&d, now_ms));
+    }
+
+    #[test]
+    fn pending_team_reports_count_only_undelivered_and_sum_per_workspace() {
+        let mk = |mid: &str, pane: &str, delivered: bool| tmate_domain::TeamReportDelivery {
+            message_id: mid.into(),
+            recipient_pane_id: pane.into(),
+            delivered_at_ms: delivered.then_some(1),
+            ..Default::default()
+        };
+        let counts = super::pending_team_report_counts(&[
+            mk("m1", "pane-a", false),
+            mk("m2", "pane-a", false),
+            mk("m3", "pane-b", true),
+            mk("m4", "pane-c", false),
+        ]);
+        assert_eq!(counts.get("pane-a"), Some(&2));
+        assert_eq!(counts.get("pane-b"), None);
+        assert_eq!(
+            super::pending_reports_for_panes(&counts, &["pane-a", "pane-c"]),
+            Some(3)
+        );
+        assert_eq!(super::pending_reports_for_panes(&counts, &["pane-b"]), None);
+        assert_eq!(super::pending_reports_for_panes(&counts, &[]), None);
     }
 }
