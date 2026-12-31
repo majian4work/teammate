@@ -31,6 +31,88 @@ FlatBuffers, new relay service or new routing topology. External MCP/HTTP, agent
 CLI `--json`, manifests and user configuration keep their own contracts; they are not
 internal JSON fallbacks.
 
+### 1.1 A Pane is a terminal session, not an agent
+
+Replace the overloaded `RuntimeKind` choice with three independent facts. The
+owning `tmated` resolves them; Desktop and CLI present them. These are domain
+concepts, not three new runner protocol types.
+
+| Fact | Examples | Lifetime |
+|---|---|---|
+| Execution environment | Host or a workspace's Dev Container | Selected at launch; reconnect to the same environment, never silently fall back to the host. |
+| Terminal session | Interactive login shell or an explicitly requested program | One PTY and root command per Pane. |
+| Observed agent | None, Copilot, Claude, another agent, or unknown | May change repeatedly within one session. An inconclusive probe is not an exit. |
+
+The normal workspace flow is **open shell → run an agent → exit to the same shell**.
+Starting a different agent does not change the Pane ID, Team membership or shell.
+A split inherits the environment and launch policy, not a detected foreground agent.
+Explicit direct launches (for example Self-Improve) remain possible: when the root
+program exits there need not be a shell to return to. During offline conversion,
+derive launch intent from the saved launch configuration, never from an agent label.
+
+### 1.2 Keep the host stable for the lifetime of the Pane
+
+`tmated` prepares the executable, argument vector, working directory, per-launch
+environment and initial terminal size. The runner executes this generic specification
+without deciding what a shell, agent or container is. It provides stable runner and
+child identity for reattachment. Guard observations against PID reuse and stale
+runner bindings.
+
+| Owner | Responsibilities |
+|---|---|
+| `tmate-runner` on the host | Own PTY/ConPTY and the launched process, resize, exit and termination, raw I/O, byte offsets, bounded replay, minimum VT recovery state and mandatory terminal replies. Keep the authenticated per-pane loopback endpoint, transparent HTTP transport, bounded offline hook queue, cancellation and transport receipts. |
+| Owning `tmated` | Prepare shell integration and agent wrappers; interpret hooks, MCP, approvals and delivery semantics. Detect agents and working directories, interpret shell OSC events, update workspace state, serve history queries and search. Use host or container observations as appropriate, not one busy polling loop per Pane. |
+| Desktop | Render text and cursor, handle IME, selection and search interaction. No process discovery, container orchestration or authority over shared state. |
+
+Keep the L2 codec and minimal terminal core independent of L1/L3 generated types,
+business-domain models, agent adapters, container engines, SQLite, Mesh and GUI
+dependencies. Admit new runner logic only when it requires a host-owned resource
+or is necessary to preserve continuity while `tmated` is absent. No additional
+resident process, hot-loaded plugin or live process-image replacement is required.
+Within Epoch 2, new panes use the installed runner; existing runners keep their
+original executable and reconnect to the upgraded daemon.
+
+**A byte ring is not a screen.** On reconnect, replay from the acknowledged offset
+when available. If the ring wrapped, report the gap and resume from a consistent
+screen snapshot and matching byte offset, including cursor, modes and alternate
+screen. Do not parse a truncated suffix as a complete session or replay terminal
+side effects twice. The runner must answer necessary ConPTY queries even headless.
+Keep bounded history capture in the runner until an alternative demonstrates the
+same scrollback retention through daemon downtime. Moving search and pagination
+policy to `tmated` is not permission to discard history or duplicate it per client.
+
+### 1.3 Dev Containers are environments, not hosts for the runner
+
+On the workspace's server, `tmated` uses `crates/devcontainer` to inspect configuration
+and engine availability, resolve the intended running container, and coordinate
+build, start, reuse and explicit rebuild. Bind the workspace by stable ID, not its
+display name or directory alone. Revalidate the container instance before attaching.
+Multiple panes may share one container, each with its own host-side runner and
+interactive `exec` session:
+
+```text
+host runner A → docker exec -it … → container shell A → manually launched agent
+host runner B → docker exec -it … → container shell B → build or test command
+```
+
+The runner holds the host-side `exec` client, not the container engine or the
+in-container shell PID. Closing a pane ends its session, not the shared container.
+Restarting `tmated` must not stop the container or rerun its creation hooks.
+Stopping or rebuilding the container can terminate every attached session: identify
+affected panes before an explicit destructive operation, report the interruption
+and offer a fresh session, never claim the old processes survived.
+
+`tmated` resolves container user, shell, path mappings, environment, read-only
+aliases and pane-scoped integration files. Never modify global shell/agent settings
+or mount host `~/.ssh` or the entire data directory. A host PID does not identify
+the agent inside a container. Use container-aware probes or authenticated hooks.
+Container loopback is not host loopback: verify a reachable, authenticated path
+to the pane endpoint per engine/platform before advertising hook or MCP support.
+Do not assume `host.docker.internal` alone suffices, expose the endpoint on all
+interfaces, or silently weaken authentication. The transport choice and supported
+Dev Container features require separate validation; this is not a claim of full
+Dev Container specification support.
+
 ## 2. Connection and frame contract
 
 Authenticate the transport before trusting a peer identity. The first exchange is L0
@@ -221,6 +303,14 @@ historical fixtures and retire compatibility code only at the documented sunset.
 - **Continuity:** verify split reads, frame limits, backpressure, cancellation,
   reconnect/resync, byte-exact PTY replay, old Epoch 2 runner reattach, queued hook
   drain, abandoned inbox waits and Team reports with an unsubmitted IME draft.
+- **Host boundary:** on Windows and Linux, start headless, launch and exit two
+  agents in succession in one login shell, and restart `tmated` during output
+  exceeding the ring capacity. Verify shell identity, screen recovery, scrollback,
+  working directory and no duplicate input. Test explicit direct launch separately.
+- **Container boundary:** test two panes sharing a container, closing one, daemon
+  restart, container replacement, unavailable engine and unreachable hook endpoint.
+  Verify the surviving session, correct path mapping, no host fallback and no
+  cross-pane delivery. Test workspaces sharing a directory but not a container.
 - **Recovery:** rehearse a foreign epoch, unavailable daemon, failed conversion,
   failed first activation and SSH/local restore in isolated sandboxes. Verify no
   auto-spawn loop, no silently closed runner and no lost pending record.

@@ -249,3 +249,10 @@ This log records every user-approved architectural or ownership change governed 
 - **Previous design**: The 2026-12-31 Team replies decision limited changes to L1/L3/storage; reports were marked delivered when `tmated` built the hook/inbox response, so replayed hooks, runner sync timeouts and abandoned waits lost them.
 - **Reason**: Simplest reliable way to tell "notified" from "delivered" without guessing deadlines; L2 frames are additive and ignored by older peers (`#[serde(other)]`). Delivery is at-least-once in rare crashes, never silently lost.
 - **Approver**: `@majian4work` (user: "L2改动就动啊。L0才需要谨慎评估")
+
+## 2026-12-31 — Epoch 2 minimal pane host and execution environments (design only)
+
+- **Decision**: [Epoch 2 §§1.1–1.3](EPOCH2.md#11-a-pane-is-a-terminal-session-not-an-agent) separates execution environment, terminal session and observed agent. The host runner retains PTY and transport continuity; `tmated` owns launch policy, agent and shell interpretation, search and Dev Container orchestration. Each container pane holds a separate `exec` session, not the container lifecycle.
+- **Previous design**: Epoch 1 mixes shells, agents and Dev Containers in `RuntimeKind`; the runner also interprets shell metadata, detects agents and searches history.
+- **Reason**: Let shell, agent and container integrations evolve without replacing live PTY hosts or interrupting sibling panes.
+- **Approver**: `@majian4work` (user)
