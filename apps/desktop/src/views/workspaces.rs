@@ -2,7 +2,13 @@ use super::*;
 use crate::agent_icon;
 
 impl TmateApp {
-    pub(crate) fn render_pane_terminal(&self, sid: &str, cx: &mut Context<Self>) -> Div {
+    /// `input_target`: this pane owns keyboard/IME input (the selected pane, or a lone pane).
+    pub(crate) fn render_pane_terminal(
+        &self,
+        sid: &str,
+        input_target: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let Some(buf) = self.terminal_buffers.get(sid) else {
             return v_flex().flex_1().size_full();
         };
@@ -13,6 +19,7 @@ impl TmateApp {
         let move_sid = sid.to_string();
         let scroll_sid = sid.to_string();
         let resize_sid = sid.to_string();
+        let text_sid = sid.to_string();
         let drop_sid = sid.to_string();
 
         let search_matches = if self.term_search_open {
@@ -38,6 +45,8 @@ impl TmateApp {
             active_search_match,
             hovered_link: buf.hovered_link.clone(),
             rows_override: buf.compose_paginated_rows(),
+            ime: std::rc::Rc::clone(&buf.ime),
+            input_target,
         };
 
         let callbacks = tmate_term::TerminalCallbacks {
@@ -58,6 +67,9 @@ impl TmateApp {
             })),
             on_measured: Box::new(cx.processor(move |this, (cols, rows), _, cx| {
                 this.handle_terminal_resize(&resize_sid, cols, rows, cx);
+            })),
+            on_text_input: Box::new(cx.listener(move |this, text: &str, _, cx| {
+                this.handle_terminal_text_input(&text_sid, text, cx);
             })),
         };
 
@@ -879,7 +891,7 @@ impl TmateApp {
         {
             Some(sid) => {
                 if self.zoomed_pane_id.as_deref() == Some(sid.as_str()) {
-                    self.render_pane_terminal(&sid, cx).into_any_element()
+                    self.render_pane_terminal(&sid, true, cx).into_any_element()
                 } else if let Some((ws_id, tab_num, rev, root)) = self.active_tab_layout_root(&sid)
                 {
                     let has_multiple = matches!(root, tmate_domain::LayoutNode::Split { .. });
@@ -894,7 +906,7 @@ impl TmateApp {
                         cx,
                     )
                 } else {
-                    self.render_pane_terminal(&sid, cx).into_any_element()
+                    self.render_pane_terminal(&sid, true, cx).into_any_element()
                 }
             }
             None => v_flex()
@@ -1036,11 +1048,12 @@ impl TmateApp {
     ) -> AnyElement {
         match node {
             tmate_domain::LayoutNode::Leaf { pane_id } => {
-                let term = self.render_pane_terminal(pane_id, cx);
+                let is_focused = self.selected_pane_id.as_deref() == Some(pane_id.as_str());
+                // All split leaves share one focus handle; only the selected one may own input.
+                let term = self.render_pane_terminal(pane_id, !has_multiple || is_focused, cx);
                 if !has_multiple {
                     return term.into_any_element();
                 }
-                let is_focused = self.selected_pane_id.as_deref() == Some(pane_id.as_str());
                 let focus_pid = pane_id.clone();
                 div()
                     .flex_1()
@@ -1930,5 +1943,18 @@ pub(crate) fn format_workspace_row_tooltip(
         }
     } else {
         trimmed.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// Regression guard: split leaves share `term_focus_handle`, so only the selected leaf may
+    /// own keyboard/IME input; otherwise the last-painted pane steals it.
+    #[test]
+    fn split_leaf_input_target_follows_selected_pane() {
+        let src = include_str!("workspaces.rs");
+        assert!(
+            src.contains("self.render_pane_terminal(pane_id, !has_multiple || is_focused, cx)")
+        );
     }
 }

@@ -17,6 +17,9 @@ use super::grid::{
     GridCursor, HoveredLink, RenderRow, SearchMatch, SelectionRange, TermCursorShape, TermGrid,
     UnderlineKind,
 };
+use super::ime::{
+    SharedImeState, SharedTextInputCallback, TerminalInputHandler, TextInputCallback,
+};
 
 /// Last painted cell geometry for a terminal pane, used to convert mouse pixel positions into
 /// exact `(row, col)` viewport cells.
@@ -66,6 +69,12 @@ pub struct TerminalRenderOptions {
     /// Optional pre-composited `(rows, virtual_display_offset)` when viewing paginated runner
     /// history above the local `TermGrid` window.
     pub rows_override: Option<(Vec<RenderRow>, usize)>,
+    /// Per-pane IME composition state (painted at the cursor while composing).
+    pub ime: SharedImeState,
+    /// Whether this pane owns keyboard and IME input. Every visible pane shares one focus
+    /// handle and GPUI routes keys/IME to the last element that claims it, so exactly one
+    /// visible terminal (the selected pane) must set this.
+    pub input_target: bool,
 }
 
 /// Event callback signature used by [`TerminalCallbacks`].
@@ -81,6 +90,8 @@ pub struct TerminalCallbacks {
     pub on_mouse_move: EventCallback<MouseMoveEvent>,
     pub on_scroll: EventCallback<ScrollEvent>,
     pub on_measured: MeasuredCallback,
+    /// Text committed through the platform input method (IME), to be written to the PTY.
+    pub on_text_input: TextInputCallback,
 }
 
 /// Pick the best monospace terminal font from the system's installed fonts.
@@ -165,6 +176,8 @@ struct TerminalSnapshot {
     search_matches: Vec<SearchMatch>,
     active_search_match: Option<usize>,
     hovered_link: Option<HoveredLink>,
+    ime: SharedImeState,
+    input_target: bool,
 }
 
 /// Render a live [`TermGrid`] as a colored terminal viewport, and wire up keyboard/mouse/resize
@@ -180,7 +193,8 @@ pub fn render_terminal(
         (
             override_rows,
             GridCursor {
-                row: 0,
+                // Live cursor is off-screen while paging virtual history.
+                row: usize::MAX,
                 col: 0,
                 visible: false,
                 shape: TermCursorShape::Hidden,
@@ -208,6 +222,8 @@ pub fn render_terminal(
         search_matches: opts.search_matches,
         active_search_match: opts.active_search_match,
         hovered_link: opts.hovered_link,
+        ime: opts.ime,
+        input_target: opts.input_target,
     };
 
     type SharedEventCb<E> = Rc<dyn Fn(&E, &mut Window, &mut App)>;
@@ -220,9 +236,13 @@ pub fn render_terminal(
     let on_mouse_up_right = Rc::clone(&on_mouse_up);
 
     let on_measured: SharedMeasuredCallback = Rc::from(callbacks.on_measured);
+    let on_text_input: SharedTextInputCallback = Rc::from(callbacks.on_text_input);
 
-    gpui::div()
-        .flex_1()
+    let mut root = gpui::div();
+    if snapshot.input_target {
+        root = root.track_focus(&focus_handle);
+    }
+    root.flex_1()
         .size_full()
         .min_w_0()
         .min_h_0()
@@ -231,7 +251,6 @@ pub fn render_terminal(
         } else {
             CursorStyle::IBeam
         })
-        .track_focus(&focus_handle)
         .overflow_hidden()
         .on_key_down(move |ev, w, cx| (callbacks.on_key_down)(ev, w, cx))
         .on_mouse_down(MouseButton::Left, move |ev, w, cx| on_mouse_down(ev, w, cx))
@@ -254,22 +273,49 @@ pub fn render_terminal(
             gpui::canvas(
                 move |_bounds, _window, _cx| (),
                 move |bounds, _state, window, cx| {
-                    paint_terminal(&snapshot, bounds, window, cx, &on_measured);
+                    let owns_input = owns_text_input(
+                        snapshot.input_target,
+                        snapshot.focus_handle.is_focused(window),
+                    );
+                    if !owns_input {
+                        // A composition never outlives terminal focus or pane selection.
+                        snapshot.ime.borrow_mut().clear();
+                    }
+                    let caret_bounds = paint_terminal(&snapshot, bounds, window, cx, &on_measured);
+                    if owns_input {
+                        window.handle_input(
+                            &snapshot.focus_handle,
+                            TerminalInputHandler {
+                                ime: Rc::clone(&snapshot.ime),
+                                caret_bounds,
+                                on_text_input,
+                            },
+                            cx,
+                        );
+                    }
                 },
             )
             .size_full(),
         )
 }
 
+/// Only the input-target pane, while the shared terminal focus handle is focused, may register
+/// the platform input handler; otherwise IME text could land in a non-selected split pane.
+fn owns_text_input(input_target: bool, focused: bool) -> bool {
+    input_target && focused
+}
+
+/// Paints the terminal and returns the window-space bounds of the cursor cell, which anchor the
+/// IME composition text and candidate window.
 fn paint_terminal(
     snapshot: &TerminalSnapshot,
     bounds: Bounds<Pixels>,
     window: &mut Window,
     cx: &mut App,
     on_measured: &SharedMeasuredCallback,
-) {
+) -> Bounds<Pixels> {
     if bounds.size.width <= px(1.0) || bounds.size.height <= px(1.0) {
-        return;
+        return bounds;
     }
 
     let default_fg = rgb_to_hsla(super::palette::DEFAULT_FG);
@@ -594,11 +640,78 @@ fn paint_terminal(
             TermCursorShape::Hidden => {}
         }
     }
+
+    // 6. IME composition (preedit) text at the cursor, and the caret anchor for the candidate
+    //    window. Composition is display-only: nothing reaches the PTY until the IME commits.
+    //    When the live cursor is scrolled off-screen, anchor at the start of the last visible row.
+    let last_row = snapshot.rows.len().saturating_sub(1);
+    let (caret_row, caret_col) = if snapshot.cursor.row <= last_row {
+        (
+            snapshot.cursor.row,
+            snapshot.cursor.col.min(cols.saturating_sub(1)),
+        )
+    } else {
+        (last_row, 0)
+    };
+    let mut caret_x = origin_x + cell_width * caret_col as f32;
+    let caret_y = origin_y + line_height * caret_row as f32;
+    let ime = snapshot.ime.borrow();
+    if ime.is_composing() && snapshot.focus_handle.is_focused(window) {
+        let preedit = ime.preedit().to_string();
+        let run = TextRun {
+            len: preedit.len(),
+            font: snapshot.font.clone(),
+            color: default_fg,
+            background_color: None,
+            underline: Some(gpui::UnderlineStyle {
+                thickness: px(1.0),
+                color: Some(snapshot.accent),
+                wavy: false,
+            }),
+            strikethrough: None,
+        };
+        let shaped =
+            window
+                .text_system()
+                .shape_line(preedit.into(), snapshot.font_size, &[run], None);
+        let width = shaped.width().max(cell_width);
+        // Keep long compositions inside the viewport instead of clipping at the right edge.
+        let max_x = (origin_x + inner_width - width).max(origin_x);
+        caret_x = caret_x.min(max_x);
+        window.paint_quad(fill(
+            Bounds {
+                origin: point(caret_x, caret_y),
+                size: size(width, line_height),
+            },
+            default_bg,
+        ));
+        let _ = shaped.paint(
+            point(caret_x, caret_y),
+            line_height,
+            TextAlign::Left,
+            None,
+            window,
+            cx,
+        );
+    }
+
+    Bounds {
+        origin: point(caret_x, caret_y),
+        size: size(cell_width, line_height),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_focused_input_target_owns_text_input() {
+        assert!(owns_text_input(true, true));
+        assert!(!owns_text_input(false, true));
+        assert!(!owns_text_input(true, false));
+        assert!(!owns_text_input(false, false));
+    }
 
     #[test]
     fn resolve_terminal_font_prefers_base_nerd_font() {

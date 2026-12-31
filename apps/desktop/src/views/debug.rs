@@ -564,7 +564,7 @@ impl TmateApp {
                 );
 
             let terminal_body = match self.terminal_buffers.get(&sid) {
-                Some(_) => self.render_pane_terminal(&sid, cx),
+                Some(_) => self.render_pane_terminal(&sid, true, cx),
                 None => v_flex()
                     .flex_1()
                     .size_full()
