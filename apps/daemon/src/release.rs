@@ -472,6 +472,7 @@ pub(crate) fn probe_binary_version(bin: &Path) -> Option<String> {
     parse_binary_version_output(&text)
 }
 
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn parse_version_pair(ver: &str) -> Option<(u64, u64)> {
     let mut parts = ver.trim().split('.');
     let maj = parts.next()?.parse::<u64>().ok()?;
@@ -498,6 +499,7 @@ pub(crate) fn is_desktop_binary_name(name: &str) -> bool {
 
 /// Parse the highest `GLIBC_X.Y` version requirement recorded in an ELF64 `.gnu.version_r`
 /// (`SHT_GNU_VERNEED`) section without invoking external tools or executing the binary.
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn parse_elf_max_glibc_version(bytes: &[u8]) -> Option<(u64, u64)> {
     const ELF_MAGIC: &[u8; 4] = b"\x7fELF";
     const ELFCLASS64: u8 = 2;
@@ -604,6 +606,7 @@ pub(crate) fn parse_elf_max_glibc_version(bytes: &[u8]) -> Option<(u64, u64)> {
     best
 }
 
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn check_desktop_glibc_compat(
     name: &str,
     required: (u64, u64),
