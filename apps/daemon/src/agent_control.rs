@@ -66,6 +66,14 @@ struct SeenHookWindow {
     order: VecDeque<u64>,
 }
 
+/// Ordered agent turn lifecycle event broadcast on a single FIFO channel so
+/// `TurnStarted` and `TurnCompleted` for the same pane always preserve causal order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TurnEvent {
+    Started(String),
+    Completed(String),
+}
+
 /// In-memory Layer 1/2 runtime state held by `TmatedEngine`.
 pub struct AgentControlRuntime {
     pending_context: Mutex<HashMap<String, Vec<QueuedContextItem>>>,
@@ -75,22 +83,19 @@ pub struct AgentControlRuntime {
     /// Panes currently inside an active agent turn (`TurnStarted` without `TurnCompleted`).
     in_turn_panes: Mutex<HashSet<String>>,
     diagnostics: Mutex<DiagnosticsState>,
-    turn_started_tx: broadcast::Sender<String>,
-    turn_completed_tx: broadcast::Sender<String>,
+    turn_event_tx: broadcast::Sender<TurnEvent>,
 }
 
 impl Default for AgentControlRuntime {
     fn default() -> Self {
-        let (turn_started_tx, _) = broadcast::channel(256);
-        let (turn_completed_tx, _) = broadcast::channel(256);
+        let (turn_event_tx, _) = broadcast::channel(512);
         Self {
             pending_context: Mutex::new(HashMap::new()),
             bootstrapped_panes: Mutex::new(HashSet::new()),
             seen_hooks: Mutex::new(HashMap::new()),
             in_turn_panes: Mutex::new(HashSet::new()),
             diagnostics: Mutex::new(DiagnosticsState::default()),
-            turn_started_tx,
-            turn_completed_tx,
+            turn_event_tx,
         }
     }
 }
@@ -172,11 +177,9 @@ impl AgentControlRuntime {
                 .expect("agent_control in_turn_panes lock");
             set.insert(pane_id.to_string());
         }
-        let _ = self.turn_started_tx.send(pane_id.to_string());
-    }
-
-    pub fn subscribe_turn_started(&self) -> broadcast::Receiver<String> {
-        self.turn_started_tx.subscribe()
+        let _ = self
+            .turn_event_tx
+            .send(TurnEvent::Started(pane_id.to_string()));
     }
 
     pub fn is_in_turn(&self, pane_id: &str) -> bool {
@@ -195,11 +198,13 @@ impl AgentControlRuntime {
                 .expect("agent_control in_turn_panes lock");
             set.remove(pane_id);
         }
-        let _ = self.turn_completed_tx.send(pane_id.to_string());
+        let _ = self
+            .turn_event_tx
+            .send(TurnEvent::Completed(pane_id.to_string()));
     }
 
-    pub fn subscribe_turn_completed(&self) -> broadcast::Receiver<String> {
-        self.turn_completed_tx.subscribe()
+    pub fn subscribe_turn_events(&self) -> broadcast::Receiver<TurnEvent> {
+        self.turn_event_tx.subscribe()
     }
 
     /// Record a strictly sanitized, metadata-only Layer 1 Hook or Layer 2 MCP diagnostic event.
