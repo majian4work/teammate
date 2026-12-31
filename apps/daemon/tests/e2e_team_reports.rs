@@ -1,0 +1,702 @@
+//! Non-interrupting Team reports: delivery contract over real local IPC.
+//!
+//! A report never creates a dispatch or writes to any PTY; recipients come only from explicit
+//! mentions or verified reply correlation; the owner keeps reports pending across restarts
+//! until supported hook context or an explicit inbox take delivers them.
+
+use std::time::Duration;
+use tempfile::tempdir;
+use tmate_client::{ClientOptions, TmateClient};
+use tmate_domain::{PaneRecord, RuntimeKind, TeamMember, TeamMessageAuthor};
+use tmate_protocol::{AgentHookEvent, AgentHookEventKind};
+use tmated::{DaemonConfig, TmatedEngine, default_ipc_endpoint, run_daemon};
+
+struct Harness {
+    engine: std::sync::Arc<TmatedEngine>,
+    client: TmateClient,
+    task: tokio::task::JoinHandle<Result<(), tmated::ServerError>>,
+}
+
+async fn start(data_dir: &std::path::Path, config_dir: &std::path::Path) -> Harness {
+    let ipc = default_ipc_endpoint(data_dir, true);
+    let engine = TmatedEngine::initialize(DaemonConfig {
+        data_dir: data_dir.to_path_buf(),
+        config_dir: config_dir.to_path_buf(),
+        ipc_endpoint: ipc.clone(),
+        mesh_listen_addr: "127.0.0.1:0".into(),
+        sandbox_mode: true,
+        node_name: None,
+        runner_binary: tmated::find_sibling_runner_binary(),
+        repo_root_hint: None,
+    })
+    .await
+    .unwrap();
+    let task = tokio::spawn(run_daemon(engine.clone()));
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let client = TmateClient::new(ClientOptions {
+        ipc_endpoint: ipc,
+        data_dir: Some(data_dir.to_path_buf()),
+        sandbox_mode: true,
+        auto_spawn: false,
+        daemon_binary: None,
+    });
+    Harness {
+        engine,
+        client,
+        task,
+    }
+}
+
+async fn shell_pane(client: &TmateClient, dir: &std::path::Path, name: &str) -> PaneRecord {
+    std::fs::create_dir_all(dir).unwrap();
+    client
+        .create_pane(
+            "local".into(),
+            dir.to_string_lossy().to_string(),
+            Some(name.into()),
+            None,
+            RuntimeKind::LoginShell,
+            false,
+            vec![],
+            None,
+            vec![],
+        )
+        .await
+        .unwrap()
+}
+
+fn member(p: &PaneRecord, alias: &str) -> TeamMember {
+    TeamMember {
+        id: String::new(),
+        server_id: "local".into(),
+        workspace_id: p.workspace_id.clone(),
+        pane_id: Some(p.id.clone()),
+        alias: alias.into(),
+        role_label: String::new(),
+        local_dirty: false,
+        extra: Default::default(),
+    }
+}
+
+fn author(p: &PaneRecord, label: &str) -> TeamMessageAuthor {
+    TeamMessageAuthor::Member {
+        server_id: "local".into(),
+        pane_id: p.id.clone(),
+        label: label.into(),
+    }
+}
+
+async fn terminal_bytes(client: &TmateClient, pane: &PaneRecord) -> Vec<u8> {
+    client
+        .read_terminal(pane.id.clone(), 0)
+        .await
+        .map(|c| c.data)
+        .unwrap_or_default()
+}
+
+/// Wait until the shell's own startup output stops changing, so later comparisons only see
+/// bytes caused by the test.
+async fn settled_terminal_bytes(client: &TmateClient, pane: &PaneRecord) -> Vec<u8> {
+    let mut last = terminal_bytes(client, pane).await;
+    for _ in 0..40 {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let next = terminal_bytes(client, pane).await;
+        if next == last && !next.is_empty() {
+            return next;
+        }
+        last = next;
+    }
+    last
+}
+
+#[tokio::test]
+async fn team_reports_never_touch_pty_and_route_only_by_verified_correlation() {
+    let tmp = tempdir().unwrap();
+    let data_dir = tmp.path().join("data");
+    let config_dir = tmp.path().join("config");
+    let h = start(&data_dir, &config_dir).await;
+    let client = &h.client;
+
+    let alpha = shell_pane(client, &tmp.path().join("a"), "alpha").await;
+    let beta = shell_pane(client, &tmp.path().join("b"), "beta").await;
+    let outsider = shell_pane(client, &tmp.path().join("c"), "outsider").await;
+    let team = client
+        .create_team(
+            "reports".into(),
+            String::new(),
+            vec![member(&alpha, "alpha"), member(&beta, "beta")],
+        )
+        .await
+        .unwrap();
+    let beta_before = settled_terminal_bytes(client, &beta).await;
+
+    // 1. A mention report reaches beta's inbox without any dispatch or PTY bytes, including
+    //    multi-line CJK bodies and back-to-back reports.
+    let body = "@beta 构建已通过\n第二行：请稍后查看";
+    let mut report_ids = Vec::new();
+    for i in 0..3 {
+        let msg = client
+            .post_team_report(
+                team.id.clone(),
+                format!("{body} #{i}"),
+                author(&alpha, "alpha"),
+                None,
+                None,
+                1,
+                tmate_domain::TeamPostIntent::Report,
+            )
+            .await
+            .unwrap();
+        assert!(msg.is_report());
+        assert!(msg.dispatches.is_empty(), "reports must never dispatch");
+        assert_eq!(msg.report_recipients, vec![beta.id.clone()]);
+        report_ids.push(msg.id);
+    }
+    assert!(client.list_dispatches(None, None).await.unwrap().is_empty());
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    let beta_after = terminal_bytes(client, &beta).await;
+    assert!(!String::from_utf8_lossy(&beta_after).contains("构建已通过"));
+    assert_eq!(
+        beta_before, beta_after,
+        "a report must not write a single byte to the recipient PTY"
+    );
+    let pending = client
+        .list_team_reports(Some(team.id.clone()), Some(beta.id.clone()), false)
+        .await
+        .unwrap();
+    assert_eq!(
+        pending
+            .iter()
+            .map(|d| d.message_id.clone())
+            .collect::<Vec<_>>(),
+        report_ids
+    );
+
+    // 2. An unaddressed report without verifiable correlation stays chat-only (no guessing).
+    let chat_only = client
+        .post_team_report(
+            team.id.clone(),
+            "status: idle".into(),
+            author(&beta, "beta"),
+            None,
+            None,
+            1,
+            tmate_domain::TeamPostIntent::Report,
+        )
+        .await
+        .unwrap();
+    assert!(chat_only.report_recipients.is_empty());
+    assert!(chat_only.dispatches.is_empty());
+
+    // 3. A non-member mention target and forged authors never receive or send reports.
+    let forged = client
+        .post_team_report(
+            team.id.clone(),
+            "@alpha hi".into(),
+            TeamMessageAuthor::Member {
+                server_id: "node-somebody-else".into(),
+                pane_id: beta.id.clone(),
+                label: "beta".into(),
+            },
+            None,
+            None,
+            1,
+            tmate_domain::TeamPostIntent::Report,
+        )
+        .await;
+    assert!(forged.is_err(), "author server must match the caller node");
+    let from_outsider = client
+        .post_team_report(
+            team.id.clone(),
+            "answer".into(),
+            author(&outsider, "outsider"),
+            Some(report_ids[0].clone()),
+            None,
+            1,
+            tmate_domain::TeamPostIntent::Report,
+        )
+        .await
+        .unwrap();
+    assert!(
+        from_outsider.report_recipients.is_empty(),
+        "unverified non-member senders stay chat-only"
+    );
+
+    // 4. A direct reply without a mention, correlated by message ID, wakes alpha's waiter
+    //    event-driven and is delivered exactly once.
+    let waiter_client = TmateClient::new(ClientOptions {
+        ipc_endpoint: default_ipc_endpoint(&data_dir, true),
+        data_dir: Some(data_dir.clone()),
+        sandbox_mode: true,
+        auto_spawn: false,
+        daemon_binary: None,
+    });
+    let alpha_id = alpha.id.clone();
+    let waiter = tokio::spawn(async move {
+        waiter_client
+            .take_team_reports(alpha_id, Some(10_000))
+            .await
+            .unwrap()
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let started = std::time::Instant::now();
+    let reply = client
+        .post_team_report(
+            team.id.clone(),
+            "收到，已处理".into(),
+            author(&beta, "beta"),
+            Some(report_ids[0].clone()),
+            None,
+            2,
+            tmate_domain::TeamPostIntent::Report,
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply.report_recipients, vec![alpha.id.clone()]);
+    let woken = tokio::time::timeout(Duration::from_secs(5), waiter)
+        .await
+        .expect("waiter must wake on the report event")
+        .unwrap();
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert_eq!(woken.len(), 1);
+    assert_eq!(woken[0].message_id, reply.id);
+    assert!(
+        client
+            .take_team_reports(alpha.id.clone(), None)
+            .await
+            .unwrap()
+            .is_empty(),
+        "delivered reports are never handed out twice"
+    );
+
+    // 5. Dispatch-ID correlation is distinct from message IDs and requires the dispatch to
+    //    have been delivered to the sender pane.
+    let bad = client
+        .post_team_report(
+            team.id.clone(),
+            "done".into(),
+            author(&beta, "beta"),
+            None,
+            Some("dsp-does-not-exist".into()),
+            1,
+            tmate_domain::TeamPostIntent::Report,
+        )
+        .await;
+    assert!(bad.is_err());
+
+    // 6. A pre-report CLI/MCP member post (no `intent`) is handled as a report even when it
+    //    mentions a member below the hop limit: it never falls back to a PTY dispatch.
+    let legacy_member_post = client
+        .send_team_message(
+            team.id.clone(),
+            "@beta legacy member post".into(),
+            vec![],
+            Some(author(&alpha, "alpha")),
+            None,
+            1,
+        )
+        .await
+        .unwrap();
+    assert!(legacy_member_post.dispatches.is_empty());
+    assert!(legacy_member_post.is_report());
+    assert_eq!(legacy_member_post.report_recipients, vec![beta.id.clone()]);
+
+    // Explicit member dispatch (`team post --dispatch`) keeps the dispatch path, and an
+    // unaddressed report from the dispatched pane returns to the originating pane.
+    let explicit = client
+        .dispatch_team_message(
+            team.id.clone(),
+            "@beta echo explicit".into(),
+            author(&alpha, "alpha"),
+            None,
+            1,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        explicit.dispatches.len(),
+        1,
+        "explicit dispatch stays available"
+    );
+    // Implicit active-dispatch correlation is covered by the daemon unit test
+    // `unaddressed_report_returns_to_member_that_dispatched_the_active_task`.
+    // A user-authored task (CLI `team send`) gives no pane to answer; never guess one.
+    let user_task = client
+        .send_team_message(
+            team.id.clone(),
+            "@beta user task".into(),
+            vec![],
+            None,
+            None,
+            0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(user_task.dispatches.len(), 1);
+    let user_reply = client
+        .post_team_report(
+            team.id.clone(),
+            "user task done".into(),
+            author(&beta, "beta"),
+            Some(user_task.id.clone()),
+            None,
+            2,
+            tmate_domain::TeamPostIntent::Report,
+        )
+        .await
+        .unwrap();
+    assert!(user_reply.report_recipients.is_empty());
+    let dsp = explicit.dispatches[0].clone();
+    let dsp_reply = client
+        .post_team_report(
+            team.id.clone(),
+            "explicit dispatch finished".into(),
+            author(&beta, "beta"),
+            None,
+            Some(dsp.id.clone()),
+            2,
+            tmate_domain::TeamPostIntent::Report,
+        )
+        .await
+        .unwrap();
+    assert_eq!(dsp_reply.report_recipients, vec![alpha.id.clone()]);
+    assert_eq!(
+        dsp_reply.reply_to_dispatch_id.as_deref(),
+        Some(dsp.id.as_str())
+    );
+    assert_eq!(
+        dsp_reply.reply_to_message_id.as_deref(),
+        Some(explicit.id.as_str())
+    );
+    let wrong_pane = client
+        .post_team_report(
+            team.id.clone(),
+            "not mine".into(),
+            author(&alpha, "alpha"),
+            None,
+            Some(dsp.id.clone()),
+            2,
+            tmate_domain::TeamPostIntent::Report,
+        )
+        .await;
+    assert!(
+        wrong_pane.is_err(),
+        "only the pane that received the dispatch may answer it"
+    );
+
+    // 7. Supported hook context delivers pending reports and marks them delivered only then.
+    let unsupported = h.engine.process_agent_hook_event(&AgentHookEvent {
+        pane_id: beta.id.clone(),
+        agent_kind: "copilot".into(),
+        kind: Some(AgentHookEventKind::ToolStarted),
+        ..Default::default()
+    });
+    assert!(unsupported.additional_context.is_none());
+    assert_eq!(
+        client
+            .list_team_reports(None, Some(beta.id.clone()), false)
+            .await
+            .unwrap()
+            .len(),
+        4,
+        "events without hidden context must not consume reports"
+    );
+
+    // 8. Pending reports survive a daemon restart.
+    client.shutdown_daemon().await.unwrap();
+    let _ = h.task.await;
+    drop(h.engine);
+    let h2 = start(&data_dir, &config_dir).await;
+    let pending = h2
+        .client
+        .list_team_reports(None, Some(beta.id.clone()), false)
+        .await
+        .unwrap();
+    assert_eq!(pending.len(), 4, "pending reports persist across restart");
+
+    let resp = h2.engine.process_agent_hook_event(&AgentHookEvent {
+        pane_id: beta.id.clone(),
+        agent_kind: "copilot".into(),
+        kind: Some(AgentHookEventKind::TurnStarted),
+        ..Default::default()
+    });
+    let ctx = resp
+        .additional_context
+        .expect("reports injected as hook context");
+    assert!(ctx.contains("[Teammate Report]"));
+    assert!(ctx.contains("构建已通过"));
+    for id in &report_ids {
+        assert!(ctx.contains(id.as_str()));
+    }
+    assert!(
+        h2.client
+            .list_team_reports(None, Some(beta.id.clone()), false)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let all = h2
+        .client
+        .list_team_reports(None, Some(beta.id.clone()), true)
+        .await
+        .unwrap();
+    assert!(
+        all.iter()
+            .all(|d| d.delivered_at_ms.is_some()
+                && d.delivered_via.as_deref() == Some("hook_context"))
+    );
+    let again = h2.engine.process_agent_hook_event(&AgentHookEvent {
+        pane_id: beta.id.clone(),
+        agent_kind: "copilot".into(),
+        kind: Some(AgentHookEventKind::ToolFinished),
+        ..Default::default()
+    });
+    assert!(
+        again
+            .additional_context
+            .as_deref()
+            .is_none_or(|c| !c.contains("[Teammate Report]"))
+    );
+
+    h2.client.shutdown_daemon().await.unwrap();
+    let _ = h2.task.await;
+}
+
+#[tokio::test]
+async fn decision_request_uses_needs_you_and_returns_answer_as_report() {
+    let tmp = tempdir().unwrap();
+    let h = start(&tmp.path().join("data"), &tmp.path().join("config")).await;
+    let client = &h.client;
+    let alpha = shell_pane(client, &tmp.path().join("a"), "alpha").await;
+    let beta = shell_pane(client, &tmp.path().join("b"), "beta").await;
+    let team = client
+        .create_team(
+            "decisions".into(),
+            String::new(),
+            vec![member(&alpha, "alpha"), member(&beta, "beta")],
+        )
+        .await
+        .unwrap();
+    let alpha_before = settled_terminal_bytes(client, &alpha).await;
+    let beta_before = settled_terminal_bytes(client, &beta).await;
+
+    // A decision mentioning a member still only asks the user; it never dispatches.
+    let question = client
+        .post_team_report(
+            team.id.clone(),
+            "@beta 可以合并吗？".into(),
+            author(&alpha, "alpha"),
+            None,
+            None,
+            1,
+            tmate_domain::TeamPostIntent::Decision,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        question.intent,
+        Some(tmate_domain::TeamPostIntent::Decision)
+    );
+    assert!(question.dispatches.is_empty());
+    assert!(question.report_recipients.is_empty());
+
+    let mut approval = None;
+    for _ in 0..60 {
+        approval = client
+            .list_approvals()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|a| {
+                a.kind == "team_decision" && a.status == tmate_domain::ApprovalStatus::Pending
+            });
+        if approval.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let approval = approval.expect("decision request must appear in Needs You");
+    assert!(approval.summary.contains("可以合并吗"));
+    assert!(
+        client
+            .list_team_reports(None, Some(alpha.id.clone()), false)
+            .await
+            .unwrap()
+            .is_empty(),
+        "no answer is delivered before the user decides"
+    );
+    client
+        .resolve_approval(approval.id, true, approval.version)
+        .await
+        .unwrap();
+
+    let answer = client
+        .take_team_reports(alpha.id.clone(), Some(10_000))
+        .await
+        .unwrap();
+    assert_eq!(answer.len(), 1);
+    assert!(answer[0].body.contains("APPROVED"));
+    assert_eq!(
+        answer[0].reply_to_message_id.as_deref(),
+        Some(question.id.as_str())
+    );
+    assert_eq!(answer[0].delivered_via.as_deref(), Some("inbox"));
+    assert!(client.list_dispatches(None, None).await.unwrap().is_empty());
+    assert_eq!(settled_terminal_bytes(client, &alpha).await, alpha_before);
+    assert_eq!(settled_terminal_bytes(client, &beta).await, beta_before);
+
+    client.shutdown_daemon().await.unwrap();
+    let _ = h.task.await;
+}
+
+async fn wait_until<F, Fut>(what: &str, mut f: F)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    for _ in 0..80 {
+        if f().await {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    panic!("timed out waiting for {what}");
+}
+
+#[tokio::test]
+async fn cross_machine_report_reaches_remote_owner_and_only_owner_marks_delivered() {
+    let tmp_a = tempdir().unwrap();
+    let tmp_b = tempdir().unwrap();
+    let start_named = |tmp: &std::path::Path, name: &str| {
+        let data = tmp.join("data");
+        let ipc = default_ipc_endpoint(&data, true);
+        DaemonConfig {
+            data_dir: data,
+            config_dir: tmp.join("config"),
+            ipc_endpoint: ipc,
+            mesh_listen_addr: "127.0.0.1:0".into(),
+            sandbox_mode: true,
+            node_name: Some(name.into()),
+            runner_binary: tmated::find_sibling_runner_binary(),
+            repo_root_hint: None,
+        }
+    };
+    let cfg_a = start_named(tmp_a.path(), "server-a");
+    let cfg_b = start_named(tmp_b.path(), "server-b");
+    let client_for = |cfg: &DaemonConfig| {
+        TmateClient::new(ClientOptions {
+            ipc_endpoint: cfg.ipc_endpoint.clone(),
+            data_dir: Some(cfg.data_dir.clone()),
+            sandbox_mode: true,
+            auto_spawn: false,
+            daemon_binary: None,
+        })
+    };
+    let client_a = client_for(&cfg_a);
+    let client_b = client_for(&cfg_b);
+    let engine_a = TmatedEngine::initialize(cfg_a).await.unwrap();
+    let engine_b = TmatedEngine::initialize(cfg_b).await.unwrap();
+    let task_a = tokio::spawn(run_daemon(engine_a.clone()));
+    let task_b = tokio::spawn(run_daemon(engine_b.clone()));
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    let (token, mesh_addr_a) = client_a.create_join_token().await.unwrap();
+    client_b.join_peer(mesh_addr_a, token).await.unwrap();
+
+    let alpha = shell_pane(&client_a, &tmp_a.path().join("alpha"), "alpha").await;
+    let beta = shell_pane(&client_b, &tmp_b.path().join("beta"), "beta").await;
+    let mut beta_member = member(&beta, "beta");
+    beta_member.server_id = "server-b".into();
+    let team = client_a
+        .create_team(
+            "cross".into(),
+            String::new(),
+            vec![member(&alpha, "alpha"), beta_member],
+        )
+        .await
+        .unwrap();
+
+    wait_until("team, panes and peers to replicate to server-b", || async {
+        let _ = client_b.sync_mesh_now().await;
+        let teams = client_b.list_teams().await.unwrap_or_default();
+        let panes = client_b.list_panes().await.unwrap_or_default();
+        teams.iter().any(|t| t.id == team.id) && panes.iter().any(|p| p.id == alpha.id)
+    })
+    .await;
+    let alpha_before = settled_terminal_bytes(&client_a, &alpha).await;
+
+    // beta (owned by server-b) reports to alpha (owned by server-a) with a mention.
+    let msg = client_b
+        .post_team_report(
+            team.id.clone(),
+            "@alpha 跨机构建完成".into(),
+            author(&beta, "beta"),
+            None,
+            None,
+            1,
+            tmate_domain::TeamPostIntent::Report,
+        )
+        .await
+        .unwrap();
+    assert_eq!(msg.report_recipients, vec![alpha.id.clone()]);
+    assert!(msg.dispatches.is_empty());
+
+    wait_until("server-a to hold the pending report", || async {
+        let _ = client_b.sync_mesh_now().await;
+        client_a
+            .list_team_reports(None, Some(alpha.id.clone()), false)
+            .await
+            .unwrap_or_default()
+            .iter()
+            .any(|d| d.message_id == msg.id)
+    })
+    .await;
+
+    // The sender's mirror can never mark the report delivered: only the owner takes it.
+    let not_owner = client_b.take_team_reports(alpha.id.clone(), None).await;
+    assert!(not_owner.is_err(), "non-owner take must be rejected");
+
+    let taken = client_a
+        .take_team_reports(alpha.id.clone(), None)
+        .await
+        .unwrap();
+    assert_eq!(taken.len(), 1);
+    assert_eq!(taken[0].message_id, msg.id);
+    assert!(
+        client_a
+            .take_team_reports(alpha.id.clone(), None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    wait_until("server-b to learn the owner's delivered state", || async {
+        let _ = client_a.sync_mesh_now().await;
+        let _ = client_b.sync_mesh_now().await;
+        client_b
+            .list_team_reports(None, Some(alpha.id.clone()), true)
+            .await
+            .unwrap_or_default()
+            .iter()
+            .any(|d| d.message_id == msg.id && d.delivered_at_ms.is_some())
+    })
+    .await;
+
+    let alpha_after = terminal_bytes(&client_a, &alpha).await;
+    assert_eq!(
+        alpha_before, alpha_after,
+        "cross-machine report wrote to the PTY"
+    );
+    assert!(
+        client_a
+            .list_dispatches(None, None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    client_a.shutdown_daemon().await.unwrap();
+    client_b.shutdown_daemon().await.unwrap();
+    let _ = task_a.await;
+    let _ = task_b.await;
+}

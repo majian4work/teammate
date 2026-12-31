@@ -640,6 +640,7 @@ impl TmatedEngine {
             {
                 Ok((reply, applied)) => {
                     if applied > 0 {
+                        self.reconcile_team_report_events();
                         let peer_id = authenticated_peer_node_id.unwrap_or("mesh");
                         self.emit_event(
                             "mesh.synced",
@@ -679,6 +680,9 @@ impl TmatedEngine {
             events_pulled: sum.events_pulled,
             events_pushed: sum.events_pushed,
         };
+        if report.events_pulled > 0 {
+            self.reconcile_team_report_events();
+        }
         if report.events_pulled > 0
             || report.events_pushed > 0
             || report.peers_offline > 0

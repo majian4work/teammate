@@ -163,6 +163,10 @@ fn is_eligible_for_owner_lost_settle(local: &Dispatch, now_ms: i64) -> bool {
 }
 
 impl DispatchRuntime {
+    pub(crate) fn active_dispatch_for_pane(&self, pane_id: &str) -> Option<String> {
+        self.active.get(pane_id).map(|(id, _)| id.clone())
+    }
+
     pub(crate) fn subscribe_updates(&self) -> broadcast::Receiver<String> {
         self.updated_tx.subscribe()
     }
@@ -176,6 +180,13 @@ impl DispatchRuntime {
             self.feedback_sent.clear();
         }
         self.feedback_sent.insert(dispatch_id.to_string())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_active_for_test(&mut self, pane_id: &str, dispatch_id: &str) {
+        let (tx, _) = watch::channel(false);
+        self.active
+            .insert(pane_id.to_string(), (dispatch_id.to_string(), tx));
     }
 
     #[cfg(test)]

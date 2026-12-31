@@ -14,6 +14,9 @@ use tmate_domain::{
 pub const STORAGE_EPOCH: i64 = 1;
 pub const SCHEMA_VERSION: i64 = 1;
 
+/// `meta` key prefix of the durable Team report inbox (see [`Store::merge_team_report`]).
+const TEAM_REPORT_META_PREFIX: &str = "team_report:";
+
 /// Authoritative Epoch 1 baseline `v1` table/column contract.
 /// Pre-v0.4.0 dev tables retired before the Epoch 1 baseline tag.
 /// Existing dev databases may still contain these tables; ignore them silently without dropping.
@@ -1946,6 +1949,136 @@ impl Store {
         Ok(())
     }
 
+    /// Merge a Team report delivery into the durable inbox (`meta` rows prefixed
+    /// `team_report:` so the Epoch 1 baseline `v1` table set stays unchanged).
+    ///
+    /// Inserts unseen `(message_id, recipient_pane_id)` keys. An existing record only ever
+    /// moves pending -> delivered, and only when `accept_delivered` is set (the recipient
+    /// owner's own transition). Returns the stored record when anything changed.
+    pub fn merge_team_report(
+        &self,
+        delivery: &tmate_domain::TeamReportDelivery,
+        accept_delivered: bool,
+    ) -> Result<Option<tmate_domain::TeamReportDelivery>, StorageError> {
+        let key = format!("{TEAM_REPORT_META_PREFIX}{}", delivery.key());
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let existing: Option<String> = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = ?1",
+                params![key],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let next = match existing
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<tmate_domain::TeamReportDelivery>(raw).ok())
+        {
+            None => {
+                let mut fresh = delivery.clone();
+                if !accept_delivered {
+                    fresh.delivered_at_ms = None;
+                    fresh.delivered_via = None;
+                }
+                fresh
+            }
+            Some(mut cur) => {
+                if !(accept_delivered && cur.is_pending() && delivery.delivered_at_ms.is_some()) {
+                    return Ok(None);
+                }
+                cur.delivered_at_ms = delivery.delivered_at_ms;
+                cur.delivered_via = delivery.delivered_via.clone();
+                cur
+            }
+        };
+        conn.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+            params![key, serde_json::to_string(&next)?],
+        )?;
+        Ok(Some(next))
+    }
+
+    pub fn list_team_reports(&self) -> Result<Vec<tmate_domain::TeamReportDelivery>, StorageError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let mut stmt =
+            conn.prepare("SELECT value FROM meta WHERE substr(key, 1, ?1) = ?2 ORDER BY key")?;
+        let rows = stmt.query_map(
+            params![
+                TEAM_REPORT_META_PREFIX.len() as i64,
+                TEAM_REPORT_META_PREFIX
+            ],
+            |row| row.get::<_, String>(0),
+        )?;
+        let mut out = Vec::new();
+        for raw in rows {
+            if let Ok(d) = serde_json::from_str::<tmate_domain::TeamReportDelivery>(&raw?) {
+                out.push(d);
+            }
+        }
+        out.sort_by(|a, b| {
+            a.created_at_ms
+                .cmp(&b.created_at_ms)
+                .then_with(|| a.message_id.cmp(&b.message_id))
+        });
+        Ok(out)
+    }
+
+    /// Drop delivered reports older than `delivered_before_ms` and reports addressed to
+    /// panes in `gone_pane_ids`. Pending reports for live recipients are never pruned.
+    pub fn prune_team_reports(
+        &self,
+        delivered_before_ms: i64,
+        gone_pane_ids: &std::collections::HashSet<String>,
+    ) -> Result<usize, StorageError> {
+        let stale: Vec<String> = self
+            .list_team_reports()?
+            .into_iter()
+            .filter(|d| {
+                gone_pane_ids.contains(&d.recipient_pane_id)
+                    || d.delivered_at_ms.is_some_and(|t| t < delivered_before_ms)
+            })
+            .map(|d| format!("{TEAM_REPORT_META_PREFIX}{}", d.key()))
+            .collect();
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let mut removed = 0;
+        for key in stale {
+            removed += conn.execute("DELETE FROM meta WHERE key = ?1", params![key])?;
+        }
+        Ok(removed)
+    }
+
+    /// Causal events of one `entity_type` with SQLite `rowid > after_rowid`, oldest first.
+    pub fn list_causal_events_of_type_after(
+        &self,
+        entity_type: &str,
+        after_rowid: i64,
+    ) -> Result<Vec<(i64, CausalEvent)>, StorageError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT rowid, origin_node_id, origin_seq, hlc_wall_ms, hlc_logical, entity_id, payload_json
+             FROM causal_events WHERE entity_type = ?1 AND rowid > ?2 ORDER BY rowid ASC",
+        )?;
+        let rows = stmt.query_map(params![entity_type, after_rowid], |row| {
+            let origin_node_id: String = row.get(1)?;
+            Ok((
+                row.get::<_, i64>(0)?,
+                CausalEvent {
+                    origin_node_id: origin_node_id.clone(),
+                    origin_seq: row.get::<_, i64>(2)? as u64,
+                    hlc: HlcTimestamp {
+                        wall_ms: row.get(3)?,
+                        logical: row.get::<_, i64>(4)? as u32,
+                        node_id: origin_node_id,
+                    },
+                    entity_type: entity_type.to_string(),
+                    entity_id: row.get(5)?,
+                    payload_json: row.get(6)?,
+                    extra: Default::default(),
+                },
+            ))
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
     pub fn get_team_message(
         &self,
         message_id: &str,
@@ -2770,6 +2903,59 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM prs", [], |r| r.get(0))
             .unwrap();
         assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn team_report_inbox_dedupes_and_only_moves_forward() {
+        let store = Store::open_in_memory().unwrap();
+        let pending = tmate_domain::TeamReportDelivery {
+            message_id: "tmsg-1".into(),
+            team_id: "team-1".into(),
+            recipient_pane_id: "pane-lead".into(),
+            recipient_server_id: "node-a".into(),
+            body: "done".into(),
+            created_at_ms: 10,
+            ..Default::default()
+        };
+        assert!(store.merge_team_report(&pending, false).unwrap().is_some());
+        // Replays with the same stable key are idempotent, even with a different body/time.
+        let mut replay = pending.clone();
+        replay.body = "tampered".into();
+        replay.created_at_ms = 99;
+        assert!(store.merge_team_report(&replay, false).unwrap().is_none());
+        // Non-owner "delivered" claims are ignored.
+        let mut delivered = pending.clone();
+        delivered.delivered_at_ms = Some(20);
+        assert!(
+            store
+                .merge_team_report(&delivered, false)
+                .unwrap()
+                .is_none()
+        );
+        assert!(store.list_team_reports().unwrap()[0].is_pending());
+        // Owner transition pending -> delivered, then never back.
+        assert!(store.merge_team_report(&delivered, true).unwrap().is_some());
+        assert!(store.merge_team_report(&pending, true).unwrap().is_none());
+        let all = store.list_team_reports().unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].body, "done");
+        assert_eq!(all[0].delivered_at_ms, Some(20));
+        // Inbox rows live in `meta`, so the baseline table set is unchanged.
+        let conn = store.conn.lock().unwrap();
+        Store::validate_existing_schema_against_baseline_v1(&conn).unwrap();
+        drop(conn);
+        // Pruning keeps pending, drops old delivered and gone recipients.
+        let mut other = pending.clone();
+        other.message_id = "tmsg-2".into();
+        store.merge_team_report(&other, false).unwrap();
+        assert_eq!(
+            store.prune_team_reports(21, &Default::default()).unwrap(),
+            1
+        );
+        assert_eq!(store.list_team_reports().unwrap().len(), 1);
+        let gone = std::collections::HashSet::from(["pane-lead".to_string()]);
+        assert_eq!(store.prune_team_reports(0, &gone).unwrap(), 1);
+        assert!(store.list_team_reports().unwrap().is_empty());
     }
 
     #[test]

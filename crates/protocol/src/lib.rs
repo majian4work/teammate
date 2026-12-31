@@ -38,7 +38,8 @@ use tmate_domain::{
     DispatchMode, DispatchOrigin, DispatchStatus, DynamicCredentialKind, DynamicCredentialState,
     LocalVenv, MentionTarget, NodeId, PaneId, PaneRecord, PathAlias, RuntimeKind,
     ServerCapabilities, ServerId, ServerRecord, Team, TeamId, TeamMember, TeamMessage,
-    TeamMessageAuthor, VersionVector, WorkspaceId, WorkspaceRecord,
+    TeamMessageAuthor, TeamPostIntent, TeamReportDelivery, VersionVector, WorkspaceId,
+    WorkspaceRecord,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
@@ -625,6 +626,28 @@ pub enum ClientRequest {
         reply_to_message_id: Option<String>,
         #[serde(default)]
         hop_depth: u32,
+        /// `None`/`Dispatch` keep legacy mention dispatch; `Report` never reaches a PTY.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        intent: Option<TeamPostIntent>,
+        /// Dispatch (`dsp-*`) the sender pane is answering; verified by the daemon.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reply_to_dispatch_id: Option<String>,
+    },
+    /// Durable Team report inbox of `pane_id` (owner only). Returns pending reports and marks
+    /// them delivered. `wait_ms` blocks event-driven until a report arrives or the wait ends.
+    TakeTeamReports {
+        pane_id: PaneId,
+        #[serde(default)]
+        wait_ms: Option<u64>,
+    },
+    /// List Team report deliveries known to this node (pending only unless `include_delivered`).
+    ListTeamReports {
+        #[serde(default)]
+        team_id: Option<TeamId>,
+        #[serde(default)]
+        pane_id: Option<PaneId>,
+        #[serde(default)]
+        include_delivered: bool,
     },
     CreateDispatch {
         target_pane_id: PaneId,
@@ -1188,6 +1211,7 @@ pub enum ClientResponse {
     Team(Box<Team>),
     TeamMessages(Vec<TeamMessage>),
     TeamMessage(Box<TeamMessage>),
+    TeamReports(Vec<TeamReportDelivery>),
     Dispatch(Box<Dispatch>),
     Dispatches(Vec<Dispatch>),
     AwaitDispatchResult {

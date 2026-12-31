@@ -236,7 +236,11 @@ enum TeamCmd {
     },
     /// Send a message to a Team Chat (supports `@all`, `@alias`, `@wX`, `@tY`, `@pZ`).
     Send { team_id: String, message: String },
-    /// Post an agent reply back into a Team Chat (auto-reads `TMATE_TEAM_ID` if omitted).
+    /// Post an agent report into a Team Chat (auto-reads `TMATE_TEAM_ID` if omitted).
+    ///
+    /// Reports never type into any terminal: mentioned members, or the member whose request
+    /// this pane is answering, receive it as hidden context on their next turn or via
+    /// `tmate team inbox`. Unaddressed reports without a verifiable reply stay in chat.
     Post {
         message: String,
         #[arg(long)]
@@ -245,6 +249,28 @@ enum TeamCmd {
         alias: Option<String>,
         #[arg(long, default_value_t = 0)]
         hop_depth: u32,
+        /// Deliberately dispatch work to mentioned members as a terminal prompt (hop guard and
+        /// chain approval apply).
+        #[arg(long, default_value_t = false, conflicts_with = "decision")]
+        dispatch: bool,
+        /// Ask the user for a decision via Needs You; the answer comes back to this pane as a
+        /// report. Never dispatches to any terminal.
+        #[arg(long, default_value_t = false)]
+        decision: bool,
+        /// Team message ID (`tmsg-...`) this report answers.
+        #[arg(long)]
+        reply_to: Option<String>,
+        /// Dispatch ID (`dsp-...`) this report answers; must have been delivered to this pane.
+        #[arg(long)]
+        dispatch_id: Option<String>,
+    },
+    /// Take Team reports addressed to this pane (`TMATE_PANE_ID`) and mark them delivered.
+    Inbox {
+        /// Wait up to this many seconds for the next report when none is pending (max 600).
+        #[arg(long, default_value_t = 0)]
+        wait: u64,
+        #[arg(long)]
+        pane_id: Option<String>,
     },
     /// List recent messages in a Team Chat.
     Messages {
@@ -1832,6 +1858,10 @@ async fn main() -> anyhow::Result<()> {
                 team_id,
                 alias,
                 hop_depth,
+                dispatch,
+                decision,
+                reply_to,
+                dispatch_id,
             } => {
                 let resolved_team_id = team_id
                     .or_else(|| std::env::var("TMATE_TEAM_ID").ok())
@@ -1859,21 +1889,51 @@ async fn main() -> anyhow::Result<()> {
                         .unwrap_or(0)
                         + 1
                 };
-                let reply_to = std::env::var("TMATE_DISPATCH_ID")
-                    .ok()
-                    .filter(|s| !s.trim().is_empty());
-                let msg = client
-                    .send_team_message(
-                        resolved_team_id,
-                        message,
-                        Vec::new(),
-                        Some(author),
-                        reply_to,
-                        effective_hop,
-                    )
-                    .await?;
+                let reply_to = reply_to.filter(|s| !s.trim().is_empty());
+                let dispatch_id = dispatch_id.filter(|s| !s.trim().is_empty());
+                if dispatch && dispatch_id.is_some() {
+                    anyhow::bail!("--dispatch-id only applies to reports; drop --dispatch");
+                }
+                let msg = if dispatch {
+                    client
+                        .dispatch_team_message(
+                            resolved_team_id,
+                            message,
+                            author,
+                            reply_to,
+                            effective_hop,
+                        )
+                        .await?
+                } else {
+                    client
+                        .post_team_report(
+                            resolved_team_id,
+                            message,
+                            author,
+                            reply_to,
+                            dispatch_id,
+                            effective_hop,
+                            if decision {
+                                tmate_domain::TeamPostIntent::Decision
+                            } else {
+                                tmate_domain::TeamPostIntent::Report
+                            },
+                        )
+                        .await?
+                };
                 if cli.json {
                     println!("{}", serde_json::to_string_pretty(&msg)?);
+                } else if msg.intent == Some(tmate_domain::TeamPostIntent::Decision) {
+                    println!(
+                        "Posted decision request {} (waiting in Needs You; the answer returns to this pane as a report)",
+                        msg.id
+                    );
+                } else if msg.is_report() {
+                    println!(
+                        "Posted report {} ({} recipient(s), no terminal input)",
+                        msg.id,
+                        msg.report_recipients.len()
+                    );
                 } else if msg.hop_depth >= 3
                     && !msg.mentions.is_empty()
                     && msg.dispatches.is_empty()
@@ -1889,6 +1949,30 @@ async fn main() -> anyhow::Result<()> {
                         msg.hop_depth,
                         msg.dispatches.len()
                     );
+                }
+            }
+            TeamCmd::Inbox { wait, pane_id } => {
+                let pane_id = pane_id
+                    .or_else(|| std::env::var("TMATE_PANE_ID").ok())
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("missing --pane-id (or TMATE_PANE_ID environment variable)")
+                    })?;
+                let wait_ms = (wait > 0).then(|| wait.min(600) * 1000);
+                let reports = client.take_team_reports(pane_id, wait_ms).await?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&reports)?);
+                } else if reports.is_empty() {
+                    println!("No pending Team reports");
+                } else {
+                    for r in reports {
+                        let who = match &r.author {
+                            tmate_domain::TeamMessageAuthor::User => "You".to_string(),
+                            tmate_domain::TeamMessageAuthor::Member { label, .. } => label.clone(),
+                            tmate_domain::TeamMessageAuthor::System => "System".to_string(),
+                        };
+                        println!("[{}] {}: {}", r.message_id, who, r.body);
+                    }
                 }
             }
             TeamCmd::Messages { team_id, limit } => {

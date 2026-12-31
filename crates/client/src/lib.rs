@@ -18,7 +18,8 @@ use tmate_domain::{
     ApprovalId, ApprovalItem, AuditEntry, BotRule, BotRuleId, BotRun, Dispatch, DispatchMode,
     DispatchOrigin, DispatchStatus, DynamicCredentialKind, LocalVenv, MentionTarget, PaneId,
     PaneRecord, PathAlias, RuntimeKind, ServerId, ServerRecord, Team, TeamId, TeamMember,
-    TeamMessage, TeamMessageAuthor, WorkspaceId, WorkspaceRecord,
+    TeamMessage, TeamMessageAuthor, TeamPostIntent, TeamReportDelivery, WorkspaceId,
+    WorkspaceRecord,
 };
 use tmate_protocol::{
     BootstrapPlanSummary, ClientEnvelope, ClientRequest, ClientResponse, CredentialCatalogView,
@@ -1810,10 +1811,121 @@ impl TmateClient {
                 author,
                 reply_to_message_id,
                 hop_depth,
+                intent: None,
+                reply_to_dispatch_id: None,
             })
             .await?
         {
             ClientResponse::TeamMessage(msg) => Ok(*msg),
+            _ => Err(ClientError::UnexpectedResponse),
+        }
+    }
+
+    /// Explicit member task dispatch: `@mentions` create dispatches under the hop limit and
+    /// Chain approval policy. Without `intent`, a member post is treated as a report.
+    pub async fn dispatch_team_message(
+        &self,
+        team_id: TeamId,
+        body: String,
+        author: TeamMessageAuthor,
+        reply_to_message_id: Option<String>,
+        hop_depth: u32,
+    ) -> Result<TeamMessage, ClientError> {
+        self.ensure_connected().await?;
+        match self
+            .send(ClientRequest::SendTeamMessage {
+                team_id,
+                body,
+                mentions: Vec::new(),
+                author: Some(author),
+                reply_to_message_id,
+                hop_depth,
+                intent: Some(TeamPostIntent::Dispatch),
+                reply_to_dispatch_id: None,
+            })
+            .await?
+        {
+            ClientResponse::TeamMessage(msg) => Ok(*msg),
+            ClientResponse::Error { code, message } => Err(ClientError::Remote { code, message }),
+            _ => Err(ClientError::UnexpectedResponse),
+        }
+    }
+
+    /// Post a member report: never typed into any terminal. Recipients come from body
+    /// `@mentions` or a daemon-verified reply correlation; otherwise it stays chat-only.
+    ///
+    /// `hop_depth` is raised to the legacy hop guard limit so a pre-report `tmated`, which
+    /// ignores `intent`, still refuses to create any terminal dispatch for this post.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn post_team_report(
+        &self,
+        team_id: TeamId,
+        body: String,
+        author: TeamMessageAuthor,
+        reply_to_message_id: Option<String>,
+        reply_to_dispatch_id: Option<String>,
+        hop_depth: u32,
+        intent: TeamPostIntent,
+    ) -> Result<TeamMessage, ClientError> {
+        self.ensure_connected().await?;
+        if !intent.is_report() {
+            return Err(ClientError::Remote {
+                code: "invalid_intent".into(),
+                message: "use dispatch_team_message for explicit dispatch".into(),
+            });
+        }
+        match self
+            .send(ClientRequest::SendTeamMessage {
+                team_id,
+                body,
+                mentions: Vec::new(),
+                author: Some(author),
+                reply_to_message_id,
+                hop_depth: hop_depth.max(tmate_domain::MAX_TEAM_HOP_DEPTH),
+                intent: Some(intent),
+                reply_to_dispatch_id,
+            })
+            .await?
+        {
+            ClientResponse::TeamMessage(msg) => Ok(*msg),
+            ClientResponse::Error { code, message } => Err(ClientError::Remote { code, message }),
+            _ => Err(ClientError::UnexpectedResponse),
+        }
+    }
+
+    pub async fn take_team_reports(
+        &self,
+        pane_id: PaneId,
+        wait_ms: Option<u64>,
+    ) -> Result<Vec<TeamReportDelivery>, ClientError> {
+        self.ensure_connected().await?;
+        match self
+            .send(ClientRequest::TakeTeamReports { pane_id, wait_ms })
+            .await?
+        {
+            ClientResponse::TeamReports(reports) => Ok(reports),
+            ClientResponse::Error { code, message } => Err(ClientError::Remote { code, message }),
+            _ => Err(ClientError::UnexpectedResponse),
+        }
+    }
+
+    pub async fn list_team_reports(
+        &self,
+        team_id: Option<TeamId>,
+        pane_id: Option<PaneId>,
+        include_delivered: bool,
+    ) -> Result<Vec<TeamReportDelivery>, ClientError> {
+        self.ensure_connected().await?;
+        match self
+            .send(ClientRequest::ListTeamReports {
+                team_id,
+                pane_id,
+                include_delivered,
+            })
+            .await?
+        {
+            ClientResponse::TeamReports(reports) => Ok(reports),
+            ClientResponse::Error { code, message } => Err(ClientError::Remote { code, message }),
             _ => Err(ClientError::UnexpectedResponse),
         }
     }

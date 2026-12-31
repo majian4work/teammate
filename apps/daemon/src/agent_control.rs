@@ -17,7 +17,9 @@ use std::time::Instant;
 use tmate_agent_adapters::{
     format_agent_hook_response, parse_raw_agent_hook_payload, supports_hidden_context_injection,
 };
-use tmate_domain::{PaneRecord, PaneStatus, RuntimeKind, TargetAddr, TeamMessageAuthor, new_id};
+use tmate_domain::{
+    PaneRecord, PaneStatus, RuntimeKind, TargetAddr, TeamMessageAuthor, TeamPostIntent, new_id,
+};
 use tmate_protocol::{
     AgentBridgeDaemonFrame, AgentBridgeRunnerFrame, AgentDiagnosticEvent, AgentDiagnosticKind,
     AgentDiagnosticsSnapshot, AgentHookEvent, AgentHookEventKind, AgentHookResponse,
@@ -867,7 +869,12 @@ impl TmatedEngine {
             && supports_hidden_context_injection(&event.agent_kind, event.kind)
         {
             self.enqueue_dynamic_scenario_context(event);
-            response.additional_context = self.agent_control.drain_context(&event.pane_id);
+            let queued = self.agent_control.drain_context(&event.pane_id);
+            let reports = self.take_team_reports_as_context(&event.pane_id);
+            response.additional_context = match (queued, reports) {
+                (Some(a), Some(b)) => Some(format!("{a}\n\n{b}")),
+                (a, b) => a.or(b),
+            };
         }
 
         self.emit_event(
@@ -1106,15 +1113,29 @@ fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "tmate_team_post",
-            "description": "Post a message into a Teammate Team Chat, triggering @mention routing with built-in hop guard.",
+            "description": "Post a report into a Teammate Team Chat. Reports never type into any terminal: @mentioned members, or the member whose request you are answering, receive it as hidden context on their next turn (or via tmate_team_inbox). Unaddressed reports without a verifiable reply stay in chat only. Set dispatch=true only to deliberately hand work to @mentioned members as a tracked terminal prompt (hop guard and approval apply).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "team_id": { "type": "string", "description": "Target Team ID." },
                     "body": { "type": "string", "description": "Message body (supports @alias mentions)." },
-                    "author": { "type": "string", "description": "Optional display name for the sending agent." }
+                    "author": { "type": "string", "description": "Optional display name for the sending agent." },
+                    "dispatch": { "type": "boolean", "description": "Explicitly dispatch work to @mentioned members as a terminal prompt (default false = non-interrupting report)." },
+                    "decision": { "type": "boolean", "description": "Ask the user to approve or reject via Needs You; the answer returns to your pane as a report. Mutually exclusive with dispatch." },
+                    "reply_to_message_id": { "type": "string", "description": "Optional Team message ID (tmsg-...) this report answers." },
+                    "reply_to_dispatch_id": { "type": "string", "description": "Optional dispatch ID (dsp-...) this report answers; must have been delivered to your pane." }
                 },
                 "required": ["team_id", "body"]
+            }
+        },
+        {
+            "name": "tmate_team_inbox",
+            "description": "Take Team reports addressed to your pane that have not been delivered yet, marking them delivered. Optionally wait (event-driven, no polling) up to wait_s seconds for the next report.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "wait_s": { "type": "integer", "description": "Optional seconds to wait for a report when none is pending (max 600)." }
+                }
             }
         },
         {
@@ -1383,14 +1404,37 @@ async fn execute_mcp_tool(
                 pane_id: caller_pane.unwrap_or("mcp").to_string(),
                 label: author_label,
             };
+            let dispatch = args.get("dispatch").and_then(Value::as_bool) == Some(true);
+            let decision = args.get("decision").and_then(Value::as_bool) == Some(true);
+            if dispatch && decision {
+                return (
+                    "tmate_team_post: 'dispatch' and 'decision' are mutually exclusive".to_string(),
+                    true,
+                );
+            }
+            let opt_str = |key: &str| {
+                args.get(key)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            };
             match engine
                 .handle_request(wrap_envelope(ClientRequest::SendTeamMessage {
                     team_id: team_id.to_string(),
                     body: body.to_string(),
                     mentions: Vec::new(),
                     author: Some(author),
-                    reply_to_message_id: None,
+                    reply_to_message_id: opt_str("reply_to_message_id"),
                     hop_depth: 1,
+                    intent: Some(if dispatch {
+                        TeamPostIntent::Dispatch
+                    } else if decision {
+                        TeamPostIntent::Decision
+                    } else {
+                        TeamPostIntent::Report
+                    }),
+                    reply_to_dispatch_id: opt_str("reply_to_dispatch_id"),
                 }))
                 .await
             {
@@ -1399,12 +1443,40 @@ async fn execute_mcp_tool(
                         "message_id": msg.id,
                         "team_id": msg.team_id,
                         "dispatches": msg.dispatches.len(),
+                        "report_recipients": msg.report_recipients,
                     }))
                     .unwrap_or_else(|_| "ok".to_string()),
                     false,
                 ),
                 ClientResponse::Error { message, .. } => (message, true),
                 _ => ("unexpected response posting team message".to_string(), true),
+            }
+        }
+        "tmate_team_inbox" => {
+            let Some(pane_id) = caller_pane.filter(|p| !p.is_empty()) else {
+                return (
+                    "tmate_team_inbox requires a Teammate pane".to_string(),
+                    true,
+                );
+            };
+            let wait_ms = args
+                .get("wait_s")
+                .and_then(Value::as_u64)
+                .map(|s| s.saturating_mul(1000));
+            match engine
+                .handle_request(wrap_envelope(ClientRequest::TakeTeamReports {
+                    pane_id: pane_id.to_string(),
+                    wait_ms,
+                }))
+                .await
+            {
+                ClientResponse::TeamReports(reports) => (
+                    serde_json::to_string_pretty(&json!({ "reports": reports }))
+                        .unwrap_or_else(|_| "ok".to_string()),
+                    false,
+                ),
+                ClientResponse::Error { message, .. } => (message, true),
+                _ => ("unexpected response taking team reports".to_string(), true),
             }
         }
         "tmate_dispatch_pane" => {

@@ -1,0 +1,16 @@
+{
+  "type": "send_team_message",
+  "team_id": "team-1",
+  "body": "build green",
+  "mentions": [],
+  "author": {
+    "kind": "member",
+    "server_id": "local",
+    "pane_id": "pane-dev",
+    "label": "dev"
+  },
+  "reply_to_message_id": null,
+  "hop_depth": 3,
+  "intent": "report",
+  "reply_to_dispatch_id": "dsp-0"
+}

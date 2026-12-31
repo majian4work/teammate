@@ -1,0 +1,5 @@
+{
+  "type": "take_team_reports",
+  "pane_id": "pane-lead",
+  "wait_ms": 30000
+}

@@ -571,6 +571,19 @@ impl TmateApp {
                         s.active_tool.as_deref().filter(|t| !t.trim().is_empty())
                     }) {
                         Some((cx.theme().info, Some(crate::format_short_tool_label(tool))))
+                    } else if let Some(n) = crate::team_chat::pending_reports_for_panes(
+                        &self.pending_team_reports,
+                        &ws_pane_ids,
+                    ) {
+                        let label = t(loc, TextKey::TeamReportBadge);
+                        Some((
+                            cx.theme().primary,
+                            Some(if n > 1 {
+                                format!("{label} {n}")
+                            } else {
+                                label.to_string()
+                            }),
+                        ))
                     } else if tabs.iter().any(|(_, s)| s.unread_completed) {
                         Some((cx.theme().primary, None))
                     } else {

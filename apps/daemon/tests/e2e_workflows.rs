@@ -721,15 +721,14 @@ async fn team_chain_approval_gates_cross_hop_dispatch_and_canonicalizes_node_id(
 
     // 3. Send a cross-hop Member @beta message (hop_depth = 1) -> must create a pending team_chain approval.
     let msg = client
-        .send_team_message(
+        .dispatch_team_message(
             team.id.clone(),
             "@beta please review".into(),
-            vec![],
-            Some(tmate_domain::TeamMessageAuthor::Member {
+            tmate_domain::TeamMessageAuthor::Member {
                 server_id: "local".into(),
                 pane_id: sess_a.id.clone(),
                 label: "alpha".into(),
-            }),
+            },
             None,
             1,
         )
