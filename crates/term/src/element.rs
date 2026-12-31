@@ -14,8 +14,8 @@ use gpui::{
 
 use super::glyphs::{is_geometric_cell_glyph, paint_geometric_cell_glyph};
 use super::grid::{
-    GridCursor, HoveredLink, RenderRow, SearchMatch, SelectionRange, TermCursorShape, TermGrid,
-    UnderlineKind,
+    GridCursor, HoveredLink, RenderRow, RenderRun, SearchMatch, SelectionRange, TermCursorShape,
+    TermGrid, UnderlineKind,
 };
 use super::ime::{
     SharedImeState, SharedTextInputCallback, TerminalInputHandler, TextInputCallback,
@@ -305,6 +305,83 @@ fn owns_text_input(input_target: bool, focused: bool) -> bool {
     input_target && focused
 }
 
+/// A contiguous slice of a row's runs painted as one unit at `start_col`. Narrow runs are shaped
+/// together (keeping kerning/ligature behavior); each wide run is its own segment so every
+/// double-width glyph can be placed in its two-cell slot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RowSegment {
+    start_col: usize,
+    wide: bool,
+    runs: std::ops::Range<usize>,
+}
+
+fn row_segments(row: &RenderRow) -> Vec<RowSegment> {
+    let mut segments: Vec<RowSegment> = Vec::new();
+    let mut col = 0usize;
+    for (idx, run) in row.runs.iter().enumerate() {
+        match segments.last_mut() {
+            Some(last) if !last.wide && !run.wide => last.runs.end = idx + 1,
+            _ => segments.push(RowSegment {
+                start_col: col,
+                wide: run.wide,
+                runs: idx..idx + 1,
+            }),
+        }
+        col += run.cols();
+    }
+    segments
+}
+
+fn run_text_style(
+    run: &RenderRun,
+    snapshot: &TerminalSnapshot,
+    palette_default_bg: Hsla,
+    default_bg: Hsla,
+) -> TextRun {
+    let mut fg = rgb_to_hsla(run.fg);
+    if run.dim {
+        fg = fg.opacity(0.62);
+    }
+    let bg = rgb_to_hsla(run.bg);
+    let background_color = if bg == palette_default_bg || bg == default_bg {
+        None
+    } else {
+        Some(bg)
+    };
+    let mut font = snapshot.font.clone();
+    if run.bold {
+        font = font.bold();
+    }
+    if run.italic {
+        font.style = gpui::FontStyle::Italic;
+    }
+    let underline = match run.underline {
+        UnderlineKind::None => None,
+        UnderlineKind::Single | UnderlineKind::Double => Some(gpui::UnderlineStyle {
+            thickness: px(1.0),
+            color: Some(fg),
+            wavy: false,
+        }),
+        UnderlineKind::Wavy => Some(gpui::UnderlineStyle {
+            thickness: px(1.0),
+            color: Some(fg),
+            wavy: true,
+        }),
+    };
+    let strikethrough = run.strikethrough.then_some(gpui::StrikethroughStyle {
+        thickness: px(1.0),
+        color: Some(fg),
+    });
+    TextRun {
+        len: run.text.len(),
+        font,
+        color: fg,
+        background_color,
+        underline,
+        strikethrough,
+    }
+}
+
 /// Paints the terminal and returns the window-space bounds of the cursor cell, which anchor the
 /// IME composition text and candidate window.
 fn paint_terminal(
@@ -420,115 +497,137 @@ fn paint_terminal(
             break;
         }
 
-        let mut text = String::new();
-        let mut runs = Vec::with_capacity(row.runs.len());
-        let mut geometric_glyphs: Vec<(usize, char, Hsla)> = Vec::new();
-        let mut double_underlines: Vec<(usize, usize, Hsla)> = Vec::new();
-        for run in &row.runs {
-            let mut fg = rgb_to_hsla(run.fg);
-            if run.dim {
-                fg = fg.opacity(0.62);
-            }
-            let bg = rgb_to_hsla(run.bg);
-            let background_color = if bg == palette_default_bg || bg == default_bg {
-                None
-            } else {
-                Some(bg)
-            };
-            let mut font = snapshot.font.clone();
-            if run.bold {
-                font = font.bold();
-            }
-            if run.italic {
-                font.style = gpui::FontStyle::Italic;
-            }
-            let underline = match run.underline {
-                UnderlineKind::None => None,
-                UnderlineKind::Single | UnderlineKind::Double => Some(gpui::UnderlineStyle {
-                    thickness: px(1.0),
-                    color: Some(fg),
-                    wavy: false,
-                }),
-                UnderlineKind::Wavy => Some(gpui::UnderlineStyle {
-                    thickness: px(1.0),
-                    color: Some(fg),
-                    wavy: true,
-                }),
-            };
-            let strikethrough = run.strikethrough.then_some(gpui::StrikethroughStyle {
-                thickness: px(1.0),
-                color: Some(fg),
-            });
-
-            let run_start = text.len();
-            if run.text.chars().any(is_geometric_cell_glyph) {
-                for ch in run.text.chars() {
-                    if is_geometric_cell_glyph(ch) {
-                        geometric_glyphs.push((text.len(), ch, fg));
-                        text.push(' ');
-                    } else {
-                        text.push(ch);
+        // Each segment is anchored at its own grid column so glyph advances that differ from the
+        // cell width (CJK/emoji fallback fonts) never accumulate into drift along the row.
+        for segment in row_segments(row) {
+            let seg_x = origin_x + cell_width * segment.start_col as f32;
+            let seg_runs = &row.runs[segment.runs];
+            if segment.wide {
+                let mut col = 0usize;
+                for run in seg_runs {
+                    let style = run_text_style(run, snapshot, palette_default_bg, default_bg);
+                    for ch in run.text.chars() {
+                        let cell_x = seg_x + cell_width * col as f32;
+                        let span = cell_width * 2.0;
+                        col += 2;
+                        if let Some(bg) = style.background_color {
+                            window.paint_quad(fill(
+                                Bounds {
+                                    origin: point(cell_x, y),
+                                    size: size(span, line_height),
+                                },
+                                bg,
+                            ));
+                        }
+                        let mut buf = [0u8; 4];
+                        let glyph: &str = ch.encode_utf8(&mut buf);
+                        let shaped = window.text_system().shape_line(
+                            glyph.to_string().into(),
+                            snapshot.font_size,
+                            &[TextRun {
+                                len: glyph.len(),
+                                background_color: None,
+                                ..style.clone()
+                            }],
+                            None,
+                        );
+                        let glyph_x = cell_x + ((span - shaped.width()) / 2.0).max(px(0.0));
+                        let _ = shaped.paint(
+                            point(glyph_x, y),
+                            line_height,
+                            TextAlign::Left,
+                            None,
+                            window,
+                            cx,
+                        );
+                        if run.underline == UnderlineKind::Double {
+                            window.paint_quad(fill(
+                                Bounds {
+                                    origin: point(cell_x, y + line_height - px(1.0)),
+                                    size: size(span, px(1.0)),
+                                },
+                                style.color,
+                            ));
+                        }
                     }
                 }
-            } else {
-                text.push_str(&run.text);
+                continue;
             }
-            let run_len = text.len() - run_start;
-            if run.underline == UnderlineKind::Double && run_len > 0 {
-                double_underlines.push((run_start, run_start + run_len, fg));
+
+            let mut text = String::new();
+            let mut runs = Vec::with_capacity(seg_runs.len());
+            let mut geometric_glyphs: Vec<(usize, char, Hsla)> = Vec::new();
+            let mut double_underlines: Vec<(usize, usize, Hsla)> = Vec::new();
+            for run in seg_runs {
+                let style = run_text_style(run, snapshot, palette_default_bg, default_bg);
+                let fg = style.color;
+                let run_start = text.len();
+                if run.text.chars().any(is_geometric_cell_glyph) {
+                    for ch in run.text.chars() {
+                        if is_geometric_cell_glyph(ch) {
+                            geometric_glyphs.push((text.len(), ch, fg));
+                            text.push(' ');
+                        } else {
+                            text.push(ch);
+                        }
+                    }
+                } else {
+                    text.push_str(&run.text);
+                }
+                let run_len = text.len() - run_start;
+                if run.underline == UnderlineKind::Double && run_len > 0 {
+                    double_underlines.push((run_start, run_start + run_len, fg));
+                }
+                runs.push(TextRun {
+                    len: run_len,
+                    ..style
+                });
             }
-            runs.push(TextRun {
-                len: run_len,
-                font,
-                color: fg,
-                background_color,
-                underline,
-                strikethrough,
-            });
-        }
 
-        if text.is_empty() {
-            continue;
-        }
-        let shaped = window
-            .text_system()
-            .shape_line(text.into(), snapshot.font_size, &runs, None);
-        let _ = shaped.paint_background(
-            point(origin_x, y),
-            line_height,
-            TextAlign::Left,
-            None,
-            window,
-            cx,
-        );
-        let _ = shaped.paint(
-            point(origin_x, y),
-            line_height,
-            TextAlign::Left,
-            None,
-            window,
-            cx,
-        );
-
-        for (start_b, end_b, fg) in double_underlines {
-            let x0 = origin_x + shaped.x_for_index(start_b);
-            let x1 = origin_x + shaped.x_for_index(end_b);
-            if x1 > x0 {
-                window.paint_quad(fill(
-                    Bounds {
-                        origin: point(x0, y + line_height - px(1.0)),
-                        size: size(x1 - x0, px(1.0)),
-                    },
-                    fg,
-                ));
+            if text.is_empty() {
+                continue;
             }
-        }
+            let shaped =
+                window
+                    .text_system()
+                    .shape_line(text.into(), snapshot.font_size, &runs, None);
+            let _ = shaped.paint_background(
+                point(seg_x, y),
+                line_height,
+                TextAlign::Left,
+                None,
+                window,
+                cx,
+            );
+            let _ = shaped.paint(
+                point(seg_x, y),
+                line_height,
+                TextAlign::Left,
+                None,
+                window,
+                cx,
+            );
 
-        for (byte_idx, ch, fg) in geometric_glyphs {
-            let x0 = origin_x + shaped.x_for_index(byte_idx);
-            let x1 = origin_x + shaped.x_for_index(byte_idx + 1);
-            let w = (x1 - x0).max(cell_width);
-            paint_geometric_cell_glyph(ch, x0, y, w, line_height, fg, window);
+            for (start_b, end_b, fg) in double_underlines {
+                let x0 = seg_x + shaped.x_for_index(start_b);
+                let x1 = seg_x + shaped.x_for_index(end_b);
+                if x1 > x0 {
+                    window.paint_quad(fill(
+                        Bounds {
+                            origin: point(x0, y + line_height - px(1.0)),
+                            size: size(x1 - x0, px(1.0)),
+                        },
+                        fg,
+                    ));
+                }
+            }
+
+            for (byte_idx, ch, fg) in geometric_glyphs {
+                let x0 = seg_x + shaped.x_for_index(byte_idx);
+                let x1 = seg_x + shaped.x_for_index(byte_idx + 1);
+                let w = (x1 - x0).max(cell_width);
+                paint_geometric_cell_glyph(ch, x0, y, w, line_height, fg, window);
+            }
         }
     }
 
@@ -711,6 +810,65 @@ mod tests {
         assert!(!owns_text_input(false, true));
         assert!(!owns_text_input(true, false));
         assert!(!owns_text_input(false, false));
+    }
+
+    fn segments_after(input: &str) -> (Vec<(usize, bool, String)>, GridCursor) {
+        let mut grid = TermGrid::new(40, 3);
+        grid.feed(input.as_bytes());
+        let (rows, cursor) = grid.snapshot_rows();
+        let row = &rows[cursor.row];
+        let segs = row_segments(row)
+            .into_iter()
+            .map(|s| {
+                let text: String = row.runs[s.runs].iter().map(|r| r.text.as_str()).collect();
+                (s.start_col, s.wide, text.trim_end().to_string())
+            })
+            .collect();
+        (segs, cursor)
+    }
+
+    // Regression (ime-caret-drift): wide glyphs must be anchored on the cell grid, so the text
+    // end, the terminal cursor and the IME candidate anchor (all `cell_width * col`) coincide
+    // no matter how far the fallback font's CJK advance differs from two cells.
+    #[test]
+    fn row_segments_anchor_wide_and_following_text_on_grid_columns() {
+        for n in [1usize, 5, 10] {
+            let han = "中".repeat(n);
+            let (segs, cursor) = segments_after(&format!("> {han}ab"));
+            assert_eq!(
+                segs,
+                vec![
+                    (0, false, ">".to_string()),
+                    (2, true, han.clone()),
+                    (2 + 2 * n, false, "ab".to_string()),
+                ],
+                "{n} han chars"
+            );
+            assert_eq!(cursor.col, 2 + 2 * n + 2, "{n} han chars");
+        }
+
+        let (segs, cursor) = segments_after("a中b文c");
+        let starts: Vec<(usize, bool)> = segs.iter().map(|s| (s.0, s.1)).collect();
+        assert_eq!(
+            starts,
+            vec![(0, false), (1, true), (3, false), (4, true), (6, false)]
+        );
+        assert_eq!(cursor.col, 7);
+    }
+
+    #[test]
+    fn wide_char_cursor_tracks_backspace_and_newline() {
+        // Line editors erase a wide char with two backspaces + two spaces + two backspaces.
+        let (segs, cursor) = segments_after("中文\x08\x08  \x08\x08");
+        assert_eq!(cursor.col, 2);
+        assert_eq!(segs[0], (0, true, "中".to_string()));
+
+        let (segs, cursor) = segments_after("中文\r\n汉x");
+        assert_eq!((cursor.row, cursor.col), (1, 3));
+        assert_eq!(
+            segs,
+            vec![(0, true, "汉".to_string()), (2, false, "x".to_string())]
+        );
     }
 
     #[test]

@@ -207,6 +207,16 @@ pub struct RenderRun {
     pub italic: bool,
     pub underline: UnderlineKind,
     pub strikethrough: bool,
+    /// Every char in this run occupies two grid columns (CJK, wide emoji). Spacer cells are
+    /// omitted from `text`, so the renderer needs this to keep glyphs on the cell grid.
+    pub wide: bool,
+}
+
+impl RenderRun {
+    /// Number of grid columns this run spans.
+    pub fn cols(&self) -> usize {
+        self.text.chars().count() * if self.wide { 2 } else { 1 }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -1173,40 +1183,6 @@ impl TermGrid {
             false,
         );
 
-        let push_styled = |row: &mut RenderRow,
-                           text: &str,
-                           fg: Rgb,
-                           bg: Rgb,
-                           bold: bool,
-                           dim: bool,
-                           italic: bool,
-                           underline: UnderlineKind,
-                           strikethrough: bool| {
-            match row.runs.last_mut() {
-                Some(run)
-                    if run.fg == fg
-                        && run.bg == bg
-                        && run.bold == bold
-                        && run.dim == dim
-                        && run.italic == italic
-                        && run.underline == underline
-                        && run.strikethrough == strikethrough =>
-                {
-                    run.text.push_str(text);
-                }
-                _ => row.runs.push(RenderRun {
-                    text: text.to_string(),
-                    fg,
-                    bg,
-                    bold,
-                    dim,
-                    italic,
-                    underline,
-                    strikethrough,
-                }),
-            }
-        };
-
         let show_predictions =
             !self.predicted_echo.is_empty() && content.display_offset == 0 && !self.is_alt_screen();
         let pred_map: std::collections::HashMap<(usize, usize), char> = if show_predictions {
@@ -1237,7 +1213,7 @@ impl TermGrid {
             let col = indexed.point.column.0;
             if col > row_cols[r] {
                 let gap = " ".repeat(col - row_cols[r]);
-                push_styled(
+                push_render_run(
                     row,
                     &gap,
                     default_fg,
@@ -1246,6 +1222,7 @@ impl TermGrid {
                     false,
                     false,
                     UnderlineKind::None,
+                    false,
                     false,
                 );
                 row_cols[r] = col;
@@ -1278,9 +1255,10 @@ impl TermGrid {
             let strikethrough = pred_ch.is_none() && cell.flags.contains(CellFlags::STRIKEOUT);
 
             let ch = pred_ch.unwrap_or(if cell.c == '\0' { ' ' } else { cell.c });
+            let wide = cell.flags.contains(CellFlags::WIDE_CHAR);
             let mut ch_buf = [0u8; 4];
             let ch_str = ch.encode_utf8(&mut ch_buf);
-            push_styled(
+            push_render_run(
                 row,
                 ch_str,
                 fg,
@@ -1290,12 +1268,9 @@ impl TermGrid {
                 italic,
                 underline,
                 strikethrough,
+                wide,
             );
-            let width = if cell.flags.contains(CellFlags::WIDE_CHAR) {
-                2
-            } else {
-                1
-            };
+            let width = if wide { 2 } else { 1 };
             row_cols[r] = col + width;
         }
 
@@ -1360,6 +1335,7 @@ impl TermGrid {
                     false,
                     UnderlineKind::None,
                     false,
+                    false,
                 );
             }
             let bold = cell.flags.contains(CellFlags::BOLD);
@@ -1381,6 +1357,7 @@ impl TermGrid {
             };
             let strikethrough = cell.flags.contains(CellFlags::STRIKEOUT);
             let ch = if cell.c == '\0' { ' ' } else { cell.c };
+            let wide = cell.flags.contains(CellFlags::WIDE_CHAR);
             let mut ch_buf = [0u8; 4];
             let ch_str = ch.encode_utf8(&mut ch_buf);
             push_render_run(
@@ -1393,12 +1370,9 @@ impl TermGrid {
                 italic,
                 underline,
                 strikethrough,
+                wide,
             );
-            let width = if cell.flags.contains(CellFlags::WIDE_CHAR) {
-                2
-            } else {
-                1
-            };
+            let width = if wide { 2 } else { 1 };
             cur_col = c + width;
         }
         row
@@ -1447,6 +1421,7 @@ fn push_render_run(
     italic: bool,
     underline: UnderlineKind,
     strikethrough: bool,
+    wide: bool,
 ) {
     match row.runs.last_mut() {
         Some(run)
@@ -1456,7 +1431,8 @@ fn push_render_run(
                 && run.dim == dim
                 && run.italic == italic
                 && run.underline == underline
-                && run.strikethrough == strikethrough =>
+                && run.strikethrough == strikethrough
+                && run.wide == wide =>
         {
             run.text.push_str(text);
         }
@@ -1469,6 +1445,7 @@ fn push_render_run(
             italic,
             underline,
             strikethrough,
+            wide,
         }),
     }
 }
@@ -1509,6 +1486,7 @@ pub fn placeholder_render_row(row_idx: usize) -> RenderRow {
             italic: false,
             underline: UnderlineKind::None,
             strikethrough: false,
+            wide: false,
         });
     }
     row
