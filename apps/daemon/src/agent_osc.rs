@@ -120,8 +120,11 @@ impl Osc7501Scanner {
             if rest.len() < PREFIX.len() {
                 if PREFIX.starts_with(rest) {
                     self.carry = rest.to_vec();
+                    break;
                 }
-                break;
+                // An unrelated escape may still be followed by a real prefix start.
+                i = start + 1;
+                continue;
             }
             if !rest.starts_with(PREFIX) {
                 i = start + 1;
@@ -250,6 +253,46 @@ mod tests {
         assert_eq!(s.feed(&seq[..3]), None);
         assert_eq!(s.feed(&seq[3..12]), None);
         assert_eq!(s.feed(&seq[12..]), Some(CopilotOscState::Idle));
+    }
+
+    #[test]
+    fn finds_prefix_after_unrelated_escape_in_short_tail() {
+        // Regression: a short tail starting with an unrelated ESC must not hide a real prefix
+        // that begins later in the same tail.
+        let mut s = Osc7501Scanner::default();
+        assert_eq!(
+            s.feed(&osc("working", "\x07")),
+            Some(CopilotOscState::Working)
+        );
+        assert_eq!(s.feed(b"\x1b[0m\x1b]"), None);
+        assert_eq!(
+            s.feed(b"7501;state=idle:app=copilot\x07"),
+            Some(CopilotOscState::Idle)
+        );
+
+        let leads: [&[u8]; 6] = [
+            b"\x1b[0m",
+            b"\x1b[m",
+            b"\x1b",
+            b"\x1b\x1b",
+            b"\x1b]0;t\x07",
+            b"\x1b]8;;\x1b\\",
+        ];
+        for lead in leads {
+            for (state, want, term) in [
+                ("idle", CopilotOscState::Idle, "\x07"),
+                ("working", CopilotOscState::Working, "\x1b\\"),
+            ] {
+                let mut stream = lead.to_vec();
+                stream.extend_from_slice(&osc(state, term));
+                for split in 1..stream.len() {
+                    let mut s = Osc7501Scanner::default();
+                    let a = s.feed(&stream[..split]);
+                    let b = s.feed(&stream[split..]);
+                    assert_eq!(a.or(b), Some(want), "lead {lead:?} split at {split}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -411,6 +454,8 @@ mod tests {
             ..Default::default()
         };
         engine.persist_local_pane(&pane).unwrap();
+        // Stale authority from a previous pump of this pane.
+        engine.agent_control.set_osc_turn("pane-osc", true);
         engine.ensure_pane_output_pumps();
 
         let turn = |e: &TmatedEngine| {
@@ -443,6 +488,11 @@ mod tests {
             HISTORY_END,
             "pump starts at the live end, never replaying scrollback"
         );
+        assert_eq!(
+            engine.agent_control.osc_turn("pane-osc"),
+            None,
+            "a rebuilt pump falls back to hooks until the next OSC"
+        );
         let mut first = b"hi ".to_vec();
         first.extend_from_slice(&working[..6]);
         send(first, 0);
@@ -460,10 +510,29 @@ mod tests {
         send(b"x".to_vec(), 0);
         wait_reads(&offsets, 6).await;
         assert!(turn(&engine), "stale half after a gap ignored");
+        assert_eq!(
+            engine.agent_control.osc_turn("pane-osc"),
+            None,
+            "a gap may have hidden a state change: hooks decide until the next OSC"
+        );
 
         send(idle_bel.clone(), 0);
         wait_reads(&offsets, 7).await;
         assert!(!turn(&engine), "BEL-terminated idle ends the turn");
+        assert_eq!(engine.agent_control.osc_turn("pane-osc"), Some(false));
+
+        // A read ending in an unrelated CSI plus the first prefix bytes still reassembles.
+        send(working.clone(), 0);
+        wait_reads(&offsets, 8).await;
+        assert!(turn(&engine));
+        send(b"ok\x1b[0m\x1b]".to_vec(), 0);
+        wait_reads(&offsets, 9).await;
+        send(b"7501;state=idle:app=copilot\x07".to_vec(), 0);
+        wait_reads(&offsets, 10).await;
+        assert!(
+            !turn(&engine),
+            "idle after an adjacent CSI split is not lost"
+        );
 
         let _ = engine.shutdown_tx.send(true);
         mock.abort();

@@ -812,6 +812,8 @@ impl TmatedEngine {
             let mut consecutive_unreachable: u32 = 0;
             let mut osc = agent_osc::Osc7501Scanner::default();
             let mut osc_socket: Option<String> = None;
+            // A rebuilt pump may have missed state changes: hooks decide until the next OSC.
+            engine.agent_control.clear_osc_turn(&pane_id);
             loop {
                 if *shutdown_rx.borrow() {
                     break;
@@ -862,11 +864,13 @@ impl TmatedEngine {
                             || chunk.history_oldest_seq.is_some()
                             || chunk.history_generation.is_some();
                         if !is_remote {
-                            // Only the owner interprets its own live stream; drop a pending
-                            // partial sequence on a gap (evicted ring) or a replacement runner.
+                            // Only the owner interprets its own live stream. On a gap (evicted
+                            // ring) or a replacement runner, drop the partial sequence and the
+                            // cached OSC authority so hooks decide until the next OSC.
                             let start = chunk.next_offset.saturating_sub(chunk.data.len() as u64);
                             if start != cursor || osc_socket != observed_socket {
                                 osc.reset();
+                                engine.agent_control.clear_osc_turn(&pane_id);
                                 osc_socket.clone_from(&observed_socket);
                             }
                             if let Some(state) = osc.feed(&chunk.data) {

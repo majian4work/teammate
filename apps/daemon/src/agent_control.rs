@@ -239,7 +239,8 @@ impl AgentControlRuntime {
             .copied()
     }
 
-    /// Forget the OSC state when its Copilot session ended or a new session began.
+    /// Forget the OSC state when its Copilot session ended, a new session began, or the output
+    /// stream had a gap (missed bytes may have hidden a state change).
     pub(crate) fn clear_osc_turn(&self, pane_id: &str) {
         self.osc_turns
             .lock()
@@ -1168,6 +1169,9 @@ fn apply_hook_event_to_pane(
             if osc_turn != Some(false) {
                 sess.status = PaneStatus::Running;
                 sess.agent_turn_active = true;
+            } else if sess.status == PaneStatus::NeedsApproval {
+                // A new turn proves the previous turn's approval prompt is gone.
+                sess.status = PaneStatus::Idle;
             }
             changed = true;
         }
@@ -1196,10 +1200,13 @@ fn apply_hook_event_to_pane(
         Some(AgentHookEventKind::TurnCompleted) => {
             sess.active_tool = None;
             sess.unread_completed = true;
-            // A still-attached background task keeps Copilot working after the turn ends.
+            // A still-attached background task keeps Copilot working after the turn ends, but
+            // the ended turn's approval prompt is gone either way.
             if osc_turn != Some(true) {
                 sess.status = PaneStatus::Idle;
                 sess.agent_turn_active = false;
+            } else if sess.status == PaneStatus::NeedsApproval {
+                sess.status = PaneStatus::Running;
             }
             changed = true;
         }
@@ -2939,6 +2946,60 @@ mod tests {
             osc(&engine, "pane-osc", Error);
             let p = get(&engine, "pane-osc");
             assert!(!p.agent_turn_active && p.status == PaneStatus::NeedsApproval);
+        }
+
+        #[tokio::test]
+        async fn trusted_turn_boundary_hooks_clear_stale_approval_under_osc() {
+            use crate::agent_osc::CopilotOscState::*;
+            let (_dir, engine) = engine().await;
+
+            // Approval denied, agentStop arrives before OSC idle: the ended turn's approval goes.
+            seed(&engine, "pane-ap1", RuntimeKind::LoginShell);
+            osc(&engine, "pane-ap1", Working);
+            hook(&engine, "pane-ap1", "permissionRequest");
+            assert_eq!(get(&engine, "pane-ap1").status, PaneStatus::NeedsApproval);
+            hook(&engine, "pane-ap1", "agentStop");
+            let p = get(&engine, "pane-ap1");
+            assert_eq!(p.status, PaneStatus::Running, "attached task keeps it busy");
+            assert!(p.agent_turn_active);
+            osc(&engine, "pane-ap1", Idle);
+            let p = get(&engine, "pane-ap1");
+            assert_eq!(p.status, PaneStatus::Idle);
+            assert!(!p.agent_turn_active);
+
+            // Interrupted approval with OSC already idle: the next turn's start hook clears it
+            // without lighting the turn (OSC still decides busy/idle).
+            seed(&engine, "pane-ap2", RuntimeKind::LoginShell);
+            osc(&engine, "pane-ap2", Working);
+            hook(&engine, "pane-ap2", "permissionRequest");
+            osc(&engine, "pane-ap2", Idle);
+            assert_eq!(get(&engine, "pane-ap2").status, PaneStatus::NeedsApproval);
+            hook(&engine, "pane-ap2", "userPromptSubmitted");
+            let p = get(&engine, "pane-ap2");
+            assert_eq!(p.status, PaneStatus::Idle);
+            assert!(!p.agent_turn_active);
+
+            // A pending approval inside the current turn survives OSC updates.
+            seed(&engine, "pane-ap3", RuntimeKind::LoginShell);
+            osc(&engine, "pane-ap3", Working);
+            hook(&engine, "pane-ap3", "permissionRequest");
+            osc(&engine, "pane-ap3", Blocked);
+            osc(&engine, "pane-ap3", Working);
+            assert_eq!(get(&engine, "pane-ap3").status, PaneStatus::NeedsApproval);
+        }
+
+        #[tokio::test]
+        async fn cleared_osc_authority_lets_hooks_end_a_stuck_turn() {
+            use crate::agent_osc::CopilotOscState::*;
+            let (_dir, engine) = engine().await;
+            seed(&engine, "pane-gap", RuntimeKind::LoginShell);
+            osc(&engine, "pane-gap", Working);
+            // OSC idle lost in an output gap; the pump drops the cached authority.
+            engine.agent_control.clear_osc_turn("pane-gap");
+            hook(&engine, "pane-gap", "agentStop");
+            let p = get(&engine, "pane-gap");
+            assert!(!p.agent_turn_active);
+            assert_eq!(p.status, PaneStatus::Idle);
         }
 
         #[tokio::test]
