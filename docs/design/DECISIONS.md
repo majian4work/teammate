@@ -235,3 +235,10 @@ This log records every user-approved architectural or ownership change governed 
 - **Previous design**: Team mentions created PTY dispatches even for member reports; ordinary posts stayed in chat without notifying the originating agent. See `AGENTS.md` §§1–2 and the non-PTY return principle in `docs/design/todo/DELEGATION_TREE.md`.
 - **Reason**: Prevent reports from merging with or submitting unfinished input while keeping remote replies discoverable across disconnects, retries and daemon restarts.
 - **Approver**: `@majian4work` (user)
+
+## 2026-12-31 — Epoch 2 protocol direction (design only)
+
+- **Decision**: [Epoch 2](EPOCH2.md) targets a single cutover without pre-cutover wire compatibility. Keep minimal JSON L0 and independent SSH recovery; use Buffa Protobuf for L1–L3, Buf schema checks, shared `Bytes`, transparent authorized forwarding and checked-in generated Rust. This records the direction, not a live migration.
+- **Previous design**: [Epoch 1](EPOCH1.md) uses length-prefixed JSON throughout, Rust/Serde wire types and manually preserved unknown fields.
+- **Reason**: Avoid repeated body decoding and JSON byte-array expansion, automate schema review and keep normal builds independent of code-generation tools.
+- **Approver**: `@majian4work` (user)
