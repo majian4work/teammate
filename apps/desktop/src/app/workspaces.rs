@@ -34,6 +34,12 @@ impl TmateApp {
         self.snapshot.workspaces.iter().find(|w| w.id == group_id)
     }
 
+    /// Owner-authoritative `wN` of a Workspace (0 until its record arrives).
+    pub(crate) fn workspace_owner_num(&self, group_id: &str) -> u32 {
+        self.workspace_record_for_key(group_id)
+            .map_or(0, |ws| ws.workspace_num)
+    }
+
     pub(crate) fn server_record_for_id(&self, server_id: &str) -> Option<&ServerRecord> {
         self.snapshot.servers.iter().find(|s| {
             s.id == server_id
@@ -759,7 +765,25 @@ impl TmateApp {
                 }
             };
 
-            let mut sessions = active_panes;
+            // Same `wN` source as the sidebar, so order and labels never disagree.
+            let mut ws_nums: std::collections::HashMap<&str, Option<u32>> =
+                std::collections::HashMap::new();
+            for sess in &active_panes {
+                let key = sess.workspace_key();
+                if !ws_nums.contains_key(key) {
+                    let num = crate::views::workspaces::resolve_workspace_num(
+                        self.workspace_owner_num(key),
+                        active_panes
+                            .iter()
+                            .filter(|p| p.workspace_key() == key)
+                            .map(|p| p.workspace_num),
+                    );
+                    ws_nums.insert(key, num);
+                }
+            }
+            let ws_num = |s: &PaneRecord| ws_nums.get(s.workspace_key()).copied().flatten();
+
+            let mut sessions = active_panes.clone();
             sessions.sort_by(|a, b| {
                 let a_local = !self.is_local_server_id(&a.server_id);
                 let b_local = !self.is_local_server_id(&b.server_id);
@@ -771,7 +795,11 @@ impl TmateApp {
                             .cmp(&server_display(&b.server_id).to_ascii_lowercase())
                     })
                     .then_with(|| a.server_id.cmp(&b.server_id))
-                    .then_with(|| a.workspace_num.cmp(&b.workspace_num))
+                    .then_with(|| {
+                        ws_num(a)
+                            .unwrap_or(u32::MAX)
+                            .cmp(&ws_num(b).unwrap_or(u32::MAX))
+                    })
                     .then_with(|| a.workspace_key().cmp(b.workspace_key()))
                     .then_with(|| a.tab_num.cmp(&b.tab_num))
                     .then_with(|| a.pane_num.cmp(&b.pane_num))
@@ -788,7 +816,7 @@ impl TmateApp {
                     &ws_name,
                     detected_agent.as_deref(),
                     &tab_title,
-                    &sess.workspace_label(),
+                    &crate::views::workspaces::workspace_num_label(ws_num(sess)),
                     &sess.tab_label(),
                 );
 

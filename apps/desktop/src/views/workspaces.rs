@@ -525,10 +525,7 @@ impl TmateApp {
                             sess.server_id == server_id
                         }
                     }),
-                    |gid| {
-                        self.workspace_record_for_key(gid)
-                            .map_or(0, |ws| ws.workspace_num)
-                    },
+                    |gid| self.workspace_owner_num(gid),
                 );
 
                 for (gid, tabs) in grouped {
@@ -566,7 +563,10 @@ impl TmateApp {
                         self.workspace_root_dir(first_tab.workspace_key(), first_tab);
                     let ws_row_tooltip =
                         format_workspace_row_tooltip(is_name_locked, &ws_root_path, loc);
-                    let ws_num_label = first_tab.workspace_label();
+                    let ws_num_label = workspace_num_label(resolve_workspace_num(
+                        self.workspace_owner_num(&gid),
+                        tabs.iter().map(|(_, s)| s.workspace_num),
+                    ));
                     let ws_pane_ids: Vec<&str> = tabs.iter().map(|(_, s)| s.id.as_str()).collect();
                     let ws_dispatch_dot = self.sidebar_dispatch_dot_for_workspace(&ws_pane_ids, cx);
                     let ws_working = self.agent_activity_of(tabs.iter().map(|(_, s)| *s))
@@ -2045,6 +2045,24 @@ pub(crate) fn format_workspace_row_tooltip(
     }
 }
 
+/// Single source of a Workspace's `wN` for sidebar order/label and the Quick Switcher: the owner's
+/// authoritative `WorkspaceRecord.workspace_num` when non-zero, else the smallest non-zero number
+/// mirrored on its visible panes (which may lag or go stale after a pane closes).
+pub(crate) fn resolve_workspace_num(
+    owner_num: u32,
+    pane_nums: impl IntoIterator<Item = u32>,
+) -> Option<u32> {
+    Some(owner_num)
+        .filter(|n| *n > 0)
+        .or_else(|| pane_nums.into_iter().filter(|n| *n > 0).min())
+}
+
+/// Display label for [`resolve_workspace_num`]; unnumbered (legacy) Workspaces show `w1`, matching
+/// `PaneRecord::workspace_label`.
+pub(crate) fn workspace_num_label(num: Option<u32>) -> String {
+    format!("w{}", num.unwrap_or(1).max(1))
+}
+
 /// Sidebar Workspace rows under one Server, keyed by `workspace_id`.
 ///
 /// Rows are ordered by the owner-assigned `wN` (held for the Workspace's lifetime), then by the
@@ -2073,17 +2091,9 @@ pub(crate) fn group_sidebar_workspaces<'a>(
                 .then_with(|| a.id.cmp(&b.id))
         });
     }
-    // Prefer the owner record's `wN`; pane mirrors may lag, so fall back to the smallest non-zero
-    // one seen, and put unnumbered (legacy) Workspaces last.
+    // Unnumbered (legacy) Workspaces go last.
     let num_of = |gid: &str, tabs: &[(usize, &tmate_domain::PaneRecord)]| {
-        Some(owner_num(gid))
-            .filter(|n| *n > 0)
-            .or_else(|| {
-                tabs.iter()
-                    .map(|(_, s)| s.workspace_num)
-                    .filter(|n| *n > 0)
-                    .min()
-            })
+        resolve_workspace_num(owner_num(gid), tabs.iter().map(|(_, s)| s.workspace_num))
             .unwrap_or(u32::MAX)
     };
     let mut keyed: Vec<_> = grouped
@@ -2193,6 +2203,76 @@ mod tests {
 
         // Owner record not arrived yet (or 0): fall back to pane mirrors.
         assert_eq!(order_with(&base, &[("ws-a", 0)]), want);
+    }
+
+    /// Sidebar order, sidebar `wN` label and the Quick Switcher must share one `wN` source, so a
+    /// stale pane mirror (e.g. `w9` left after `w1` closed its numbered pane) never shows or sorts
+    /// differently in one place than another.
+    #[test]
+    fn workspace_num_is_consistent_across_sidebar_order_label_and_quick_switcher() {
+        use super::{resolve_workspace_num, workspace_num_label};
+        let owner = [("ws-a", 1), ("ws-b", 2)];
+        let owner_num = |gid: &str| {
+            owner
+                .iter()
+                .find(|(id, _)| *id == gid)
+                .map_or(0, |(_, n)| *n)
+        };
+        // w1's numbered pane closed; the survivor mirrors a stale `w9`.
+        let panes = [
+            pane("pane-a2", "ws-a", 9, 150),
+            pane("pane-b1", "ws-b", 2, 50),
+        ];
+
+        let grouped = group_sidebar_workspaces(panes.iter().enumerate(), owner_num);
+        let sidebar: Vec<(String, String)> = grouped
+            .iter()
+            .map(|(gid, tabs)| {
+                let label = workspace_num_label(resolve_workspace_num(
+                    owner_num(gid),
+                    tabs.iter().map(|(_, s)| s.workspace_num),
+                ));
+                (gid.clone(), label)
+            })
+            .collect();
+        let want = vec![
+            ("ws-a".to_string(), "w1".to_string()),
+            ("ws-b".to_string(), "w2".to_string()),
+        ];
+        assert_eq!(sidebar, want);
+
+        // Quick Switcher: per-pane lookup over all live panes of the same Workspace.
+        let qs_num = |p: &PaneRecord| {
+            resolve_workspace_num(
+                owner_num(&p.workspace_id),
+                panes
+                    .iter()
+                    .filter(|q| q.workspace_id == p.workspace_id)
+                    .map(|q| q.workspace_num),
+            )
+        };
+        let mut qs: Vec<&PaneRecord> = panes.iter().collect();
+        qs.sort_by_key(|p| qs_num(p).unwrap_or(u32::MAX));
+        let quick: Vec<(String, String)> = qs
+            .iter()
+            .map(|p| (p.workspace_id.clone(), workspace_num_label(qs_num(p))))
+            .collect();
+        assert_eq!(quick, want);
+
+        // Owner record missing / 0: every place falls back to the same pane mirror.
+        assert_eq!(resolve_workspace_num(0, [0, 9, 4]), Some(4));
+        assert_eq!(resolve_workspace_num(0, [0]), None);
+        assert_eq!(workspace_num_label(None), "w1");
+
+        // Production call sites use the shared resolver, never the raw pane mirror.
+        let src = include_str!("workspaces.rs");
+        let prod = &src[..src.find("#[cfg(test)]").unwrap()];
+        assert!(!prod.contains("first_tab.workspace_label()"));
+        assert!(prod.contains("let ws_num_label = workspace_num_label(resolve_workspace_num("));
+        let app = include_str!("../app/workspaces.rs");
+        assert!(app.contains("crate::views::workspaces::resolve_workspace_num("));
+        assert!(app.contains("&crate::views::workspaces::workspace_num_label(ws_num(sess)),"));
+        assert!(!app.contains(".then_with(|| a.workspace_num.cmp(&b.workspace_num))"));
     }
 
     #[test]
