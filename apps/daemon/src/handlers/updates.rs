@@ -1214,7 +1214,8 @@ fi
                      $healthyPid = ''\n\
                      if ($downgradeOk) {{\n\
                        $deadNoLock = 0\n\
-                       for ($i = 0; $i -lt 75; $i++) {{\n\
+                       $probeDeadline = [DateTime]::UtcNow.AddSeconds(15)\n\
+                       while ([DateTime]::UtcNow -lt $probeDeadline) {{\n\
                          if ($tgtVer) {{\n\
                            $pr = Invoke-TmatedProbe $probeBin @('--health-probe', '--ipc', $ipc, '--expect-version', $tgtVer, '--exclude-pid', [string]$oldPid, '--print-pid')\n\
                            if ($pr.ExitCode -eq 0 -and $pr.Stdout) {{ $healthy = $true; $healthyPid = $pr.Stdout; break }}\n\
@@ -1255,7 +1256,8 @@ fi
                        }}\n\
                        if ($holderPid -and ([int]$holderPid -ne $PID)) {{\n\
                          Stop-Process -Id ([int]$holderPid) -ErrorAction SilentlyContinue\n\
-                         for ($k = 0; $k -lt 30; $k++) {{\n\
+                         $stopDeadline = [DateTime]::UtcNow.AddSeconds(3)\n\
+                         while ([DateTime]::UtcNow -lt $stopDeadline) {{\n\
                            if ((Invoke-TmatedProbe $probeBin @('--check-lock-free', '--data-dir', $dataDir)).ExitCode -eq 0) {{ break }}\n\
                            Start-Sleep -Milliseconds 100\n\
                          }}\n\
@@ -1632,7 +1634,8 @@ fi
                        }}\n\
                        if ($holderPid -and ([int]$holderPid -ne $PID)) {{\n\
                          Stop-Process -Id ([int]$holderPid) -ErrorAction SilentlyContinue\n\
-                         for ($k = 0; $k -lt 30; $k++) {{\n\
+                         $stopDeadline = [DateTime]::UtcNow.AddSeconds(3)\n\
+                         while ([DateTime]::UtcNow -lt $stopDeadline) {{\n\
                            if ((Invoke-TmatedProbe $bin @('--check-lock-free', '--data-dir', $dataDir)).ExitCode -eq 0) {{ break }}\n\
                            Start-Sleep -Milliseconds 100\n\
                          }}\n\

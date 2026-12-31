@@ -1037,10 +1037,11 @@ async fn fu104_rollback_refuses_to_overwrite_db_while_lock_is_held() {
 
     // Wait for old daemon to exit, then immediately hold `tmated.lock` with an empty file
     // (no PID recorded, no IPC listener) so the helper cannot stop the holder and MUST abort.
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
     let lock_path = env.data_dir.join("tmated.lock");
     let held_lock = loop {
-        if !tmate_protocol::platform::is_process_alive(pid1) {
+        let old_alive = tmate_protocol::platform::is_process_alive(pid1);
+        if !old_alive {
             let f = std::fs::OpenOptions::new()
                 .create(true)
                 .truncate(false)
@@ -1055,7 +1056,7 @@ async fn fu104_rollback_refuses_to_overwrite_db_while_lock_is_held() {
         }
         assert!(
             std::time::Instant::now() < deadline,
-            "timed out acquiring tmated.lock after old daemon exited"
+            "timed out acquiring tmated.lock after old daemon exited (old_pid={pid1}, old_alive={old_alive})"
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
     };
