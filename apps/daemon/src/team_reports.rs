@@ -352,12 +352,11 @@ impl TmatedEngine {
             // The question and its Needs You card commit together, so a restart can never
             // leave a question without a card (or a card without its question).
             let card = self.team_decision_card(&team, &msg, sender_pane_id);
+            self.claim_live_approval(&card.id);
             let rx = self.register_approval_waiter(&card.id);
             if let Err(e) = self.commit_new_team_report(&msg, &deliveries, Some(&card)) {
-                self.pending_approval_waiters
-                    .lock()
-                    .expect("pending_approval_waiters lock")
-                    .remove(&card.id);
+                self.drop_approval_waiter(&card.id);
+                self.release_live_approval(&card.id);
                 return err_resp("send_team_message", e);
             }
             self.emit_approval_created(&card);
@@ -436,6 +435,7 @@ impl TmatedEngine {
             engine
                 .deliver_team_decision_answer(&team_id, &question_id, card.pane_id, answer)
                 .await;
+            engine.release_live_approval(&card.id);
         });
     }
 
@@ -519,7 +519,10 @@ impl TmatedEngine {
             }
         };
         for card in cards {
-            if card.is_team_gate() && self.is_local_server_id(&card.server_id) {
+            if card.is_team_gate()
+                && self.is_local_server_id(&card.server_id)
+                && !self.is_live_approval(&card.id)
+            {
                 self.recover_owned_approval(card.id, retry_delay);
             }
         }
@@ -534,6 +537,9 @@ impl TmatedEngine {
         let Some(engine) = self.self_weak.get().and_then(|w| w.upgrade()) else {
             return;
         };
+        if self.is_live_approval(&approval_id) {
+            return;
+        }
         let retry = |e: &tmate_storage::StorageError| {
             tracing::warn!(
                 error = %e,
@@ -569,7 +575,10 @@ impl TmatedEngine {
         };
         let mut rx = None;
         if card.status == ApprovalStatus::Pending {
-            let waiter = self.register_approval_waiter(&card.id);
+            // An active waiter means another path already answers this card.
+            let Some(waiter) = self.try_register_approval_waiter(&card.id) else {
+                return;
+            };
             match self.store.get_approval(&card.id) {
                 Ok(Some(latest)) if latest.status == ApprovalStatus::Pending => rx = Some(waiter),
                 Ok(Some(decided)) => {
@@ -2553,6 +2562,94 @@ mod tests {
         // once instead of after the 30-minute deadline.
         let answer = wait_for_answer(&engine, &question.id).await;
         assert!(answer.body.contains("APPROVED"), "{}", answer.body);
+    }
+
+    /// Review probe: the first recovery scan fails, and cards created by this process while it
+    /// backs off (a chain gate and a decision, each with an active waiter) must be left to their
+    /// own paths by the delayed rescan: never expired early, never given a replacement waiter.
+    /// A card left over from before the restart is still recovered.
+    #[tokio::test]
+    async fn delayed_recovery_rescan_skips_cards_created_by_this_process() {
+        let (dir, engine, [alpha, ..]) = fault_fixture().await;
+        engine
+            .store
+            .upsert_approval(&tmate_domain::ApprovalItem {
+                id: "apr-old-chain".into(),
+                server_id: engine.node_id.clone(),
+                kind: tmate_domain::APPROVAL_KIND_TEAM_CHAIN.into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let db = sqlite(&dir);
+        db.execute(
+            "INSERT INTO approvals (id, status, version, created_at, payload_json)
+             VALUES ('apr-junk', 'pending', 1, '2027-01-01T00:00:00Z', '{')",
+            [],
+        )
+        .unwrap();
+        engine.recover_owned_approvals_with_backoff(Duration::from_millis(1));
+
+        let eng = Arc::clone(&engine);
+        let chain = tokio::spawn(async move {
+            eng.request_interactive_approval(
+                "apr-new-chain".into(),
+                &eng.node_id,
+                tmate_domain::APPROVAL_KIND_TEAM_CHAIN,
+                "chain".into(),
+                None,
+                Duration::from_secs(30),
+            )
+            .await
+        });
+        wait_for_card(&engine, "apr-new-chain").await;
+        let resp = engine
+            .handle_send_team_report(
+                "team-f".into(),
+                "Ship it?".into(),
+                Some(member_author(&engine, &alpha)),
+                ReportCorrelation::default(),
+                1,
+                TeamPostIntent::Decision,
+                None,
+            )
+            .await;
+        let ClientResponse::TeamMessage(q) = resp else {
+            panic!("decision post failed: {resp:?}");
+        };
+        let decision_id = decision_approval_id(&q.id);
+
+        db.execute("DELETE FROM approvals WHERE id = 'apr-junk'", [])
+            .unwrap();
+        let mut old = None;
+        for _ in 0..200 {
+            let card = engine.store.get_approval("apr-old-chain").unwrap().unwrap();
+            if card.status != ApprovalStatus::Pending {
+                old = Some(card);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let old = old.expect("the leftover chain gate is still recovered");
+        assert!(old.expired);
+        for id in ["apr-new-chain", decision_id.as_str()] {
+            let card = engine.store.get_approval(id).unwrap().unwrap();
+            assert_eq!(card.status, ApprovalStatus::Pending, "{id} expired early");
+        }
+
+        for id in [decision_id.as_str(), "apr-new-chain"] {
+            let resolved = engine
+                .handle_resolve_approval_routed(id.to_string(), true, 1, false)
+                .await;
+            assert!(
+                matches!(resolved, ClientResponse::Approval(_)),
+                "{resolved:?}"
+            );
+        }
+        // The original waiters receive the decisions.
+        let answer = wait_for_answer(&engine, &q.id).await;
+        assert!(answer.body.contains("APPROVED"), "{}", answer.body);
+        assert_eq!(chain.await.unwrap(), Ok(true));
+        assert!(engine.live_approvals.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

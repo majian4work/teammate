@@ -462,6 +462,9 @@ pub struct TmatedEngine {
     agent_scan_seen: Mutex<std::collections::HashMap<String, String>>,
     /// Active interactive approval waiters.
     pending_approval_waiters: Arc<Mutex<BTreeMap<String, tokio::sync::oneshot::Sender<bool>>>>,
+    /// Approval IDs created by this process whose creating path still waits on them. Restart
+    /// recovery (including a delayed rescan) skips them: their own path expires or answers them.
+    live_approvals: Mutex<std::collections::HashSet<String>>,
     /// Per-pane FIFO Team Chat dispatch runtime.
     pub(crate) dispatch_runtime: Arc<Mutex<dispatch::DispatchRuntime>>,
     /// Layer 1/2 Agent Control runtime (pending `additionalContext` queue & turn completion bus).
@@ -603,6 +606,7 @@ impl TmatedEngine {
             pane_write_lock: Mutex::new(()),
             agent_scan_seen: Mutex::new(std::collections::HashMap::new()),
             pending_approval_waiters: Arc::new(Mutex::new(BTreeMap::new())),
+            live_approvals: Mutex::new(std::collections::HashSet::new()),
             dispatch_runtime: Arc::new(Mutex::new(dispatch::DispatchRuntime::default())),
             agent_control: agent_control::AgentControlRuntime::default(),
             runner_agent_bridges: Arc::new(Mutex::new(std::collections::HashMap::new())),

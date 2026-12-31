@@ -309,17 +309,41 @@ impl TmatedEngine {
             created_at: Utc::now(),
             ..Default::default()
         };
+        self.claim_live_approval(&approval_id);
         let rx = self.register_approval_waiter(&approval_id);
         if let Err(e) = self.store.insert_approval_and_record(&self.node_id, &item) {
-            self.pending_approval_waiters
-                .lock()
-                .expect("pending_approval_waiters lock")
-                .remove(&approval_id);
+            self.drop_approval_waiter(&approval_id);
+            self.release_live_approval(&approval_id);
             return Err(e.to_string());
         }
         self.emit_approval_created(&item);
-        self.await_approval_decision(&approval_id, rx, timeout)
-            .await
+        let decision = self
+            .await_approval_decision(&approval_id, rx, timeout)
+            .await;
+        self.release_live_approval(&approval_id);
+        decision
+    }
+
+    /// Mark a card this process is creating as owned by its creating path until released.
+    pub(crate) fn claim_live_approval(&self, approval_id: &str) {
+        self.live_approvals
+            .lock()
+            .expect("live_approvals lock")
+            .insert(approval_id.to_string());
+    }
+
+    pub(crate) fn release_live_approval(&self, approval_id: &str) {
+        self.live_approvals
+            .lock()
+            .expect("live_approvals lock")
+            .remove(approval_id);
+    }
+
+    pub(crate) fn is_live_approval(&self, approval_id: &str) -> bool {
+        self.live_approvals
+            .lock()
+            .expect("live_approvals lock")
+            .contains(approval_id)
     }
 
     pub(crate) fn register_approval_waiter(
@@ -332,6 +356,24 @@ impl TmatedEngine {
             .expect("pending_approval_waiters lock")
             .insert(approval_id.to_string(), tx);
         rx
+    }
+
+    /// Register a waiter only if none is active: an active waiter belongs to the path that
+    /// created or already recovered the card and is never replaced.
+    pub(crate) fn try_register_approval_waiter(
+        &self,
+        approval_id: &str,
+    ) -> Option<tokio::sync::oneshot::Receiver<bool>> {
+        let mut waiters = self
+            .pending_approval_waiters
+            .lock()
+            .expect("pending_approval_waiters lock");
+        if waiters.contains_key(approval_id) {
+            return None;
+        }
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        waiters.insert(approval_id.to_string(), tx);
+        Some(rx)
     }
 
     /// Wait for the user's decision on an existing card; on timeout expire it unless a decision
