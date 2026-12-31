@@ -1,6 +1,6 @@
 ---
 name: product-audit
-description: Independent user-perspective audit of Teammate with three selectable lenses — Consistency (visual/terminology coherence), Subtraction (feature value: keep/merge/Labs/delete), and Usability (core task journeys). Produces a prioritized backlog, hands approved items to a separate coding session, and verifies results. The auditor never edits product code.
+description: "Independent user-perspective audit of Teammate with three selectable lenses — Consistency (visual/terminology coherence), Subtraction (feature value: keep/merge/Labs/delete), and Usability (core task journeys). Produces a prioritized backlog, hands approved items to a separate coding session, and verifies results. The auditor never edits product code."
 ---
 
 # Teammate Product Audit Skill
