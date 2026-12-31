@@ -573,48 +573,52 @@ impl TmateApp {
                     let ws_dispatch_dot = self.sidebar_dispatch_dot_for_workspace(&ws_pane_ids, cx);
                     let ws_working = self.agent_activity_of(tabs.iter().map(|(_, s)| *s))
                         == crate::views::agent_activity::AgentActivity::Working;
-                    // Single attention slot: (color, micro label, is_working_glyph).
-                    let ws_attention_badge: Option<(Hsla, Option<String>, bool)> =
-                        if tabs.iter().any(|(_, s)| {
-                            s.status == PaneStatus::NeedsApproval && self.pane_owner_online(s)
-                        }) {
-                            Some((
-                                cx.theme().warning,
-                                Some(t(loc, TextKey::NeedsYouJump).to_string()),
-                                false,
-                            ))
-                        } else if let Some(tool) = tabs.iter().find_map(|(_, s)| {
-                            crate::views::agent_activity::working_tool_label(
-                                s,
-                                self.pane_owner_online(s),
-                            )
-                        }) {
-                            Some((
-                                cx.theme().info,
-                                Some(crate::format_short_tool_label(tool)),
-                                true,
-                            ))
-                        } else if ws_working {
-                            Some((cx.theme().info, None, true))
-                        } else if let Some(n) = crate::team_chat::pending_reports_for_panes(
-                            &self.pending_team_reports,
-                            &ws_pane_ids,
-                        ) {
-                            let label = t(loc, TextKey::TeamReportBadge);
-                            Some((
-                                cx.theme().primary,
-                                Some(if n > 1 {
-                                    format!("{label} {n}")
-                                } else {
-                                    label.to_string()
-                                }),
-                                false,
-                            ))
-                        } else if tabs.iter().any(|(_, s)| s.unread_completed) {
-                            Some((cx.theme().primary, None, false))
-                        } else {
-                            None
-                        };
+                    let ws_panes_online: Vec<(&tmate_domain::PaneRecord, bool)> = tabs
+                        .iter()
+                        .map(|(_, s)| (*s, self.pane_owner_online(s)))
+                        .collect();
+                    // Clickable hint: approval outranks unread, counted within this workspace.
+                    let ws_attention =
+                        crate::views::agent_activity::workspace_attention(&ws_panes_online);
+                    let has_approval = matches!(
+                        ws_attention,
+                        Some((crate::views::agent_activity::AttentionKind::Approval, _))
+                    );
+                    // Passive activity hint (color, micro label, is_working_glyph); hidden while an
+                    // approval is shown so the row keeps a single warning-led hint.
+                    let ws_activity_badge: Option<(Hsla, Option<String>, bool)> = if has_approval {
+                        None
+                    } else if let Some(tool) = tabs.iter().find_map(|(_, s)| {
+                        crate::views::agent_activity::working_tool_label(
+                            s,
+                            self.pane_owner_online(s),
+                        )
+                    }) {
+                        Some((
+                            cx.theme().info,
+                            Some(crate::format_short_tool_label(tool)),
+                            true,
+                        ))
+                    } else if ws_working {
+                        Some((cx.theme().info, None, true))
+                    } else if let Some(n) = crate::team_chat::pending_reports_for_panes(
+                        &self.pending_team_reports,
+                        &ws_pane_ids,
+                    ) {
+                        let label = t(loc, TextKey::TeamReportBadge);
+                        Some((
+                            cx.theme().primary,
+                            Some(if n > 1 {
+                                format!("{label} {n}")
+                            } else {
+                                label.to_string()
+                            }),
+                            false,
+                        ))
+                    } else {
+                        None
+                    };
+                    let attn_ws_key = first_tab.workspace_key().to_string();
                     let ctx_group_id = first_tab.workspace_key().to_string();
 
                     let session_block = v_flex().pl_3().gap(px(2.0)).child(
@@ -744,7 +748,7 @@ impl TmateApp {
                                                         },
                                                     )
                                                     .when_some(
-                                                        ws_attention_badge,
+                                                        ws_activity_badge,
                                                         |el, (dot_color, micro_label, working)| {
                                                             el.child(
                                                                 h_flex()
@@ -782,6 +786,15 @@ impl TmateApp {
                                                             )
                                                         },
                                                     )
+                                                    .when_some(ws_attention, |el, (kind, n)| {
+                                                        el.child(self.render_workspace_attention_hint(
+                                                            first_idx,
+                                                            kind,
+                                                            n,
+                                                            attn_ws_key.clone(),
+                                                            cx,
+                                                        ))
+                                                    })
                                                     .child(render_addr_chip(
                                                         ws_num_label,
                                                         cx.theme().blue,
@@ -813,19 +826,6 @@ impl TmateApp {
                 }
             }
         }
-
-        let needs_approval_count = self
-            .snapshot
-            .sessions
-            .iter()
-            .filter(|s| s.status == PaneStatus::NeedsApproval)
-            .count();
-        let attention_count = self
-            .snapshot
-            .sessions
-            .iter()
-            .filter(|s| s.status == PaneStatus::NeedsApproval || s.unread_completed)
-            .count();
 
         let sidebar = v_flex()
             .w_64()
@@ -869,60 +869,6 @@ impl TmateApp {
                     .min_h_0()
                     .p_2()
                     .gap_1()
-                    .when(attention_count > 0, |el| {
-                        let pill_tint = if needs_approval_count > 0 {
-                            cx.theme().warning
-                        } else {
-                            cx.theme().primary
-                        };
-                        el.child(
-                            Button::new("sidebar-needs-you-jump")
-                                .ghost()
-                                .small()
-                                .w_full()
-                                .child(
-                                    h_flex()
-                                        .w_full()
-                                        .items_center()
-                                        .justify_between()
-                                        .px_1()
-                                        .child(
-                                            h_flex()
-                                                .items_center()
-                                                .gap_1p5()
-                                                .child(
-                                                    div()
-                                                        .size(px(6.0))
-                                                        .rounded_full()
-                                                        .bg(pill_tint),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .text_xs()
-                                                        .font_medium()
-                                                        .text_color(pill_tint)
-                                                        .child(t(loc, TextKey::NeedsYouJump)),
-                                                ),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .font_family(cx.theme().mono_font_family.clone())
-                                                .text_color(pill_tint)
-                                                .child(format!("{attention_count}")),
-                                        ),
-                                )
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    if let Some(sid) = crate::next_attention_pane_id(
-                                        &this.snapshot.sessions,
-                                        this.selected_pane_id.as_deref(),
-                                    ) {
-                                        this.select_pane(sid, cx);
-                                        window.focus(&this.term_focus_handle, cx);
-                                    }
-                                })),
-                        )
-                    })
                     .child(session_list),
             );
 
@@ -1062,6 +1008,91 @@ impl TmateApp {
             .child(sidebar)
             .child(center)
             .children(right_panel)
+    }
+
+    /// Clickable Workspace hint left of `wN`: a filled warning dot + "Needs You" for approvals, or
+    /// a hollow accent ring for unread completions (never the same filled dot as a dispatch or
+    /// report hint). Clicking cycles through this Workspace's matching panes only; it stops the
+    /// mouse-down so the row's own select action never fires.
+    fn render_workspace_attention_hint(
+        &self,
+        row_idx: usize,
+        kind: crate::views::agent_activity::AttentionKind,
+        count: usize,
+        ws_key: String,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        use crate::views::agent_activity::AttentionKind;
+        let loc = self.locale;
+        let (color, marker, label, tip_key) = match kind {
+            AttentionKind::Approval => {
+                let base = t(loc, TextKey::NeedsYouJump);
+                (
+                    cx.theme().warning,
+                    div()
+                        .flex_shrink_0()
+                        .size(px(6.0))
+                        .rounded_full()
+                        .bg(cx.theme().warning),
+                    Some(if count > 1 {
+                        format!("{base} {count}")
+                    } else {
+                        base.to_string()
+                    }),
+                    TextKey::SidebarApprovalHintTooltip,
+                )
+            }
+            AttentionKind::Unread => (
+                cx.theme().primary,
+                div()
+                    .flex_shrink_0()
+                    .size(px(6.0))
+                    .rounded_full()
+                    .border_1()
+                    .border_color(cx.theme().primary),
+                (count > 1).then(|| count.to_string()),
+                TextKey::SidebarUnreadHintTooltip,
+            ),
+        };
+        let tip: SharedString = t(loc, tip_key).replace("{n}", &count.to_string()).into();
+        h_flex()
+            .id(("ws-attn-hint", row_idx))
+            .flex_shrink_0()
+            .items_center()
+            .gap(px(3.0))
+            .child(marker)
+            .when_some(label, |el, lbl| {
+                el.child(div().text_size(px(10.0)).text_color(color).child(lbl))
+            })
+            .tooltip(move |window, cx| {
+                gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    let panes: Vec<(&tmate_domain::PaneRecord, bool)> = this
+                        .snapshot
+                        .sessions
+                        .iter()
+                        .filter(|s| {
+                            s.workspace_key() == ws_key
+                                && !matches!(s.status, PaneStatus::Completed | PaneStatus::Failed)
+                                && !Self::is_self_evolve_pane(s)
+                        })
+                        .map(|s| (s, this.pane_owner_online(s)))
+                        .collect();
+                    if let Some(sid) = crate::views::agent_activity::next_workspace_attention_pane(
+                        &panes,
+                        this.selected_pane_id.as_deref(),
+                    ) {
+                        this.session_context_menu = None;
+                        this.select_pane(sid, cx);
+                        window.focus(&this.term_focus_handle, cx);
+                    }
+                }),
+            )
+            .into_any_element()
     }
 
     fn active_tab_layout_root(

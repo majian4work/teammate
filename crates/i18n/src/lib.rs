@@ -186,6 +186,8 @@ pub enum TextKey {
     LabsSection,
     LabsBotsDesc,
     NeedsYouJump,
+    SidebarApprovalHintTooltip,
+    SidebarUnreadHintTooltip,
     AgentWaitingApproval,
     AgentCompletedUnread,
     AgentRunningTool,
@@ -993,6 +995,18 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
 
         (Locale::En, TextKey::NeedsYouJump) => "Needs You",
         (Locale::ZhCn, TextKey::NeedsYouJump) => "待你处理",
+        (Locale::En, TextKey::SidebarApprovalHintTooltip) => {
+            "{n} waiting for your approval in this workspace · click to jump"
+        }
+        (Locale::ZhCn, TextKey::SidebarApprovalHintTooltip) => {
+            "本工作区有 {n} 个窗格等待你审批 · 点击依次跳转"
+        }
+        (Locale::En, TextKey::SidebarUnreadHintTooltip) => {
+            "{n} finished, not yet viewed in this workspace · click to jump"
+        }
+        (Locale::ZhCn, TextKey::SidebarUnreadHintTooltip) => {
+            "本工作区有 {n} 个窗格已完成未查看 · 点击依次跳转"
+        }
 
         (Locale::En, TextKey::AgentWaitingApproval) => "Waiting for approval",
         (Locale::ZhCn, TextKey::AgentWaitingApproval) => "等待审批",

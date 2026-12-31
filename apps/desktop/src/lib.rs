@@ -2894,39 +2894,6 @@ pub(crate) fn format_short_tool_label(raw: &str) -> String {
     out
 }
 
-/// Return the next session needing user attention, prioritizing `NeedsApproval` over `unread_completed`.
-pub(crate) fn next_attention_pane_id(
-    sessions: &[PaneRecord],
-    current_sid: Option<&str>,
-) -> Option<String> {
-    let mut candidates: Vec<&PaneRecord> = sessions
-        .iter()
-        .filter(|s| s.status == PaneStatus::NeedsApproval || s.unread_completed)
-        .collect();
-    if candidates.is_empty() {
-        return None;
-    }
-    candidates.sort_by_key(|s| {
-        (
-            if s.status == PaneStatus::NeedsApproval {
-                0u8
-            } else {
-                1u8
-            },
-            s.server_id.as_str(),
-            s.workspace_num,
-            s.tab_num,
-            s.pane_num,
-        )
-    });
-    if let Some(cur) = current_sid
-        && let Some(pos) = candidates.iter().position(|s| s.id == cur)
-    {
-        return Some(candidates[(pos + 1) % candidates.len()].id.clone());
-    }
-    Some(candidates[0].id.clone())
-}
-
 pub(crate) fn encode_terminal_paste(text: &str, bracketed: bool) -> Vec<u8> {
     // Strip embedded bracketed-paste end markers so pasted text can never escape paste mode,
     // and normalize Windows CRLF into a single newline/CR so shells do not execute double lines.
@@ -3015,8 +2982,7 @@ mod tests {
     use super::{
         AttentionDotKind, ParsedSshTarget, TmateApp, WorkbenchSnapshot, clean_terminal_tab_title,
         compute_outdated_dev_sync_targets, compute_outdated_release_targets,
-        format_short_tool_label, next_attention_pane_id, pane_attention_dot_kind,
-        parse_ssh_command,
+        format_short_tool_label, pane_attention_dot_kind, parse_ssh_command,
     };
     use tmate_domain::{
         DynamicCredentialKind, DynamicCredentialState, PaneRecord, PaneStatus, RuntimeKind,
@@ -3189,26 +3155,6 @@ mod tests {
             "list_panes"
         );
         assert_eq!(format_short_tool_label("Bash"), "Bash");
-
-        let s_unread = PaneRecord {
-            id: "s-unread".into(),
-            unread_completed: true,
-            ..Default::default()
-        };
-        let s_approval = PaneRecord {
-            id: "s-approval".into(),
-            status: PaneStatus::NeedsApproval,
-            ..Default::default()
-        };
-        let list = vec![s_unread, s_approval];
-        assert_eq!(
-            next_attention_pane_id(&list, None).as_deref(),
-            Some("s-approval")
-        );
-        assert_eq!(
-            next_attention_pane_id(&list, Some("s-approval")).as_deref(),
-            Some("s-unread")
-        );
     }
 
     #[test]

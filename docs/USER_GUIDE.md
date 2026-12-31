@@ -55,6 +55,12 @@ Teammate automatically injects **OSC 7** directory reporting into launched Login
    - While the owning Server is offline, its panes show neither the working glyph, the approval badge, nor a running tool name, since that last-known state can no longer be confirmed.
    - **Copilot CLI** panes (launched directly or from a shell) follow Copilot's own live working-state signal (OSC 7501) as soon as Copilot reports it, so `Ctrl+C` clears the glyph within moments, while a background shell task Copilot is still waiting on keeps it lit until the task finishes. Only output produced after the pane host attached counts — scrollback is never replayed. This also works in panes started before upgrading (no pane restart needed). After the owning daemon restarts, or if part of the pane's output was missed, hooks are used until Copilot next changes state. A **Needs approval** state left over from a denied or interrupted prompt clears when Copilot ends that turn or starts the next one.
    - Other agents rely on hooks only: if you interrupt one mid-request and it sends no end-of-turn signal, the glyph stays until that agent's next request, a new session, the agent exiting, or the pane closing. Interrupting an approval prompt likewise leaves the approval badge until the agent's next request.
+5. **Workspace Attention Hints (Needs You inline)**:
+   - There is no separate sidebar-wide "Needs You" row: each Workspace row shows its own hint just left of `wN`, so `wN` stays anchored at the right edge.
+   - **Waiting for approval** wins: a filled warning dot with **Needs You** (`待你处理`), followed by a count when more than one Pane in that Workspace is waiting.
+   - **Finished but not yet viewed** (unread completion) shows a hollow accent ring (with a count when more than one), so it never looks like the filled dot of a Team dispatch or report. It can appear next to the working glyph or a `Report` hint, e.g. one Pane still working while another has finished.
+   - Click the hint to jump to the next matching Pane **in that Workspace only** (including Panes in other Tabs or splits); click again to cycle. Opening an unread Pane clears its marker. Clicking the rest of the row keeps its usual behavior (open the Workspace) — the hint never takes over the row, and new hints never move focus on their own.
+   - Team dispatch dots (click to jump to the Team Chat message) and the **Needs You** bell in the title bar (global approvals and decisions, including ones not tied to a Workspace) are unchanged.
 
 ---
 
