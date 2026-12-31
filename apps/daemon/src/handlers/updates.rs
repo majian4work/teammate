@@ -930,9 +930,9 @@ fi
 if [ "$DOWNGRADE_APPLY_OK" = "1" ]; then
   "$BIN" "$@" >>"$LOG" 2>&1 </dev/null &
   NEW_PID=$!
-  j=0
+  HEALTH_DEADLINE=$(( $(date +%s) + 15 ))
   DEAD_NO_LOCK=0
-  while [ $j -lt 75 ]; do
+  while :; do
     if [ -n "$TGT_VER" ]; then
       PROBED_PID="$("$PROBE_BIN" --health-probe --ipc "$IPC" --expect-version "$TGT_VER" --exclude-pid "$OLD_PID" --print-pid 2>/dev/null)"
       if [ $? -eq 0 ] && [ -n "$PROBED_PID" ]; then
@@ -959,8 +959,8 @@ if [ "$DOWNGRADE_APPLY_OK" = "1" ]; then
         DEAD_NO_LOCK=0
       fi
     fi
+    [ "$(date +%s)" -ge "$HEALTH_DEADLINE" ] && break
     sleep 0.2
-    j=$((j+1))
   done
 fi
 NOW="$(date -u +"%Y-%m-%dT%H:%M:%SZ" 2>/dev/null || echo "")"
@@ -981,13 +981,12 @@ if [ $? -ne 0 ]; then
   fi
   if [ -n "$HOLDER_PID" ] && [ "$HOLDER_PID" != "$$" ]; then
     kill "$HOLDER_PID" 2>/dev/null || true
-    k=0
-    while [ $k -lt 30 ]; do
+    STOP_DEADLINE=$(( $(date +%s) + 3 ))
+    while [ "$(date +%s)" -lt "$STOP_DEADLINE" ]; do
       if "$PROBE_BIN" --check-lock-free --data-dir "$DATA_DIR" >/dev/null 2>&1; then
         break
       fi
       sleep 0.1
-      k=$((k+1))
     done
     if ! "$PROBE_BIN" --check-lock-free --data-dir "$DATA_DIR" >/dev/null 2>&1; then
       kill -9 "$HOLDER_PID" 2>/dev/null || true
@@ -995,9 +994,17 @@ if [ $? -ne 0 ]; then
     fi
   fi
 fi
-LOCK_STILL_HELD=0
-if ! "$PROBE_BIN" --check-lock-free --data-dir "$DATA_DIR" >/dev/null 2>&1; then
-  LOCK_STILL_HELD=1
+LOCK_STILL_HELD=1
+LOCK_DEADLINE=$(( $(date +%s) + 5 ))
+while :; do
+  if "$PROBE_BIN" --check-lock-free --data-dir "$DATA_DIR" >/dev/null 2>&1; then
+    LOCK_STILL_HELD=0
+    break
+  fi
+  [ "$(date +%s)" -ge "$LOCK_DEADLINE" ] && break
+  sleep 0.2
+done
+if [ "$LOCK_STILL_HELD" = "1" ]; then
   ROLLBACK_ERR="refusing rollback: tmated.lock is still held by a live process"
 fi
 if [ -z "$ROLLBACK_ERR" ] && [ -n "$DB_BAK" ] && [ ! -f "$DB_BAK" ]; then
@@ -1267,7 +1274,13 @@ fi
                          }}\n\
                        }}\n\
                      }}\n\
-                     $lockStillHeld = ((Invoke-TmatedProbe $probeBin @('--check-lock-free', '--data-dir', $dataDir)).ExitCode -ne 0)\n\
+                     $lockStillHeld = $true\n\
+                     $lockDeadline = [DateTime]::UtcNow.AddSeconds(5)\n\
+                     while ($true) {{\n\
+                       if ((Invoke-TmatedProbe $probeBin @('--check-lock-free', '--data-dir', $dataDir)).ExitCode -eq 0) {{ $lockStillHeld = $false; break }}\n\
+                       if ([DateTime]::UtcNow -ge $lockDeadline) {{ break }}\n\
+                       Start-Sleep -Milliseconds 200\n\
+                     }}\n\
                      $rbErr = $null\n\
                      $swapped = New-Object System.Collections.ArrayList\n\
                      try {{\n\
@@ -1457,13 +1470,12 @@ if [ $? -ne 0 ]; then
   fi
   if [ -n "$HOLDER_PID" ] && [ "$HOLDER_PID" != "$$" ]; then
     kill "$HOLDER_PID" 2>/dev/null || true
-    k=0
-    while [ $k -lt 30 ]; do
+    STOP_DEADLINE=$(( $(date +%s) + 3 ))
+    while [ "$(date +%s)" -lt "$STOP_DEADLINE" ]; do
       if "$BIN" --check-lock-free --data-dir "$DATA_DIR" >/dev/null 2>&1; then
         break
       fi
       sleep 0.1
-      k=$((k+1))
     done
     if ! "$BIN" --check-lock-free --data-dir "$DATA_DIR" >/dev/null 2>&1; then
       kill -9 "$HOLDER_PID" 2>/dev/null || true
@@ -1471,9 +1483,17 @@ if [ $? -ne 0 ]; then
     fi
   fi
 fi
-LOCK_STILL_HELD=0
-if ! "$BIN" --check-lock-free --data-dir "$DATA_DIR" >/dev/null 2>&1; then
-  LOCK_STILL_HELD=1
+LOCK_STILL_HELD=1
+LOCK_DEADLINE=$(( $(date +%s) + 5 ))
+while :; do
+  if "$BIN" --check-lock-free --data-dir "$DATA_DIR" >/dev/null 2>&1; then
+    LOCK_STILL_HELD=0
+    break
+  fi
+  [ "$(date +%s)" -ge "$LOCK_DEADLINE" ] && break
+  sleep 0.2
+done
+if [ "$LOCK_STILL_HELD" = "1" ]; then
   ERR="refusing rollback: tmated.lock is still held by a live process"
 fi
 if [ -z "$ERR" ] && [ -n "$DB_BAK" ] && [ ! -f "$DB_BAK" ]; then
@@ -1645,7 +1665,13 @@ fi
                          }}\n\
                        }}\n\
                      }}\n\
-                     $lockStillHeld = ((Invoke-TmatedProbe $bin @('--check-lock-free', '--data-dir', $dataDir)).ExitCode -ne 0)\n\
+                     $lockStillHeld = $true\n\
+                     $lockDeadline = [DateTime]::UtcNow.AddSeconds(5)\n\
+                     while ($true) {{\n\
+                       if ((Invoke-TmatedProbe $bin @('--check-lock-free', '--data-dir', $dataDir)).ExitCode -eq 0) {{ $lockStillHeld = $false; break }}\n\
+                       if ([DateTime]::UtcNow -ge $lockDeadline) {{ break }}\n\
+                       Start-Sleep -Milliseconds 200\n\
+                     }}\n\
                      $err = $null\n\
                      $swapped = New-Object System.Collections.ArrayList\n\
                      try {{\n\

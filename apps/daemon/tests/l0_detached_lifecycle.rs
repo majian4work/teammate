@@ -1114,3 +1114,117 @@ async fn fu104_rollback_refuses_to_overwrite_db_while_lock_is_held() {
         "upgrade-in-progress.json must be cleaned up on rollback_failed"
     );
 }
+
+/// FU104 Layer 3 delayed-release regression test:
+/// If `tmated.lock` is still briefly held (e.g. 1.5s) after the old daemon exits with no
+/// identifiable holder PID (simulating delayed OS lock release after process termination,
+/// such as Windows `LockFileEx`), the rollback helper MUST poll `--check-lock-free` for a
+/// bounded window and complete the rollback cleanly once the lock clears.
+#[tokio::test]
+async fn fu104_rollback_succeeds_when_lock_releases_after_delay() {
+    let mut env = TestEnv::new("f104c", false);
+    let orig_size = std::fs::metadata(&env.tmated_path)
+        .expect("orig tmated metadata")
+        .len();
+    let (cand_dir, cand_ver, _cand_size, _) =
+        make_version_patched_candidate_dir(&env.root, &env.tmated_path, None, "cand dir");
+
+    let _ = env.spawn_daemon();
+    let pid1 = env.wait_for_ping(None, Duration::from_secs(15)).await;
+
+    let client = env.client(false);
+    client
+        .create_team(
+            "team-before-delay".to_string(),
+            "before".to_string(),
+            vec![],
+        )
+        .await
+        .expect("create pre-upgrade team");
+
+    let outcome = client
+        .upgrade_node(
+            "local".to_string(),
+            UpdateSource::LocalCopy,
+            Some(cand_dir.to_string_lossy().to_string()),
+            Some(cand_ver),
+        )
+        .await
+        .expect("upgrade_node");
+    assert!(outcome.succeeded);
+
+    let pid2 = env.wait_for_ping(Some(pid1), Duration::from_secs(25)).await;
+    assert_ne!(pid1, pid2);
+    let (phase, _, _) = env
+        .wait_for_upgrade_phase("completed", Duration::from_secs(15))
+        .await;
+    assert_eq!(phase, "completed");
+
+    client
+        .create_team("team-after-delay".to_string(), "after".to_string(), vec![])
+        .await
+        .expect("create post-upgrade team");
+
+    // Trigger manual rollback, then hold tmated.lock for 1.5s with no holder PID (and no
+    // tmated.pid sidecar) as soon as pid2 exits.
+    let rb = client
+        .control_rollback(None)
+        .await
+        .expect("control_rollback");
+    assert!(matches!(
+        rb,
+        L0Response::RollbackResult {
+            rolled_back: true,
+            ..
+        }
+    ));
+
+    let lock_path = env.data_dir.join("tmated.lock");
+    let pid_path = env.data_dir.join("tmated.pid");
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let held_lock = loop {
+        if !tmate_protocol::platform::is_process_alive(pid2) {
+            let f = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(&lock_path)
+                .expect("open tmated.lock");
+            if f.try_lock().is_ok() {
+                let _ = f.set_len(0);
+                let _ = std::fs::remove_file(&pid_path);
+                break f;
+            }
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out acquiring tmated.lock after pid2 exited"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+
+    // Release the lock after 1.5s — well within the helper's 5s bounded poll window.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    drop(held_lock);
+
+    let pid3 = env.wait_for_ping(Some(pid2), Duration::from_secs(25)).await;
+    assert_ne!(pid2, pid3);
+    let (phase, rolled_back, msg) = env
+        .wait_for_upgrade_phase("rolled_back", Duration::from_secs(15))
+        .await;
+    assert_eq!(phase, "rolled_back", "unexpected rollback message: {msg}");
+    assert!(rolled_back);
+    assert_eq!(
+        std::fs::metadata(&env.tmated_path).unwrap().len(),
+        orig_size,
+        "original binary must be restored after delayed lock release"
+    );
+    let teams = client
+        .list_teams()
+        .await
+        .expect("list_teams after delayed-lock rollback");
+    assert!(teams.iter().any(|t| t.name == "team-before-delay"));
+    assert!(!teams.iter().any(|t| t.name == "team-after-delay"));
+
+    env.shutdown_cleanly().await;
+}

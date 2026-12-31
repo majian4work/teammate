@@ -163,11 +163,25 @@ pub fn find_daemon_binary() -> Option<PathBuf> {
 #[derive(Debug, Clone)]
 pub struct TmateClient {
     options: ClientOptions,
+    upgrade_wait_budget: Duration,
 }
 
 impl TmateClient {
     pub fn new(options: ClientOptions) -> Self {
-        Self { options }
+        Self {
+            options,
+            upgrade_wait_budget: Duration::from_secs(25),
+        }
+    }
+
+    /// Return a cloned client that waits at most `budget` when `upgrade-in-progress.json` is
+    /// active instead of auto-spawning. Pass `Duration::ZERO` on latency-sensitive UI startup
+    /// paths so they fail fast and let background tasks reconnect.
+    pub fn with_upgrade_wait_budget(&self, budget: Duration) -> Self {
+        Self {
+            options: self.options.clone(),
+            upgrade_wait_budget: budget,
+        }
     }
 
     pub fn connect_default() -> Self {
@@ -386,23 +400,25 @@ impl TmateClient {
             });
         }
 
-        // Serialize concurrent startup callers (e.g. desktop initial refresh + event stream)
-        // so only one `tmated` process is ever spawned.
-        let _guard = spawn_lock().lock().await;
-        match self.probe_l0_hello().await {
-            Ok(_) => return Ok(()),
-            Err(e) if !Self::is_transport_unavailable(&e) => return Err(e),
-            Err(_) => {}
-        }
-
         if let Some(data_dir) = self.effective_data_dir()
             && is_upgrade_in_progress_active(&data_dir)
         {
-            let wait_cap = Duration::from_secs(25);
+            // Wait outside `spawn_lock` so a long-waiting background caller never blocks a
+            // zero-budget UI first-paint caller.
+            if self.upgrade_wait_budget.is_zero() {
+                return Err(ClientError::DaemonUnavailable {
+                    endpoint: self.options.ipc_endpoint.clone(),
+                    reason: "daemon upgrade in progress; skipping auto-spawn".into(),
+                });
+            }
             let started = std::time::Instant::now();
             let mut backoff = Duration::from_millis(100);
-            while started.elapsed() < wait_cap {
-                tokio::time::sleep(backoff).await;
+            while started.elapsed() < self.upgrade_wait_budget {
+                let remaining = self.upgrade_wait_budget.saturating_sub(started.elapsed());
+                if remaining.is_zero() {
+                    break;
+                }
+                tokio::time::sleep(backoff.min(remaining)).await;
                 match self.probe_l0_hello().await {
                     Ok(_) => return Ok(()),
                     Err(e) if !Self::is_transport_unavailable(&e) => return Err(e),
@@ -424,6 +440,23 @@ impl TmateClient {
                 Err(e) if !Self::is_transport_unavailable(&e) => return Err(e),
                 Err(_) => {}
             }
+        }
+
+        // Serialize concurrent startup callers (e.g. desktop initial refresh + event stream)
+        // so only one `tmated` process is ever spawned.
+        let _guard = spawn_lock().lock().await;
+        match self.probe_l0_hello().await {
+            Ok(_) => return Ok(()),
+            Err(e) if !Self::is_transport_unavailable(&e) => return Err(e),
+            Err(_) => {}
+        }
+        if let Some(data_dir) = self.effective_data_dir()
+            && is_upgrade_in_progress_active(&data_dir)
+        {
+            return Err(ClientError::DaemonUnavailable {
+                endpoint: self.options.ipc_endpoint.clone(),
+                reason: "daemon upgrade in progress; skipping auto-spawn".into(),
+            });
         }
 
         let Some(bin) = self
@@ -3082,6 +3115,80 @@ mod tests {
         assert!(
             !spawn_sentinel.exists(),
             "ensure_connected must NOT auto-spawn tmated while upgrade-in-progress marker is active"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ensure_connected_with_zero_upgrade_budget_fails_fast_without_spawning() {
+        let tmp = PathBuf::from("/tmp").join(format!(
+            "tm-f104z-{}-{}",
+            std::process::id(),
+            &uuid::Uuid::new_v4().simple().to_string()[..8]
+        ));
+        std::fs::create_dir_all(&tmp).expect("create tmp dir");
+        let sock_path = tmp.join("tm.sock");
+        let spawn_sentinel = tmp.join("must-not-spawn.flag");
+        let fake_bin = tmp.join("fake-tmated.sh");
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::write(
+                &fake_bin,
+                format!("#!/bin/sh\ntouch '{}'\n", spawn_sentinel.display()),
+            )
+            .unwrap();
+            std::fs::set_permissions(&fake_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let marker = tmp.join(tmate_protocol::platform::UPGRADE_IN_PROGRESS_FILENAME);
+        std::fs::write(
+            &marker,
+            serde_json::json!({
+                "helper_pid": std::process::id(),
+                "old_pid": 0,
+                "target_version": "0.4.0+new",
+                "deadline_epoch_secs": now + 60,
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let base_client = TmateClient::new(ClientOptions {
+            ipc_endpoint: sock_path.to_string_lossy().to_string(),
+            data_dir: Some(tmp.clone()),
+            sandbox_mode: true,
+            auto_spawn: true,
+            daemon_binary: Some(fake_bin),
+        });
+
+        // Start a concurrent long-waiting background caller to ensure it does not block the
+        // zero-budget UI first-paint caller via spawn_lock.
+        let bg_client = base_client.clone();
+        let bg_task = tokio::spawn(async move { bg_client.ensure_connected().await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let started = std::time::Instant::now();
+        let fast_client = base_client.with_upgrade_wait_budget(Duration::ZERO);
+        let res = fast_client.ensure_connected().await;
+        let elapsed = started.elapsed();
+
+        bg_task.abort();
+        assert!(
+            matches!(res, Err(ClientError::DaemonUnavailable { .. })),
+            "expected fast DaemonUnavailable error, got: {res:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "zero-budget ensure_connected must fail fast without waiting 25s (elapsed={elapsed:?})"
+        );
+        assert!(
+            !spawn_sentinel.exists(),
+            "zero-budget ensure_connected must NOT auto-spawn tmated during active upgrade"
         );
         let _ = std::fs::remove_dir_all(&tmp);
     }

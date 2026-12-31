@@ -2476,9 +2476,13 @@ impl Render for TmateApp {
 
 /// Fast Stage-1 startup snapshot: fetches the core RPCs needed to render a fully
 /// populated Sidebar, Servers list, Workspaces, Sessions, and Teams on the very first frame.
+/// Uses a zero upgrade-wait budget so if an in-place upgrade/rollback is active (e.g. Desktop
+/// relaunched while the helper is still running), first paint fails fast instead of blocking
+/// the GPUI main thread for 25s; background refresh/subscription will reconnect automatically.
 async fn fetch_core_snapshot(
     client: Arc<TmateClient>,
 ) -> Result<WorkbenchSnapshot, tmate_client::ClientError> {
+    let client = client.with_upgrade_wait_budget(Duration::ZERO);
     let status = client.status().await?;
     let (servers, workspaces, sessions, teams) = tokio::join!(
         client.list_servers(),
@@ -3922,6 +3926,20 @@ mod tests {
                 && saw_term_element
                 && saw_term_grid,
             "missing expected desktop/term source files in static guard scan"
+        );
+    }
+
+    #[test]
+    fn first_paint_core_snapshot_uses_zero_upgrade_wait_budget() {
+        let src = include_str!("lib.rs");
+        let start = src
+            .find("async fn fetch_core_snapshot(")
+            .expect("fetch_core_snapshot must exist");
+        let body = &src[start..src.len().min(start + 700)];
+        assert!(
+            body.contains("with_upgrade_wait_budget(Duration::ZERO)"),
+            "fetch_core_snapshot runs under block_on on the GPUI main thread and MUST use \
+             with_upgrade_wait_budget(Duration::ZERO) so an active upgrade never stalls first paint"
         );
     }
 
