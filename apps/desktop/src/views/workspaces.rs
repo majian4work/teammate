@@ -517,14 +517,19 @@ impl TmateApp {
 
                 // Layer 2: Workspaces under this Server (grouped by `workspace_id`).
                 // Every workspace always stays visible under its Server even when linked across servers.
-                let grouped =
-                    group_sidebar_workspaces(active_panes.iter().copied().filter(|&(_, sess)| {
+                let grouped = group_sidebar_workspaces(
+                    active_panes.iter().copied().filter(|&(_, sess)| {
                         if is_local {
                             self.is_local_server_id(&sess.server_id)
                         } else {
                             sess.server_id == server_id
                         }
-                    }));
+                    }),
+                    |gid| {
+                        self.workspace_record_for_key(gid)
+                            .map_or(0, |ws| ws.workspace_num)
+                    },
+                );
 
                 for (gid, tabs) in grouped {
                     let (first_idx, first_tab) = tabs[0];
@@ -2045,8 +2050,12 @@ pub(crate) fn format_workspace_row_tooltip(
 /// Rows are ordered by the owner-assigned `wN` (held for the Workspace's lifetime), then by the
 /// stable `ws-*` id, so the list never reorders on rename, `cd`, activity changes, pane close, or
 /// Mesh snapshot arrival order. Panes inside a row stay oldest-first with an id tie-break.
+///
+/// `owner_num` returns the owner's authoritative `WorkspaceRecord.workspace_num` for a
+/// `workspace_id` (0 when the record has not arrived yet); pane mirrors are only a fallback.
 pub(crate) fn group_sidebar_workspaces<'a>(
     panes: impl IntoIterator<Item = (usize, &'a tmate_domain::PaneRecord)>,
+    owner_num: impl Fn(&str) -> u32,
 ) -> Vec<(String, Vec<(usize, &'a tmate_domain::PaneRecord)>)> {
     let mut grouped: Vec<(String, Vec<(usize, &tmate_domain::PaneRecord)>)> = Vec::new();
     for (idx, sess) in panes {
@@ -2064,21 +2073,30 @@ pub(crate) fn group_sidebar_workspaces<'a>(
                 .then_with(|| a.id.cmp(&b.id))
         });
     }
-    // A pane record may lag behind its Workspace's `wN`; use the smallest non-zero one seen and
-    // put unnumbered (legacy) Workspaces last.
-    let num_of = |tabs: &[(usize, &tmate_domain::PaneRecord)]| {
-        tabs.iter()
-            .map(|(_, s)| s.workspace_num)
+    // Prefer the owner record's `wN`; pane mirrors may lag, so fall back to the smallest non-zero
+    // one seen, and put unnumbered (legacy) Workspaces last.
+    let num_of = |gid: &str, tabs: &[(usize, &tmate_domain::PaneRecord)]| {
+        Some(owner_num(gid))
             .filter(|n| *n > 0)
-            .min()
+            .or_else(|| {
+                tabs.iter()
+                    .map(|(_, s)| s.workspace_num)
+                    .filter(|n| *n > 0)
+                    .min()
+            })
             .unwrap_or(u32::MAX)
     };
-    grouped.sort_by(|(a_id, a_tabs), (b_id, b_tabs)| {
-        num_of(a_tabs)
-            .cmp(&num_of(b_tabs))
-            .then_with(|| a_id.cmp(b_id))
+    let mut keyed: Vec<_> = grouped
+        .into_iter()
+        .map(|(gid, tabs)| (num_of(&gid, &tabs), gid, tabs))
+        .collect();
+    keyed.sort_by(|(a_num, a_id, _), (b_num, b_id, _)| {
+        a_num.cmp(b_num).then_with(|| a_id.cmp(b_id))
     });
-    grouped
+    keyed
+        .into_iter()
+        .map(|(_, gid, tabs)| (gid, tabs))
+        .collect()
 }
 
 #[cfg(test)]
@@ -2097,10 +2115,19 @@ mod tests {
     }
 
     fn order(panes: &[PaneRecord]) -> Vec<String> {
-        group_sidebar_workspaces(panes.iter().enumerate())
-            .into_iter()
-            .map(|(gid, _)| gid)
-            .collect()
+        order_with(panes, &[])
+    }
+
+    fn order_with(panes: &[PaneRecord], owner: &[(&str, u32)]) -> Vec<String> {
+        group_sidebar_workspaces(panes.iter().enumerate(), |gid| {
+            owner
+                .iter()
+                .find(|(id, _)| *id == gid)
+                .map_or(0, |(_, n)| *n)
+        })
+        .into_iter()
+        .map(|(gid, _)| gid)
+        .collect()
     }
 
     #[test]
@@ -2143,11 +2170,37 @@ mod tests {
     }
 
     #[test]
+    fn sidebar_workspace_order_prefers_owner_record_number_over_pane_mirrors() {
+        let owner = [("ws-a", 1), ("ws-b", 2), ("ws-c", 3)];
+        let base = vec![
+            pane("pane-a1", "ws-a", 1, 100),
+            pane("pane-a2", "ws-a", 0, 150),
+            pane("pane-b1", "ws-b", 2, 50),
+            pane("pane-c1", "ws-c", 3, 200),
+        ];
+        let want = vec!["ws-a", "ws-b", "ws-c"];
+        assert_eq!(order_with(&base, &owner), want);
+
+        // w1 closes the only pane carrying the right number; the remaining mirror is missing.
+        let closed: Vec<PaneRecord> = base.iter().filter(|p| p.id != "pane-a1").cloned().collect();
+        assert_eq!(order_with(&closed, &owner), want);
+        // ...or stale (pointing past w2).
+        let mut stale = closed.clone();
+        stale[0].workspace_num = 9;
+        assert_eq!(order_with(&stale, &owner), want);
+        // Without the owner record the stale mirror would move w1 behind w2.
+        assert_ne!(order(&stale), want);
+
+        // Owner record not arrived yet (or 0): fall back to pane mirrors.
+        assert_eq!(order_with(&base, &[("ws-a", 0)]), want);
+    }
+
+    #[test]
     fn sidebar_workspace_first_pane_is_deterministic_on_equal_created_at() {
         let a = pane("pane-y", "ws-a", 1, 100);
         let b = pane("pane-x", "ws-a", 1, 100);
         for panes in [vec![a.clone(), b.clone()], vec![b, a]] {
-            let grouped = group_sidebar_workspaces(panes.iter().enumerate());
+            let grouped = group_sidebar_workspaces(panes.iter().enumerate(), |_| 0);
             assert_eq!(grouped[0].1[0].1.id, "pane-x");
         }
     }
