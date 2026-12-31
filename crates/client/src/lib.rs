@@ -350,8 +350,29 @@ impl TmateClient {
         )
     }
 
+    fn effective_data_dir(&self) -> Option<PathBuf> {
+        if let Some(dir) = &self.options.data_dir {
+            return Some(dir.clone());
+        }
+        #[cfg(unix)]
+        {
+            Path::new(&self.options.ipc_endpoint)
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(Path::to_path_buf)
+        }
+        #[cfg(not(unix))]
+        {
+            None
+        }
+    }
+
     /// Ensure the local `tmated` is reachable and protocol-compatible, auto-spawning it detached
     /// ONLY on transport failure (pipe/socket not present / connect refused).
+    ///
+    /// While `<data_dir>/upgrade-in-progress.json` is active (unexpired and `helper_pid` alive),
+    /// this method NEVER auto-spawns a competing `tmated` — it waits and reconnects with bounded
+    /// backoff so the detached upgrade/rollback helper owns the lifecycle transition cleanly.
     pub async fn ensure_connected(&self) -> Result<(), ClientError> {
         match self.probe_l0_hello().await {
             Ok(_) => return Ok(()),
@@ -372,6 +393,37 @@ impl TmateClient {
             Ok(_) => return Ok(()),
             Err(e) if !Self::is_transport_unavailable(&e) => return Err(e),
             Err(_) => {}
+        }
+
+        if let Some(data_dir) = self.effective_data_dir()
+            && is_upgrade_in_progress_active(&data_dir)
+        {
+            let wait_cap = Duration::from_secs(25);
+            let started = std::time::Instant::now();
+            let mut backoff = Duration::from_millis(100);
+            while started.elapsed() < wait_cap {
+                tokio::time::sleep(backoff).await;
+                match self.probe_l0_hello().await {
+                    Ok(_) => return Ok(()),
+                    Err(e) if !Self::is_transport_unavailable(&e) => return Err(e),
+                    Err(_) => {}
+                }
+                if !is_upgrade_in_progress_active(&data_dir) {
+                    break;
+                }
+                backoff = (backoff + Duration::from_millis(100)).min(Duration::from_millis(500));
+            }
+            if is_upgrade_in_progress_active(&data_dir) {
+                return Err(ClientError::DaemonUnavailable {
+                    endpoint: self.options.ipc_endpoint.clone(),
+                    reason: "daemon upgrade in progress; timed out waiting for reconnect".into(),
+                });
+            }
+            match self.probe_l0_hello().await {
+                Ok(_) => return Ok(()),
+                Err(e) if !Self::is_transport_unavailable(&e) => return Err(e),
+                Err(_) => {}
+            }
         }
 
         let Some(bin) = self
@@ -2360,6 +2412,43 @@ fn spawn_detached_daemon(bin: &Path, options: &ClientOptions) -> std::io::Result
     }
 }
 
+/// Return `true` if `<data_dir>/upgrade-in-progress.json` exists, has not passed its deadline,
+/// and references a live `helper_pid`. Stale (expired or dead-helper) markers are removed
+/// automatically so normal auto-spawn recovery resumes immediately.
+pub fn is_upgrade_in_progress_active(data_dir: &Path) -> bool {
+    let marker_path = data_dir.join(tmate_protocol::platform::UPGRADE_IN_PROGRESS_FILENAME);
+    let Ok(bytes) = std::fs::read(&marker_path) else {
+        return false;
+    };
+    let clean = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(clean) else {
+        let _ = std::fs::remove_file(&marker_path);
+        return false;
+    };
+    let deadline = val
+        .get("deadline_epoch_secs")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    if deadline == 0 || now >= deadline {
+        let _ = std::fs::remove_file(&marker_path);
+        return false;
+    }
+    let helper_pid = val
+        .get("helper_pid")
+        .and_then(|v| v.as_u64())
+        .and_then(|v| u32::try_from(v).ok())
+        .unwrap_or(0);
+    if helper_pid > 0 && !tmate_protocol::platform::is_process_alive(helper_pid) {
+        let _ = std::fs::remove_file(&marker_path);
+        return false;
+    }
+    true
+}
+
 #[cfg(unix)]
 fn libc_setsid() -> i32 {
     unsafe extern "C" {
@@ -2849,5 +2938,151 @@ mod tests {
             zombies.is_empty(),
             "spawn_detached_daemon must not leave <defunct> zombie children: {zombies:?}"
         );
+    }
+
+    #[test]
+    fn upgrade_in_progress_marker_detects_active_and_cleans_stale_entries() {
+        let tmp = std::env::temp_dir().join(format!(
+            "tm-fu104-marker-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp).expect("create tmp dir");
+        let marker = tmp.join(tmate_protocol::platform::UPGRADE_IN_PROGRESS_FILENAME);
+
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+
+        // 1. Active marker (live helper_pid + future deadline) => true.
+        std::fs::write(
+            &marker,
+            serde_json::json!({
+                "helper_pid": std::process::id(),
+                "old_pid": 0,
+                "target_version": "0.4.0+test",
+                "deadline_epoch_secs": now + 60,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(is_upgrade_in_progress_active(&tmp));
+        assert!(marker.exists());
+
+        // 2. Expired deadline => false and cleaned up.
+        std::fs::write(
+            &marker,
+            serde_json::json!({
+                "helper_pid": std::process::id(),
+                "old_pid": 0,
+                "target_version": "0.4.0+test",
+                "deadline_epoch_secs": now.saturating_sub(5),
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(!is_upgrade_in_progress_active(&tmp));
+        assert!(!marker.exists(), "expired marker should be removed");
+
+        // 3. Dead helper_pid => false and cleaned up.
+        std::fs::write(
+            &marker,
+            serde_json::json!({
+                "helper_pid": 4_000_000_u32,
+                "old_pid": 0,
+                "target_version": "0.4.0+test",
+                "deadline_epoch_secs": now + 60,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(!is_upgrade_in_progress_active(&tmp));
+        assert!(!marker.exists(), "dead-helper marker should be removed");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ensure_connected_waits_without_auto_spawning_during_active_upgrade() {
+        let tmp = PathBuf::from("/tmp").join(format!(
+            "tm-f104-{}-{}",
+            std::process::id(),
+            &uuid::Uuid::new_v4().simple().to_string()[..8]
+        ));
+        std::fs::create_dir_all(&tmp).expect("create tmp dir");
+        let sock_path = tmp.join("tm.sock");
+        let spawn_sentinel = tmp.join("must-not-spawn.flag");
+        let fake_bin = tmp.join("fake-tmated.sh");
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::write(
+                &fake_bin,
+                format!("#!/bin/sh\ntouch '{}'\n", spawn_sentinel.display()),
+            )
+            .unwrap();
+            std::fs::set_permissions(&fake_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let marker = tmp.join(tmate_protocol::platform::UPGRADE_IN_PROGRESS_FILENAME);
+        std::fs::write(
+            &marker,
+            serde_json::json!({
+                "helper_pid": std::process::id(),
+                "old_pid": 0,
+                "target_version": "0.4.0+new",
+                "deadline_epoch_secs": now + 60,
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let sock_for_srv = sock_path.clone();
+        let server_task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let listener = tokio::net::UnixListener::bind(&sock_for_srv).expect("bind mock sock");
+            let (mut stream, _) = listener.accept().await.expect("accept client");
+            let _env: L0Envelope = tmate_protocol::read_frame(&mut stream)
+                .await
+                .expect("read L0 hello");
+            let ack = L0Response::ControlHelloAck {
+                epoch: tmate_protocol::EPOCH,
+                l0_version: tmate_protocol::L0_VERSION,
+                l0_supported: L0_SUPPORTED,
+                app_version: "0.4.0+new".to_string(),
+                protocol_version: PROTOCOL_VERSION,
+                min_supported_protocol: MIN_COMPAT_PROTOCOL_VERSION,
+                control_capabilities: default_control_capabilities(),
+                pid: std::process::id(),
+                data_dir_kind: DataDirKind::Sandbox,
+            };
+            tmate_protocol::write_frame(&mut stream, &ack)
+                .await
+                .expect("write L0 ack");
+        });
+
+        let client = TmateClient::new(ClientOptions {
+            ipc_endpoint: sock_path.to_string_lossy().to_string(),
+            data_dir: Some(tmp.clone()),
+            sandbox_mode: true,
+            auto_spawn: true,
+            daemon_binary: Some(fake_bin),
+        });
+
+        client
+            .ensure_connected()
+            .await
+            .expect("client should reconnect once upgraded daemon comes up");
+        server_task.await.expect("mock server task");
+        assert!(
+            !spawn_sentinel.exists(),
+            "ensure_connected must NOT auto-spawn tmated while upgrade-in-progress marker is active"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

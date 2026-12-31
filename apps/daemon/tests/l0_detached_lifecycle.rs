@@ -905,3 +905,211 @@ async fn v8_e_manual_rollback_with_running_companion_restores_all_binaries_and_d
     let _ = client.stop_pane(pane.id).await;
     env.shutdown_cleanly().await;
 }
+
+/// FU104 Layer 2 regression test:
+/// If an external/legacy client auto-spawns the newly installed target `tmated` ahead of the
+/// detached upgrade helper (causing the helper's own candidate spawn to exit on `tmated.lock`),
+/// the helper MUST recognize the running target version as healthy (`phase == "completed"`,
+/// `rolled_back == false`) instead of falsely rolling back binaries and overwriting the live DB.
+#[tokio::test]
+async fn fu104_preemptive_client_spawn_succeeds_without_false_rollback() {
+    let mut env = TestEnv::new("f104a", false);
+    let (cand_dir, cand_ver, cand_size, _) =
+        make_version_patched_candidate_dir(&env.root, &env.tmated_path, None, "cand dir");
+
+    let _ = env.spawn_daemon();
+    let pid1 = env.wait_for_ping(None, Duration::from_secs(15)).await;
+
+    let client = env.client(false);
+    client
+        .create_team(
+            "team-before-preemptive".to_string(),
+            "before".to_string(),
+            vec![],
+        )
+        .await
+        .expect("create pre-upgrade team");
+
+    let outcome = client
+        .upgrade_node(
+            "local".to_string(),
+            UpdateSource::LocalCopy,
+            Some(cand_dir.to_string_lossy().to_string()),
+            Some(cand_ver.clone()),
+        )
+        .await
+        .expect("upgrade_node");
+    assert!(outcome.succeeded);
+
+    // Simulate a legacy client that ignores `upgrade-in-progress.json` and immediately
+    // auto-spawns `install_dir/tmated` the instant old `pid1` exits, racing ahead of the helper.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while tmate_protocol::platform::is_process_alive(pid1) && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let _preemptive_child = env.spawn_daemon();
+
+    let pid2 = env.wait_for_ping(Some(pid1), Duration::from_secs(25)).await;
+    assert_ne!(pid1, pid2);
+
+    // Write a new DB row while the upgrade helper is still verifying health.
+    client
+        .create_team(
+            "team-after-preemptive".to_string(),
+            "after".to_string(),
+            vec![],
+        )
+        .await
+        .expect("create post-upgrade team");
+
+    let (phase, rolled_back, msg) = env
+        .wait_for_upgrade_phase("completed", Duration::from_secs(20))
+        .await;
+    assert_eq!(phase, "completed", "unexpected message: {msg}");
+    assert!(
+        !rolled_back,
+        "preemptive target-version spawn must NOT trigger rollback: {msg}"
+    );
+    assert_eq!(
+        std::fs::metadata(&env.tmated_path).unwrap().len(),
+        cand_size,
+        "upgraded binary must remain installed"
+    );
+    assert_eq!(
+        client.control_hello().await.unwrap().app_version,
+        cand_ver,
+        "live daemon must still be running the target version"
+    );
+    let teams = client
+        .list_teams()
+        .await
+        .expect("list_teams after preemptive upgrade");
+    assert!(
+        teams.iter().any(|t| t.name == "team-after-preemptive"),
+        "DB writes made after preemptive spawn must NOT be overwritten by a false rollback"
+    );
+
+    // Helper must clean up upgrade-in-progress.json on exit.
+    let marker = env
+        .data_dir
+        .join(tmate_protocol::platform::UPGRADE_IN_PROGRESS_FILENAME);
+    let marker_deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while marker.exists() && std::time::Instant::now() < marker_deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        !marker.exists(),
+        "upgrade-in-progress.json must be removed once helper exits"
+    );
+
+    env.shutdown_cleanly().await;
+}
+
+/// FU104 Layer 3 regression test:
+/// When a candidate fails health check AND `tmated.lock` is still held by an unstoppable live
+/// process, the rollback helper MUST refuse to overwrite `tmated.db` or swap `*.prev`, recording
+/// `phase == "rollback_failed"` and `rolled_back == false`.
+#[tokio::test]
+async fn fu104_rollback_refuses_to_overwrite_db_while_lock_is_held() {
+    let mut env = TestEnv::new("f104b", false);
+    let cand_dir = env.root.join("bad cand dir");
+    std::fs::create_dir_all(&cand_dir).expect("create bad cand dir");
+    let bad_bin = cand_dir.join(exe_name("tmated"));
+    #[cfg(unix)]
+    write_executable_atomic(&bad_bin, b"#!/bin/sh\nexit 1\n");
+    #[cfg(windows)]
+    std::fs::write(&bad_bin, b"not a valid PE executable").expect("write bad candidate");
+
+    let _ = env.spawn_daemon();
+    let pid1 = env.wait_for_ping(None, Duration::from_secs(15)).await;
+
+    let client = env.client(false);
+    let outcome = client
+        .upgrade_node(
+            "local".to_string(),
+            UpdateSource::LocalCopy,
+            Some(cand_dir.to_string_lossy().to_string()),
+            Some("0.4.99-bad".to_string()),
+        )
+        .await
+        .expect("upgrade_node");
+    assert!(outcome.succeeded);
+
+    // Wait for old daemon to exit, then immediately hold `tmated.lock` with an empty file
+    // (no PID recorded, no IPC listener) so the helper cannot stop the holder and MUST abort.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let lock_path = env.data_dir.join("tmated.lock");
+    let held_lock = loop {
+        if !tmate_protocol::platform::is_process_alive(pid1) {
+            let f = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(&lock_path)
+                .expect("open tmated.lock");
+            if f.try_lock().is_ok() {
+                let _ = f.set_len(0);
+                let _ = std::fs::remove_file(env.data_dir.join("tmated.pid"));
+                break f;
+            }
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out acquiring tmated.lock after old daemon exited"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+
+    // Place a distinct sentinel in tmated.db while holding the lock; rollback MUST NOT touch it.
+    let db_path = env.data_dir.join("tmated.db");
+    let sentinel = b"LIVE-DB-MUST-NOT-BE-OVERWRITTEN-WHILE-LOCK-HELD";
+    std::fs::write(&db_path, sentinel).expect("write sentinel db");
+
+    // Since the lock is held and helper refuses to spawn another daemon, poll upgrade-result.json
+    // directly on disk.
+    let result_path = env.data_dir.join("upgrade-result.json");
+    let wait_deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let parsed: serde_json::Value = loop {
+        if let Ok(raw) = std::fs::read_to_string(&result_path)
+            && let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw)
+            && v.get("phase").and_then(|p| p.as_str()) == Some("rollback_failed")
+        {
+            break v;
+        }
+        assert!(
+            std::time::Instant::now() < wait_deadline,
+            "timed out waiting for rollback_failed in upgrade-result.json; current={}",
+            std::fs::read_to_string(&result_path).unwrap_or_else(|_| "<missing>".to_string())
+        );
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    };
+    let phase = parsed["phase"].as_str().unwrap_or("");
+    let rolled_back = parsed["rolled_back"].as_bool().unwrap_or(true);
+    let msg = parsed["message"].as_str().unwrap_or("");
+    assert_eq!(phase, "rollback_failed", "unexpected message: {msg}");
+    assert!(!rolled_back);
+    assert!(
+        msg.contains("tmated.lock"),
+        "rollback_failed message should explain lock refusal, got: {msg}"
+    );
+    assert_eq!(
+        std::fs::read(&db_path).expect("read db after refused rollback"),
+        sentinel,
+        "rollback MUST NOT overwrite tmated.db while tmated.lock is held"
+    );
+
+    drop(held_lock);
+
+    // Helper must clean up upgrade-in-progress.json even when rollback aborts.
+    let marker = env
+        .data_dir
+        .join(tmate_protocol::platform::UPGRADE_IN_PROGRESS_FILENAME);
+    let marker_deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while marker.exists() && std::time::Instant::now() < marker_deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        !marker.exists(),
+        "upgrade-in-progress.json must be cleaned up on rollback_failed"
+    );
+}

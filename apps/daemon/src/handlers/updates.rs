@@ -1,5 +1,30 @@
 use crate::*;
 
+fn write_upgrade_in_progress_marker(
+    data_dir: &Path,
+    helper_pid: u32,
+    old_pid: u32,
+    target_version: &str,
+) {
+    let marker_path = data_dir.join(tmate_protocol::platform::UPGRADE_IN_PROGRESS_FILENAME);
+    let tmp_path = data_dir.join(format!(".upgrade-in-progress.{old_pid}.tmp"));
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let payload = serde_json::json!({
+        "helper_pid": helper_pid,
+        "old_pid": old_pid,
+        "target_version": target_version,
+        "deadline_epoch_secs": now.saturating_add(60),
+    });
+    if let Ok(bytes) = serde_json::to_vec(&payload)
+        && std::fs::write(&tmp_path, bytes).is_ok()
+    {
+        let _ = std::fs::rename(&tmp_path, &marker_path);
+    }
+}
+
 impl TmatedEngine {
     pub(crate) fn resolve_install_bin_dir(&self) -> PathBuf {
         if is_real_daemon_process()
@@ -836,6 +861,8 @@ impl TmatedEngine {
             let bin_str = new_tmated_bin.to_string_lossy().to_string();
             let prev_ver_s = prev_ver.unwrap_or_default();
             let target_ver_s = target_ver.unwrap_or_default();
+            let in_progress_path =
+                data_dir.join(tmate_protocol::platform::UPGRADE_IN_PROGRESS_FILENAME);
 
             #[cfg(unix)]
             {
@@ -862,6 +889,10 @@ impl TmatedEngine {
                     r#"
 OLD_PID={old_pid}
 BIN={bin}
+PROBE_BIN="$BIN.prev"
+if [ ! -x "$PROBE_BIN" ]; then PROBE_BIN="$BIN"; fi
+DATA_DIR={data_dir}
+IN_PROGRESS={in_progress}
 LOG={log}
 IPC={ipc}
 READY={ready}
@@ -874,10 +905,12 @@ PREV_VER={prev_ver}
 TGT_VER={tgt_ver}
 STARTED={started}
 PREV_SHA={prev_sha}
+trap 'rm -f "$IN_PROGRESS" 2>/dev/null || true' EXIT
 i=0
 while kill -0 "$OLD_PID" 2>/dev/null && [ $i -lt 50 ]; do sleep 0.1; i=$((i+1)); done
 rm -f "$READY"
 HEALTHY=0
+HEALTHY_PID=""
 NEW_PID=""
 DOWNGRADE_APPLY_OK=1
 if [ -n "$DOWNGRADE_DB" ]; then
@@ -898,14 +931,32 @@ if [ "$DOWNGRADE_APPLY_OK" = "1" ]; then
   "$BIN" "$@" >>"$LOG" 2>&1 </dev/null &
   NEW_PID=$!
   j=0
+  DEAD_NO_LOCK=0
   while [ $j -lt 75 ]; do
-    if ! kill -0 "$NEW_PID" 2>/dev/null; then
-      break
-    fi
-    if [ -f "$READY" ] && grep -q "\"pid\": *$NEW_PID" "$READY" 2>/dev/null; then
-      if "$BIN" --health-probe --ipc "$IPC" --expect-pid "$NEW_PID" >/dev/null 2>&1; then
+    if [ -n "$TGT_VER" ]; then
+      PROBED_PID="$("$PROBE_BIN" --health-probe --ipc "$IPC" --expect-version "$TGT_VER" --exclude-pid "$OLD_PID" --print-pid 2>/dev/null)"
+      if [ $? -eq 0 ] && [ -n "$PROBED_PID" ]; then
         HEALTHY=1
+        HEALTHY_PID="$PROBED_PID"
         break
+      fi
+    fi
+    if [ -n "$NEW_PID" ] && kill -0 "$NEW_PID" 2>/dev/null; then
+      if [ -f "$READY" ] && grep -q "\"pid\": *$NEW_PID" "$READY" 2>/dev/null; then
+        if "$PROBE_BIN" --health-probe --ipc "$IPC" --expect-pid "$NEW_PID" >/dev/null 2>&1; then
+          HEALTHY=1
+          HEALTHY_PID="$NEW_PID"
+          break
+        fi
+      fi
+    else
+      if "$PROBE_BIN" --check-lock-free --data-dir "$DATA_DIR" >/dev/null 2>&1; then
+        DEAD_NO_LOCK=$((DEAD_NO_LOCK+1))
+        if [ $DEAD_NO_LOCK -ge 2 ]; then
+          break
+        fi
+      else
+        DEAD_NO_LOCK=0
       fi
     fi
     sleep 0.2
@@ -914,7 +965,7 @@ if [ "$DOWNGRADE_APPLY_OK" = "1" ]; then
 fi
 NOW="$(date -u +"%Y-%m-%dT%H:%M:%SZ" 2>/dev/null || echo "")"
 if [ "$HEALTHY" = "1" ]; then
-  printf '{{"target":"local","phase":"completed","result":"ok","rolled_back":false,"previous_version":"%s","target_version":"%s","message":"Upgrade healthy (pid %s, IPC L0 Hello verified)","started_at":"%s","completed_at":"%s","db_backup_path":"%s","prev_binary_sha256":%s}}\n' "$PREV_VER" "$TGT_VER" "$NEW_PID" "$STARTED" "$NOW" "$DB_BAK" "$PREV_SHA" > "$RESULT"
+  printf '{{"target":"local","phase":"completed","result":"ok","rolled_back":false,"previous_version":"%s","target_version":"%s","message":"Upgrade healthy (pid %s, IPC L0 Hello verified)","started_at":"%s","completed_at":"%s","db_backup_path":"%s","prev_binary_sha256":%s}}\n' "$PREV_VER" "$TGT_VER" "$HEALTHY_PID" "$STARTED" "$NOW" "$DB_BAK" "$PREV_SHA" > "$RESULT"
   exit 0
 fi
 if [ -n "$NEW_PID" ]; then
@@ -923,7 +974,33 @@ if [ -n "$NEW_PID" ]; then
   kill -9 "$NEW_PID" 2>/dev/null || true
 fi
 ROLLBACK_ERR=""
-if [ -n "$DB_BAK" ] && [ ! -f "$DB_BAK" ]; then
+HOLDER_PID="$("$PROBE_BIN" --check-lock-free --data-dir "$DATA_DIR" 2>/dev/null)"
+if [ $? -ne 0 ]; then
+  if [ -z "$HOLDER_PID" ]; then
+    HOLDER_PID="$("$PROBE_BIN" --health-probe --ipc "$IPC" --print-pid 2>/dev/null || true)"
+  fi
+  if [ -n "$HOLDER_PID" ] && [ "$HOLDER_PID" != "$$" ]; then
+    kill "$HOLDER_PID" 2>/dev/null || true
+    k=0
+    while [ $k -lt 30 ]; do
+      if "$PROBE_BIN" --check-lock-free --data-dir "$DATA_DIR" >/dev/null 2>&1; then
+        break
+      fi
+      sleep 0.1
+      k=$((k+1))
+    done
+    if ! "$PROBE_BIN" --check-lock-free --data-dir "$DATA_DIR" >/dev/null 2>&1; then
+      kill -9 "$HOLDER_PID" 2>/dev/null || true
+      sleep 0.3
+    fi
+  fi
+fi
+LOCK_STILL_HELD=0
+if ! "$PROBE_BIN" --check-lock-free --data-dir "$DATA_DIR" >/dev/null 2>&1; then
+  LOCK_STILL_HELD=1
+  ROLLBACK_ERR="refusing rollback: tmated.lock is still held by a live process"
+fi
+if [ -z "$ROLLBACK_ERR" ] && [ -n "$DB_BAK" ] && [ ! -f "$DB_BAK" ]; then
   ROLLBACK_ERR="recorded DB backup missing"
 fi
 SWAPPED=""
@@ -983,8 +1060,10 @@ else
     fi
   done
 fi
-rm -f "$READY" "$BOOT_GUARD"
-"$BIN" "$@" >>"$LOG" 2>&1 </dev/null &
+if [ "$LOCK_STILL_HELD" = "0" ]; then
+  rm -f "$READY" "$BOOT_GUARD"
+  "$BIN" "$@" >>"$LOG" 2>&1 </dev/null &
+fi
 if [ -z "$ROLLBACK_ERR" ]; then
   printf '{{"target":"local","phase":"rolled_back","result":"rolled_back","rolled_back":true,"previous_version":"%s","target_version":"%s","message":"Candidate failed health check; rolled back to previous binary and DB backup","started_at":"%s","completed_at":"%s","db_backup_path":"%s"}}\n' "$PREV_VER" "$TGT_VER" "$STARTED" "$NOW" "$DB_BAK" > "$RESULT"
 else
@@ -993,6 +1072,8 @@ fi
 "#,
                     old_pid = old_pid,
                     bin = sh_escape(&bin_str),
+                    data_dir = sh_escape(&data_dir.to_string_lossy()),
+                    in_progress = sh_escape(&in_progress_path.to_string_lossy()),
                     log = sh_escape(&log_path_s),
                     ipc = sh_escape(&ipc_endpoint),
                     ready = sh_escape(&ready_path.to_string_lossy()),
@@ -1014,9 +1095,19 @@ fi
                     cmd.arg(a);
                 }
                 cmd.stdin(Stdio::null()).stdout(log_out).stderr(log_err);
-                if let Err(e) = cmd.spawn() {
-                    tracing::error!("failed to spawn detached upgrade helper: {e}");
-                    return;
+                match cmd.spawn() {
+                    Ok(child) => {
+                        write_upgrade_in_progress_marker(
+                            &data_dir,
+                            child.id(),
+                            old_pid,
+                            &target_ver_s,
+                        );
+                    }
+                    Err(e) => {
+                        tracing::error!("failed to spawn detached upgrade helper: {e}");
+                        return;
+                    }
                 }
             }
 
@@ -1045,6 +1136,10 @@ fi
                 let script = format!(
                     "$oldPid = {old_pid}\n\
                      $bin = '{bin}'\n\
+                     $probeBin = $bin + '.prev'\n\
+                     if (-not (Test-Path -LiteralPath $probeBin)) {{ $probeBin = $bin }}\n\
+                     $dataDir = '{data_dir}'\n\
+                     $inProgress = '{in_progress}'\n\
                      $ipc = '{ipc}'\n\
                      $argLine = '{arg_line}'\n\
                      $ready = '{ready}'\n\
@@ -1066,10 +1161,33 @@ fi
                        $psi.CreateNoWindow = $true\n\
                        return [System.Diagnostics.Process]::Start($psi)\n\
                      }}\n\
+                     function Invoke-TmatedProbe($exePath, $argList) {{\n\
+                       try {{\n\
+                         $psi = New-Object System.Diagnostics.ProcessStartInfo\n\
+                         $psi.FileName = $exePath\n\
+                         $psi.Arguments = (($argList | ForEach-Object {{\n\
+                           $s = [string]$_\n\
+                           if ($s -match '[\\s\"]') {{ '\"' + ($s -replace '\"', '\\\"') + '\"' }} else {{ $s }}\n\
+                         }}) -join ' ')\n\
+                         $psi.UseShellExecute = $false\n\
+                         $psi.CreateNoWindow = $true\n\
+                         $psi.RedirectStandardOutput = $true\n\
+                         $psi.RedirectStandardError = $true\n\
+                         $p = [System.Diagnostics.Process]::Start($psi)\n\
+                         $errTask = $p.StandardError.ReadToEndAsync()\n\
+                         $out = $p.StandardOutput.ReadToEnd()\n\
+                         $null = $errTask.GetAwaiter().GetResult()\n\
+                         $p.WaitForExit()\n\
+                         return @{{ ExitCode = $p.ExitCode; Stdout = $out.Trim() }}\n\
+                       }} catch {{\n\
+                         return @{{ ExitCode = 1; Stdout = '' }}\n\
+                       }}\n\
+                     }}\n\
                      function Write-JsonNoBom($path, $obj) {{\n\
                        $json = $obj | ConvertTo-Json -Compress\n\
                        [System.IO.File]::WriteAllText($path, $json, [System.Text.UTF8Encoding]::new($false))\n\
                      }}\n\
+                     try {{\n\
                      Wait-Process -Id $oldPid -Timeout 5 -ErrorAction SilentlyContinue\n\
                      Start-Sleep -Milliseconds 150\n\
                      Remove-Item -LiteralPath $ready -Force -ErrorAction SilentlyContinue\n\
@@ -1093,30 +1211,65 @@ fi
                        try {{ $proc = Start-TmatedDetached $bin $argLine }} catch {{ $proc = $null }}\n\
                      }}\n\
                      $healthy = $false\n\
-                     if ($proc) {{\n\
+                     $healthyPid = ''\n\
+                     if ($downgradeOk) {{\n\
+                       $deadNoLock = 0\n\
                        for ($i = 0; $i -lt 75; $i++) {{\n\
-                         if ($proc.HasExited) {{ break }}\n\
-                         if (Test-Path -LiteralPath $ready) {{\n\
-                           try {{\n\
-                             $j = Get-Content -LiteralPath $ready -Raw | ConvertFrom-Json\n\
-                             if ($j.pid -eq $proc.Id) {{\n\
-                               & $bin --health-probe --ipc $ipc --expect-pid $proc.Id *> $null\n\
-                               if ($LASTEXITCODE -eq 0) {{ $healthy = $true; break }}\n\
-                             }}\n\
-                           }} catch {{}}\n\
+                         if ($tgtVer) {{\n\
+                           $pr = Invoke-TmatedProbe $probeBin @('--health-probe', '--ipc', $ipc, '--expect-version', $tgtVer, '--exclude-pid', [string]$oldPid, '--print-pid')\n\
+                           if ($pr.ExitCode -eq 0 -and $pr.Stdout) {{ $healthy = $true; $healthyPid = $pr.Stdout; break }}\n\
+                         }}\n\
+                         if ($proc -and (-not $proc.HasExited)) {{\n\
+                           if (Test-Path -LiteralPath $ready) {{\n\
+                             try {{\n\
+                               $j = Get-Content -LiteralPath $ready -Raw | ConvertFrom-Json\n\
+                               if ($j.pid -eq $proc.Id) {{\n\
+                                 $pr2 = Invoke-TmatedProbe $probeBin @('--health-probe', '--ipc', $ipc, '--expect-pid', [string]$proc.Id)\n\
+                                 if ($pr2.ExitCode -eq 0) {{ $healthy = $true; $healthyPid = [string]$proc.Id; break }}\n\
+                               }}\n\
+                             }} catch {{}}\n\
+                           }}\n\
+                         }} else {{\n\
+                           $lk = Invoke-TmatedProbe $probeBin @('--check-lock-free', '--data-dir', $dataDir)\n\
+                           if ($lk.ExitCode -eq 0) {{\n\
+                             $deadNoLock++\n\
+                             if ($deadNoLock -ge 2) {{ break }}\n\
+                           }} else {{\n\
+                             $deadNoLock = 0\n\
+                           }}\n\
                          }}\n\
                          Start-Sleep -Milliseconds 200\n\
                        }}\n\
                      }}\n\
                      $now = (Get-Date).ToUniversalTime().ToString('o')\n\
                      if ($healthy) {{\n\
-                       Write-JsonNoBom $result @{{ target='local'; phase='completed'; result='ok'; rolled_back=$false; previous_version=$prevVer; target_version=$tgtVer; message=('Upgrade healthy (pid ' + $proc.Id + ', IPC L0 Hello verified)'); started_at=$started; completed_at=$now; db_backup_path=$dbBak; prev_binary_sha256=$prevSha }}\n\
+                       Write-JsonNoBom $result @{{ target='local'; phase='completed'; result='ok'; rolled_back=$false; previous_version=$prevVer; target_version=$tgtVer; message=('Upgrade healthy (pid ' + $healthyPid + ', IPC L0 Hello verified)'); started_at=$started; completed_at=$now; db_backup_path=$dbBak; prev_binary_sha256=$prevSha }}\n\
                        exit 0\n\
                      }}\n\
                      if ($proc -and (-not $proc.HasExited)) {{ Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 200 }}\n\
+                     $lkCheck = Invoke-TmatedProbe $probeBin @('--check-lock-free', '--data-dir', $dataDir)\n\
+                     if ($lkCheck.ExitCode -ne 0) {{\n\
+                       $holderPid = $lkCheck.Stdout\n\
+                       if (-not $holderPid) {{\n\
+                         $holderPid = (Invoke-TmatedProbe $probeBin @('--health-probe', '--ipc', $ipc, '--print-pid')).Stdout\n\
+                       }}\n\
+                       if ($holderPid -and ([int]$holderPid -ne $PID)) {{\n\
+                         Stop-Process -Id ([int]$holderPid) -ErrorAction SilentlyContinue\n\
+                         for ($k = 0; $k -lt 30; $k++) {{\n\
+                           if ((Invoke-TmatedProbe $probeBin @('--check-lock-free', '--data-dir', $dataDir)).ExitCode -eq 0) {{ break }}\n\
+                           Start-Sleep -Milliseconds 100\n\
+                         }}\n\
+                         if ((Invoke-TmatedProbe $probeBin @('--check-lock-free', '--data-dir', $dataDir)).ExitCode -ne 0) {{\n\
+                           Stop-Process -Id ([int]$holderPid) -Force -ErrorAction SilentlyContinue\n\
+                           Start-Sleep -Milliseconds 300\n\
+                         }}\n\
+                       }}\n\
+                     }}\n\
+                     $lockStillHeld = ((Invoke-TmatedProbe $probeBin @('--check-lock-free', '--data-dir', $dataDir)).ExitCode -ne 0)\n\
                      $rbErr = $null\n\
                      $swapped = New-Object System.Collections.ArrayList\n\
                      try {{\n\
+                       if ($lockStillHeld) {{ throw 'refusing rollback: tmated.lock is still held by a live process' }}\n\
                        if ($dbBak -and (-not (Test-Path -LiteralPath $dbBak))) {{ throw ('Recorded DB backup missing: ' + $dbBak) }}\n\
                        foreach ($f in $bins) {{\n\
                          $p = $f + '.prev'\n\
@@ -1163,16 +1316,23 @@ fi
                          if ($s.HadLive -and (Test-Path -LiteralPath $s.Aside)) {{ Move-Item -LiteralPath $s.Aside -Destination $s.Live -Force -ErrorAction SilentlyContinue }}\n\
                        }}\n\
                      }}\n\
-                     Remove-Item -LiteralPath $ready -Force -ErrorAction SilentlyContinue\n\
-                     Remove-Item -LiteralPath $bootGuard -Force -ErrorAction SilentlyContinue\n\
-                     [void](Start-TmatedDetached $bin $argLine)\n\
+                     if (-not $lockStillHeld) {{\n\
+                       Remove-Item -LiteralPath $ready -Force -ErrorAction SilentlyContinue\n\
+                       Remove-Item -LiteralPath $bootGuard -Force -ErrorAction SilentlyContinue\n\
+                       [void](Start-TmatedDetached $bin $argLine)\n\
+                     }}\n\
                      if (-not $rbErr) {{\n\
                        Write-JsonNoBom $result @{{ target='local'; phase='rolled_back'; result='rolled_back'; rolled_back=$true; previous_version=$prevVer; target_version=$tgtVer; message='Candidate failed health check; rolled back to previous binary and DB backup'; started_at=$started; completed_at=$now; db_backup_path=$dbBak }}\n\
                      }} else {{\n\
                        Write-JsonNoBom $result @{{ target='local'; phase='rollback_failed'; result='error'; rolled_back=$false; previous_version=$prevVer; target_version=$tgtVer; message=('Candidate failed health check; rollback error: ' + $rbErr); started_at=$started; completed_at=$now; db_backup_path=$dbBak }}\n\
+                     }}\n\
+                     }} finally {{\n\
+                       Remove-Item -LiteralPath $inProgress -Force -ErrorAction SilentlyContinue\n\
                      }}\n",
                     old_pid = old_pid,
                     bin = ps_esc(&bin_str),
+                    data_dir = ps_esc(&data_dir.to_string_lossy()),
+                    in_progress = ps_esc(&in_progress_path.to_string_lossy()),
                     ipc = ps_esc(&ipc_endpoint),
                     arg_line = ps_arg_line,
                     ready = ps_esc(&ready_path.to_string_lossy()),
@@ -1206,9 +1366,19 @@ fi
                 .stdin(Stdio::null())
                 .stdout(log_out)
                 .stderr(log_err);
-                if let Err(e) = cmd.spawn() {
-                    tracing::error!("failed to spawn detached upgrade helper: {e}");
-                    return;
+                match cmd.spawn() {
+                    Ok(child) => {
+                        write_upgrade_in_progress_marker(
+                            &data_dir,
+                            child.id(),
+                            old_pid,
+                            &target_ver_s,
+                        );
+                    }
+                    Err(e) => {
+                        tracing::error!("failed to spawn detached upgrade helper: {e}");
+                        return;
+                    }
                 }
             }
             let _ = shutdown_tx.send(true);
@@ -1229,6 +1399,7 @@ fi
         let shutdown_tx = self.shutdown_tx.clone();
         let orig_args = self.build_self_restart_args();
         let data_dir = self.config.data_dir.clone();
+        let ipc_endpoint = self.config.ipc_endpoint.clone();
         let ready_path = data_dir.join("daemon-ready.json");
         let result_path = self.upgrade_result_path();
         let db_path = data_dir.join("tmated.db");
@@ -1244,6 +1415,8 @@ fi
                 .as_ref()
                 .map(|p| p.to_string_lossy().to_string())
                 .unwrap_or_default();
+            let in_progress_path =
+                data_dir.join(tmate_protocol::platform::UPGRADE_IN_PROGRESS_FILENAME);
 
             #[cfg(unix)]
             {
@@ -1260,6 +1433,9 @@ fi
                     r#"
 OLD_PID={old_pid}
 BIN={bin}
+DATA_DIR={data_dir}
+IPC={ipc}
+IN_PROGRESS={in_progress}
 LOG={log}
 READY={ready}
 RESULT={result}
@@ -1268,10 +1444,37 @@ DB_BAK={db_bak}
 PREV_VER={prev_ver}
 TGT_VER={tgt_ver}
 STARTED={started}
+trap 'rm -f "$IN_PROGRESS" 2>/dev/null || true' EXIT
 i=0
 while kill -0 "$OLD_PID" 2>/dev/null && [ $i -lt 50 ]; do sleep 0.1; i=$((i+1)); done
 ERR=""
-if [ -n "$DB_BAK" ] && [ ! -f "$DB_BAK" ]; then
+HOLDER_PID="$("$BIN" --check-lock-free --data-dir "$DATA_DIR" 2>/dev/null)"
+if [ $? -ne 0 ]; then
+  if [ -z "$HOLDER_PID" ]; then
+    HOLDER_PID="$("$BIN" --health-probe --ipc "$IPC" --print-pid 2>/dev/null || true)"
+  fi
+  if [ -n "$HOLDER_PID" ] && [ "$HOLDER_PID" != "$$" ]; then
+    kill "$HOLDER_PID" 2>/dev/null || true
+    k=0
+    while [ $k -lt 30 ]; do
+      if "$BIN" --check-lock-free --data-dir "$DATA_DIR" >/dev/null 2>&1; then
+        break
+      fi
+      sleep 0.1
+      k=$((k+1))
+    done
+    if ! "$BIN" --check-lock-free --data-dir "$DATA_DIR" >/dev/null 2>&1; then
+      kill -9 "$HOLDER_PID" 2>/dev/null || true
+      sleep 0.3
+    fi
+  fi
+fi
+LOCK_STILL_HELD=0
+if ! "$BIN" --check-lock-free --data-dir "$DATA_DIR" >/dev/null 2>&1; then
+  LOCK_STILL_HELD=1
+  ERR="refusing rollback: tmated.lock is still held by a live process"
+fi
+if [ -z "$ERR" ] && [ -n "$DB_BAK" ] && [ ! -f "$DB_BAK" ]; then
   ERR="recorded DB backup missing"
 fi
 SWAPPED=""
@@ -1323,8 +1526,10 @@ else
     fi
   done
 fi
-rm -f "$READY"
-"$BIN" "$@" >>"$LOG" 2>&1 </dev/null &
+if [ "$LOCK_STILL_HELD" = "0" ]; then
+  rm -f "$READY"
+  "$BIN" "$@" >>"$LOG" 2>&1 </dev/null &
+fi
 NOW="$(date -u +"%Y-%m-%dT%H:%M:%SZ" 2>/dev/null || echo "")"
 if [ -z "$ERR" ]; then
   printf '{{"target":"local","phase":"rolled_back","result":"rolled_back","rolled_back":true,"previous_version":"%s","target_version":"%s","message":"Rolled back binaries and recorded DB backup after clean shutdown","started_at":"%s","completed_at":"%s","db_backup_path":"%s"}}\n' "$PREV_VER" "$TGT_VER" "$STARTED" "$NOW" "$DB_BAK" > "$RESULT"
@@ -1334,6 +1539,9 @@ fi
 "#,
                     old_pid = old_pid,
                     bin = sh_escape(&bin_str),
+                    data_dir = sh_escape(&data_dir.to_string_lossy()),
+                    ipc = sh_escape(&ipc_endpoint),
+                    in_progress = sh_escape(&in_progress_path.to_string_lossy()),
                     log = sh_escape(&log_path_s),
                     ready = sh_escape(&ready_path.to_string_lossy()),
                     result = sh_escape(&result_path.to_string_lossy()),
@@ -1351,9 +1559,19 @@ fi
                     cmd.arg(a);
                 }
                 cmd.stdin(Stdio::null()).stdout(log_out).stderr(log_err);
-                if let Err(e) = cmd.spawn() {
-                    tracing::error!("failed to spawn detached rollback helper: {e}");
-                    return;
+                match cmd.spawn() {
+                    Ok(child) => {
+                        write_upgrade_in_progress_marker(
+                            &data_dir,
+                            child.id(),
+                            old_pid,
+                            &target_ver_s,
+                        );
+                    }
+                    Err(e) => {
+                        tracing::error!("failed to spawn detached rollback helper: {e}");
+                        return;
+                    }
                 }
             }
 
@@ -1369,6 +1587,9 @@ fi
                 let script = format!(
                     "$oldPid = {old_pid}\n\
                      $bin = '{bin}'\n\
+                     $dataDir = '{data_dir}'\n\
+                     $ipc = '{ipc}'\n\
+                     $inProgress = '{in_progress}'\n\
                      $argLine = '{arg_line}'\n\
                      $ready = '{ready}'\n\
                      $result = '{result}'\n\
@@ -1378,11 +1599,54 @@ fi
                      $tgtVer = '{tgt_ver}'\n\
                      $started = '{started}'\n\
                      $bins = @({bins})\n\
+                     function Invoke-TmatedProbe($exePath, $argList) {{\n\
+                       try {{\n\
+                         $psi = New-Object System.Diagnostics.ProcessStartInfo\n\
+                         $psi.FileName = $exePath\n\
+                         $psi.Arguments = (($argList | ForEach-Object {{\n\
+                           $s = [string]$_\n\
+                           if ($s -match '[\\s\"]') {{ '\"' + ($s -replace '\"', '\\\"') + '\"' }} else {{ $s }}\n\
+                         }}) -join ' ')\n\
+                         $psi.UseShellExecute = $false\n\
+                         $psi.CreateNoWindow = $true\n\
+                         $psi.RedirectStandardOutput = $true\n\
+                         $psi.RedirectStandardError = $true\n\
+                         $p = [System.Diagnostics.Process]::Start($psi)\n\
+                         $errTask = $p.StandardError.ReadToEndAsync()\n\
+                         $out = $p.StandardOutput.ReadToEnd()\n\
+                         $null = $errTask.GetAwaiter().GetResult()\n\
+                         $p.WaitForExit()\n\
+                         return @{{ ExitCode = $p.ExitCode; Stdout = $out.Trim() }}\n\
+                       }} catch {{\n\
+                         return @{{ ExitCode = 1; Stdout = '' }}\n\
+                       }}\n\
+                     }}\n\
+                     try {{\n\
                      Wait-Process -Id $oldPid -Timeout 5 -ErrorAction SilentlyContinue\n\
                      Start-Sleep -Milliseconds 150\n\
+                     $lkCheck = Invoke-TmatedProbe $bin @('--check-lock-free', '--data-dir', $dataDir)\n\
+                     if ($lkCheck.ExitCode -ne 0) {{\n\
+                       $holderPid = $lkCheck.Stdout\n\
+                       if (-not $holderPid) {{\n\
+                         $holderPid = (Invoke-TmatedProbe $bin @('--health-probe', '--ipc', $ipc, '--print-pid')).Stdout\n\
+                       }}\n\
+                       if ($holderPid -and ([int]$holderPid -ne $PID)) {{\n\
+                         Stop-Process -Id ([int]$holderPid) -ErrorAction SilentlyContinue\n\
+                         for ($k = 0; $k -lt 30; $k++) {{\n\
+                           if ((Invoke-TmatedProbe $bin @('--check-lock-free', '--data-dir', $dataDir)).ExitCode -eq 0) {{ break }}\n\
+                           Start-Sleep -Milliseconds 100\n\
+                         }}\n\
+                         if ((Invoke-TmatedProbe $bin @('--check-lock-free', '--data-dir', $dataDir)).ExitCode -ne 0) {{\n\
+                           Stop-Process -Id ([int]$holderPid) -Force -ErrorAction SilentlyContinue\n\
+                           Start-Sleep -Milliseconds 300\n\
+                         }}\n\
+                       }}\n\
+                     }}\n\
+                     $lockStillHeld = ((Invoke-TmatedProbe $bin @('--check-lock-free', '--data-dir', $dataDir)).ExitCode -ne 0)\n\
                      $err = $null\n\
                      $swapped = New-Object System.Collections.ArrayList\n\
                      try {{\n\
+                       if ($lockStillHeld) {{ throw 'refusing rollback: tmated.lock is still held by a live process' }}\n\
                        if ($dbBak -and (-not (Test-Path -LiteralPath $dbBak))) {{ throw ('Recorded DB backup missing: ' + $dbBak) }}\n\
                        foreach ($f in $bins) {{\n\
                          $p = $f + '.prev'\n\
@@ -1421,22 +1685,30 @@ fi
                          if ($s.HadLive -and (Test-Path -LiteralPath $s.Aside)) {{ Move-Item -LiteralPath $s.Aside -Destination $s.Live -Force -ErrorAction SilentlyContinue }}\n\
                        }}\n\
                      }}\n\
-                     Remove-Item -LiteralPath $ready -Force -ErrorAction SilentlyContinue\n\
-                     $psi = New-Object System.Diagnostics.ProcessStartInfo\n\
-                     $psi.FileName = $bin\n\
-                     $psi.Arguments = $argLine\n\
-                     $psi.UseShellExecute = $false\n\
-                     $psi.CreateNoWindow = $true\n\
-                     [void][System.Diagnostics.Process]::Start($psi)\n\
+                     if (-not $lockStillHeld) {{\n\
+                       Remove-Item -LiteralPath $ready -Force -ErrorAction SilentlyContinue\n\
+                       $psi = New-Object System.Diagnostics.ProcessStartInfo\n\
+                       $psi.FileName = $bin\n\
+                       $psi.Arguments = $argLine\n\
+                       $psi.UseShellExecute = $false\n\
+                       $psi.CreateNoWindow = $true\n\
+                       [void][System.Diagnostics.Process]::Start($psi)\n\
+                     }}\n\
                      $now = (Get-Date).ToUniversalTime().ToString('o')\n\
                      if (-not $err) {{\n\
                        $obj = @{{ target='local'; phase='rolled_back'; result='rolled_back'; rolled_back=$true; previous_version=$prevVer; target_version=$tgtVer; message='Rolled back binaries and recorded DB backup after clean shutdown'; started_at=$started; completed_at=$now; db_backup_path=$dbBak }}\n\
                      }} else {{\n\
                        $obj = @{{ target='local'; phase='rollback_failed'; result='error'; rolled_back=$false; previous_version=$prevVer; target_version=$tgtVer; message=('Rollback error: ' + $err); started_at=$started; completed_at=$now; db_backup_path=$dbBak }}\n\
                      }}\n\
-                     [System.IO.File]::WriteAllText($result, ($obj | ConvertTo-Json -Compress), [System.Text.UTF8Encoding]::new($false))\n",
+                     [System.IO.File]::WriteAllText($result, ($obj | ConvertTo-Json -Compress), [System.Text.UTF8Encoding]::new($false))\n\
+                     }} finally {{\n\
+                       Remove-Item -LiteralPath $inProgress -Force -ErrorAction SilentlyContinue\n\
+                     }}\n",
                     old_pid = old_pid,
                     bin = ps_esc(&bin_str),
+                    data_dir = ps_esc(&data_dir.to_string_lossy()),
+                    ipc = ps_esc(&ipc_endpoint),
+                    in_progress = ps_esc(&in_progress_path.to_string_lossy()),
                     arg_line = ps_arg_line,
                     ready = ps_esc(&ready_path.to_string_lossy()),
                     result = ps_esc(&result_path.to_string_lossy()),
@@ -1466,9 +1738,19 @@ fi
                 .stdin(Stdio::null())
                 .stdout(log_out)
                 .stderr(log_err);
-                if let Err(e) = cmd.spawn() {
-                    tracing::error!("failed to spawn detached rollback helper: {e}");
-                    return;
+                match cmd.spawn() {
+                    Ok(child) => {
+                        write_upgrade_in_progress_marker(
+                            &data_dir,
+                            child.id(),
+                            old_pid,
+                            &target_ver_s,
+                        );
+                    }
+                    Err(e) => {
+                        tracing::error!("failed to spawn detached rollback helper: {e}");
+                        return;
+                    }
                 }
             }
             let _ = shutdown_tx.send(true);

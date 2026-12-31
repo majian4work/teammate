@@ -1,5 +1,72 @@
 //! Shared OS-level process/handle helpers used by `tmate-client`, `tmated`, and `tmate-runner`.
 
+/// Filename under `<data_dir>` marking an active `tmated` upgrade/rollback transition.
+/// While this marker is valid (unexpired and `helper_pid` is alive), clients (`tmate-desktop`
+/// and `tmate` CLI) wait and reconnect instead of auto-spawning a competing `tmated` process.
+pub const UPGRADE_IN_PROGRESS_FILENAME: &str = "upgrade-in-progress.json";
+
+/// Return `true` if a live (non-zombie) OS process currently exists for `pid`.
+pub fn is_process_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let proc_dir = std::path::PathBuf::from(format!("/proc/{pid}"));
+        if !proc_dir.exists() {
+            return false;
+        }
+        // Treat Linux zombie (`Z`) processes as dead so a defunct helper cannot stall clients.
+        if let Ok(stat) = std::fs::read_to_string(proc_dir.join("stat"))
+            && let Some(after_comm) = stat.rfind(')')
+            && let Some(state) = stat[after_comm + 1..].trim_start().chars().next()
+            && state == 'Z'
+        {
+            return false;
+        }
+        true
+    }
+
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        use std::process::{Command, Stdio};
+        Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+
+    #[cfg(windows)]
+    {
+        const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+        const STILL_ACTIVE: u32 = 259;
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn OpenProcess(dwDesiredAccess: u32, bInheritHandle: i32, dwProcessId: u32) -> isize;
+            fn GetExitCodeProcess(hProcess: isize, lpExitCode: *mut u32) -> i32;
+            fn CloseHandle(hObject: isize) -> i32;
+        }
+
+        // SAFETY: Standard Win32 kernel32 process query; handle is always closed before return.
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if handle == 0 {
+                return false;
+            }
+            let mut exit_code: u32 = 0;
+            let ok = GetExitCodeProcess(handle, &mut exit_code);
+            let _ = CloseHandle(handle);
+            ok != 0 && exit_code == STILL_ACTIVE
+        }
+    }
+}
+
 /// Clear `HANDLE_FLAG_INHERIT` on this process's own `stdin`, `stdout`, and `stderr` handles on
 /// Windows.
 ///
@@ -42,3 +109,14 @@ pub fn clear_windows_std_handle_inheritance() {
 #[cfg(not(windows))]
 #[inline]
 pub fn clear_windows_std_handle_inheritance() {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_process_alive_reports_self_and_rejects_zero() {
+        assert!(!is_process_alive(0));
+        assert!(is_process_alive(std::process::id()));
+    }
+}
