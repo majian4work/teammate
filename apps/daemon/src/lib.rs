@@ -783,6 +783,8 @@ impl TmatedEngine {
                 .await;
         };
         #[cfg(test)]
+        pump_tests::owner_read_issued(pane_id);
+        #[cfg(test)]
         if let Some(reply) = pump_tests::owner_reply_override(pane_id) {
             return reply;
         }
@@ -798,6 +800,7 @@ impl TmatedEngine {
     }
 
     fn spawn_pane_output_pump(self: &Arc<Self>, pane_id: String) {
+        const OWNER_INACTIVE_ROUNDS_BEFORE_STOP: u32 = 5;
         let mut pumps = self
             .pane_output_pumps
             .lock()
@@ -852,10 +855,10 @@ impl TmatedEngine {
                     // was hidden were never announced. Publish the seeded end offset (no data)
                     // so viewers detect the gap and run their lossless catch-up read, and
                     // hidden subscribers get the usual "output available" mark, even when the
-                    // remote pane never prints again. An owner with no bytes has nothing to
-                    // announce, and an empty frame at 0 would read like a restart to old
-                    // Desktops.
-                    if cursor > 0 && engine.active_l1_subscribers.load(Ordering::SeqCst) > 0 {
+                    // remote pane never prints again. An end behind a viewer's cached screen
+                    // (including 0, a new runner that has printed nothing yet) tells it the
+                    // stream restarted, so it re-reads from 0 instead of keeping the old screen.
+                    if engine.active_l1_subscribers.load(Ordering::SeqCst) > 0 {
                         let _ = engine.pane_output_tx.send(TerminalChunk {
                             pane_id: pane_id.clone(),
                             next_offset: cursor,
@@ -874,6 +877,7 @@ impl TmatedEngine {
             let mut backoff_ms: u64 = 100;
             let mut deregistered = false;
             let mut consecutive_unreachable: u32 = 0;
+            let mut owner_inactive_rounds: u32 = 0;
             let mut osc = agent_osc::Osc7501Scanner::default();
             let mut osc_socket: Option<String> = None;
             // A rebuilt pump may have missed state changes: hooks decide until the next OSC.
@@ -932,6 +936,13 @@ impl TmatedEngine {
                     }
                 };
 
+                if is_remote
+                    && matches!(&resp, ClientResponse::Error { code, .. } if code == "pane_inactive")
+                {
+                    owner_inactive_rounds += 1;
+                } else {
+                    owner_inactive_rounds = 0;
+                }
                 match resp {
                     ClientResponse::Terminal(chunk) => {
                         backoff_ms = 100;
@@ -968,11 +979,17 @@ impl TmatedEngine {
                         }
                     }
                     ClientResponse::Error { code, .. }
-                        if is_remote && (code == "not_found" || code == "pane_inactive") =>
+                        if is_remote
+                            && (code == "not_found"
+                                || owner_inactive_rounds >= OWNER_INACTIVE_ROUNDS_BEFORE_STOP) =>
                     {
-                        // The Online owner itself says the pane is gone or has no runner: stop
-                        // instead of probing a stale mirror forever. A later replication of the
-                        // pane (or a re-show) rebuilds the pump through `ensure_pane_output_pumps`.
+                        // The Online owner itself says the pane is gone (or has had no runner
+                        // for several rounds): stop instead of probing a stale mirror forever. A
+                        // later replication of the pane (or a re-show) rebuilds the pump through
+                        // `ensure_pane_output_pumps`. A single `pane_inactive` only means no
+                        // runner right now (a restore in progress, or a late reply racing a
+                        // reconnect), so it backs off below and never stops a pump that a
+                        // reconnect or re-show just deduplicated against.
                         let mut map = engine
                             .pane_output_pumps
                             .lock()
@@ -986,11 +1003,12 @@ impl TmatedEngine {
                     {
                         #[cfg(test)]
                         pump_tests::rejudge_gate(&pane_id).await;
-                        // Routed locally because the peer is Offline. Reconnect
-                        // reconciliation may already have run `spawn_pane_output_pump`, seen
-                        // this pump still registered and skipped; so decide under the pump-map
-                        // lock (which that spawn also takes after marking the peer Online)
-                        // whether the pane is routable and viewed again, and keep running.
+                        // Routed locally because the peer is Offline, or the Online owner has no
+                        // runner for the pane yet. Reconnect reconciliation (or a re-show) may
+                        // already have run `spawn_pane_output_pump`, seen this pump still
+                        // registered and skipped; so decide under the pump-map lock (which that
+                        // spawn also takes) whether the pane is routable and viewed, and keep
+                        // running if so.
                         let mut map = engine
                             .pane_output_pumps
                             .lock()

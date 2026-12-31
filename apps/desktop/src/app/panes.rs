@@ -1534,9 +1534,10 @@ impl TmateApp {
                     .get(&chunk.pane_id)
                     .map(|b| b.next_offset)
                     .unwrap_or(0);
-                if self.catchup.defer_live(&chunk.pane_id, cur_offset, chunk)
-                    == DeferredLive::RestartFromZero
-                {
+                if matches!(
+                    self.catchup.defer_live(&chunk.pane_id, cur_offset, chunk),
+                    DeferredLive::RestartFromZero | DeferredLive::ResumeFromZero
+                ) {
                     self.dirty_output_panes.insert(chunk.pane_id.clone());
                     gap_panes.push(chunk.pane_id.clone());
                 }
@@ -1563,6 +1564,14 @@ impl TmateApp {
                         // Never feed bytes that do not continue our stream into VT state; read
                         // authoritatively from `buf.next_offset` instead (missing bytes, or a
                         // fresh snapshot when the runner was replaced).
+                        self.dirty_output_panes.insert(chunk.pane_id.clone());
+                        gap_panes.push(chunk.pane_id.clone());
+                        continue;
+                    }
+                    LiveChunkAction::RestartFromZero => {
+                        // The stream restarted behind our end with no bytes to rebuild from:
+                        // keep the cached screen until the authoritative read from 0 replaces it.
+                        self.catchup.restart_from_zero(&chunk.pane_id);
                         self.dirty_output_panes.insert(chunk.pane_id.clone());
                         gap_panes.push(chunk.pane_id.clone());
                         continue;

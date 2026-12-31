@@ -1690,18 +1690,96 @@ mod fu68_pane_causal_tests {
         }
     }
 
+    /// The file's leading inner attributes (`#![...]`), whitespace removed, skipping comments and
+    /// reading strings (plain and raw) as opaque so their text never ends or forms an attribute.
+    fn header_inner_attributes(src: &str) -> Vec<String> {
+        let b = src.as_bytes();
+        let mut i = 0;
+        let mut attrs = Vec::new();
+        loop {
+            while i < b.len() && b[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if b[i..].starts_with(b"//") {
+                i += b[i..]
+                    .iter()
+                    .position(|&c| c == b'\n')
+                    .unwrap_or(b.len() - i);
+            } else if b[i..].starts_with(b"/*") {
+                let mut depth = 0;
+                while i < b.len() {
+                    if b[i..].starts_with(b"/*") {
+                        depth += 1;
+                        i += 2;
+                    } else if b[i..].starts_with(b"*/") {
+                        depth -= 1;
+                        i += 2;
+                        if depth == 0 {
+                            break;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+            } else if b[i..].starts_with(b"#![") {
+                let start = i;
+                let mut depth = 0;
+                while i < b.len() {
+                    match b[i] {
+                        b'[' => depth += 1,
+                        b']' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                i += 1;
+                                break;
+                            }
+                        }
+                        b'"' => {
+                            i += 1;
+                            while i < b.len() && b[i] != b'"' {
+                                i += if b[i] == b'\\' { 2 } else { 1 };
+                            }
+                        }
+                        b'r' if !b[i - 1].is_ascii_alphanumeric()
+                            && b[i - 1] != b'_'
+                            && b[i + 1..]
+                                .iter()
+                                .find(|&&c| c != b'#')
+                                .is_some_and(|&c| c == b'"') =>
+                        {
+                            let hashes = b[i + 1..].iter().take_while(|&&c| c == b'#').count();
+                            let close: Vec<u8> = std::iter::once(b'"')
+                                .chain(std::iter::repeat_n(b'#', hashes))
+                                .collect();
+                            i += 2 + hashes;
+                            i += b[i..]
+                                .windows(close.len())
+                                .position(|w| w == close.as_slice())
+                                .map_or(b.len() - i, |p| p + close.len() - 1);
+                        }
+                        _ => {}
+                    }
+                    i += 1;
+                }
+                i = i.min(b.len());
+                let text = String::from_utf8_lossy(&b[start..i]);
+                attrs.push(text.split_whitespace().collect());
+            } else {
+                return attrs;
+            }
+        }
+    }
+
     /// Strip every `#[cfg(test)]`-annotated item (whether a `mod tests { ... }` block,
     /// single `fn` helper, or `mod tests;` declaration) while preserving all surrounding
     /// production code and 1-based line numbers.
     fn strip_cfg_test_items(src: &str) -> Vec<(usize, &str)> {
         // Whole-file test modules contain no production code. Only a real inner attribute in
-        // the file header counts (before any item), never the same text later in a raw string,
-        // block comment or inline module.
-        if src
-            .lines()
-            .map(str::trim)
-            .take_while(|l| l.is_empty() || l.starts_with("//") || l.starts_with("#!["))
-            .any(|l| l == "#![cfg(test)]")
+        // the file header counts (before any item), never the same text inside another
+        // attribute's string, a comment, or later in the file.
+        if header_inner_attributes(src)
+            .iter()
+            .any(|a| a == "#![cfg(test)]")
         {
             return Vec::new();
         }
@@ -1777,6 +1855,17 @@ mod fu68_pane_causal_tests {
         let whole = "//! Tests.\n\n#![cfg(test)]\n\nuse super::*;\nfn t() { x.upsert_pane(); }\n";
         assert!(strip_cfg_test_items(whole).is_empty());
         let later = "fn prod() { x.upsert_pane(); }\nconst S: &str = r\"\n#![cfg(test)]\n\";\n";
+        // A multi-line raw doc attribute whose text contains the same line is not the attribute.
+        let doc = "#![doc = r#\"\n#![cfg(test)]\n\"#]\nfn prod() { x.upsert_pane(); }\n";
+        assert!(
+            strip_cfg_test_items(doc)
+                .iter()
+                .any(|(_, l)| l.contains(".upsert_pane(")),
+            "attribute text inside a raw doc string must not hide the file"
+        );
+        let after_attrs =
+            "//! Tests.\n#![doc = \"a ] b\"]\n/* note */\n#![ cfg( test ) ]\nfn t() {}\n";
+        assert!(strip_cfg_test_items(after_attrs).is_empty());
         assert!(
             strip_cfg_test_items(later)
                 .iter()

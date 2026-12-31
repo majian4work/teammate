@@ -1,9 +1,9 @@
 //! Pure decisions for keeping a pane's terminal buffer converged with its runner.
 //!
 //! Live pushes are applied only while they continue the local byte stream; anything that does
-//! not (a gap, an end offset behind ours from a replaced runner, an end-offset announcement)
-//! asks for one authoritative `ReadTerminal` from our offset, which the runner answers with
-//! either the missing bytes or a fresh snapshot.
+//! not (a gap, an end-offset announcement) asks for one authoritative `ReadTerminal` from our
+//! offset, which the runner answers with either the missing bytes or a fresh snapshot. A stream
+//! whose end went behind ours restarted on another runner: it is read again from byte 0.
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -17,6 +17,10 @@ pub(crate) enum LiveChunkAction {
     Ignore,
     /// Cannot be applied in place: read authoritatively from the local offset.
     CatchUp,
+    /// An empty frame whose end is behind ours: the stream restarted (runner replaced, pump
+    /// reconnected to a new runner) but carries nothing to rebuild the screen from. Read from
+    /// byte 0 and replace the cached screen only with that authoritative reply.
+    RestartFromZero,
 }
 
 pub(crate) fn classify_live_chunk(local_offset: u64, chunk: &TerminalChunk) -> LiveChunkAction {
@@ -28,13 +32,9 @@ pub(crate) fn classify_live_chunk(local_offset: u64, chunk: &TerminalChunk) -> L
         && chunk.history_generation.is_none();
     if chunk.next_offset < local_offset {
         if announcement {
-            // An empty end-of-stream marker at 0 says nothing about our cached screen, so it is
-            // never treated as a restart; a non-zero one behind us means the runner was replaced.
-            return if chunk.next_offset == 0 {
-                LiveChunkAction::Ignore
-            } else {
-                LiveChunkAction::CatchUp
-            };
+            // Reading from our old end would append the new stream's tail to the old screen
+            // (or come back empty); the frame itself never wipes the screen.
+            return LiveChunkAction::RestartFromZero;
         }
         // A replacement runner's stream from byte 0 resets in place; any other chunk behind us
         // is either stale or from a replaced runner, which only an authoritative read can tell.
@@ -96,6 +96,9 @@ pub(crate) enum DeferredLive {
     Rerun,
     /// The stream may have restarted: the in-flight read was voided; read from 0 now.
     RestartFromZero,
+    /// A read from 0 is still owed but its bounded retries ran out: this frame shows the pane
+    /// is reachable again, so start a fresh bounded round from 0 now.
+    ResumeFromZero,
 }
 
 /// One scheduled retry of a failed catch-up read; superseded by any newer request or reset.
@@ -127,6 +130,8 @@ struct PaneCatchup {
     /// from 0 can tell a replacement runner from a late frame, so until one succeeds every read
     /// starts at 0 and live frames stay deferred.
     from_zero: bool,
+    /// The read from 0 ran out of retries; the next frame or show starts a new round.
+    exhausted: bool,
     failures: u32,
     retry_seq: Option<u64>,
 }
@@ -175,10 +180,10 @@ impl CatchupTracker {
             .is_some_and(|p| p.in_flight || p.from_zero)
     }
 
-    /// Classify a live frame deferred by `defers_live`. A frame restarting the stream from byte
-    /// 0 behind our end voids the in-flight read (issued at the old stream's offset, so its reply
-    /// could be appended to the wrong screen or come back empty at an equal offset) and asks for
-    /// a read from 0; the frame itself is never trusted to prove the restart.
+    /// Classify a live frame deferred by `defers_live`. A frame restarting the stream behind our
+    /// end (bytes from 0, or an empty end announcement) voids the in-flight read (issued at the
+    /// old stream's offset, so its reply could be appended to the wrong screen or come back empty
+    /// at an equal offset) and asks for a read from 0; the frame itself never proves the restart.
     pub(crate) fn defer_live(
         &mut self,
         pane_id: &str,
@@ -186,30 +191,43 @@ impl CatchupTracker {
         chunk: &TerminalChunk,
     ) -> DeferredLive {
         let action = classify_live_chunk(local_offset, chunk);
-        if action == LiveChunkAction::Apply && chunk.next_offset < local_offset {
-            let generation = self.next_id();
-            self.panes.insert(
-                pane_id.to_string(),
-                PaneCatchup {
-                    generation,
-                    from_zero: true,
-                    ..PaneCatchup::default()
-                },
-            );
+        if action == LiveChunkAction::RestartFromZero
+            || (action == LiveChunkAction::Apply && chunk.next_offset < local_offset)
+        {
+            self.restart_from_zero(pane_id);
             return DeferredLive::RestartFromZero;
         }
-        if action == LiveChunkAction::Ignore && !chunk.exited {
+        let Some(p) = self.panes.get_mut(pane_id) else {
             return DeferredLive::Ignore;
-        }
-        if let Some(p) = self.panes.get_mut(pane_id) {
-            if p.in_flight {
-                p.needs_rerun = true;
-            } else {
-                // Awaiting the read from 0, which will cover this frame.
+        };
+        if p.in_flight {
+            if action == LiveChunkAction::Ignore && !chunk.exited {
                 return DeferredLive::Ignore;
             }
+            p.needs_rerun = true;
+            return DeferredLive::Rerun;
         }
-        DeferredLive::Rerun
+        if p.from_zero && p.exhausted {
+            // The owed read from 0 gave up. Any frame, even one with nothing new, shows the pane
+            // is reachable again and restarts it.
+            return DeferredLive::ResumeFromZero;
+        }
+        // The read from 0 is about to start or has a retry timer pending; it covers this frame.
+        DeferredLive::Ignore
+    }
+
+    /// The stream restarted behind our end: void the old generation's reads and timers and
+    /// read from 0 until a read succeeds.
+    pub(crate) fn restart_from_zero(&mut self, pane_id: &str) {
+        let generation = self.next_id();
+        self.panes.insert(
+            pane_id.to_string(),
+            PaneCatchup {
+                generation,
+                from_zero: true,
+                ..PaneCatchup::default()
+            },
+        );
     }
 
     /// Starts a read, or marks the in-flight one of this generation to run again afterwards.
@@ -221,6 +239,7 @@ impl CatchupTracker {
             return None;
         }
         p.in_flight = true;
+        p.exhausted = false;
         p.retry_seq = None;
         Some(CatchupTicket {
             pane_id: pane_id.to_string(),
@@ -248,6 +267,7 @@ impl CatchupTracker {
         p.failures = if rerun { 1 } else { p.failures + 1 };
         let Some(delay) = catchup_retry_delay(p.failures) else {
             p.failures = 0;
+            p.exhausted = p.from_zero;
             return CatchupReply::Failed { retry: None };
         };
         let generation = p.generation;
@@ -320,10 +340,13 @@ mod tests {
         assert_eq!(classify_live_chunk(100, &chunk(180, b"")), CatchUp);
         // Nothing new.
         assert_eq!(classify_live_chunk(180, &chunk(180, b"")), Ignore);
-        // Runner replaced while hidden, new end behind ours: never dropped as a late frame.
-        assert_eq!(classify_live_chunk(180, &chunk(40, b"")), CatchUp);
-        // An empty announcement at 0 must not wipe the cached screen.
-        assert_eq!(classify_live_chunk(180, &chunk(0, b"")), Ignore);
+        // Runner replaced (or pump reconnected to a new runner), new end behind ours: never
+        // dropped as a late frame nor read from our stale end, but re-read from 0. The frame
+        // itself does not wipe the cached screen.
+        assert_eq!(classify_live_chunk(180, &chunk(40, b"")), RestartFromZero);
+        assert_eq!(classify_live_chunk(180, &chunk(0, b"")), RestartFromZero);
+        // Nothing cached yet: an empty stream says nothing new.
+        assert_eq!(classify_live_chunk(0, &chunk(0, b"")), Ignore);
     }
 
     #[test]
@@ -563,5 +586,102 @@ mod tests {
             DeferredLive::Rerun
         );
         assert_eq!(ok(&mut t, &r), CatchupReply::Apply { rerun: true });
+    }
+
+    /// Review probe: the owed read from 0 exhausted its retries (nothing in flight, no timer)
+    /// while the screen still shows the old stream. Output from the recovered runner, or its
+    /// end announcement, must start a new bounded read from 0 instead of being ignored forever.
+    #[test]
+    fn output_after_an_exhausted_read_from_zero_reads_from_zero_again() {
+        let mut t = CatchupTracker::default();
+        let buffer_end = 500;
+        assert_eq!(
+            t.defer_live("p", buffer_end, &chunk(10, b"0123456789")),
+            DeferredLive::RestartFromZero
+        );
+        let mut retries = 0;
+        loop {
+            let r = t.begin("p").unwrap();
+            assert!(r.replaces_buffer());
+            match t.finish(&r, false) {
+                CatchupReply::Failed {
+                    retry: Some((_, timer)),
+                } => {
+                    retries += 1;
+                    // While a retry timer is pending, frames wait for it.
+                    assert_eq!(
+                        t.defer_live("p", buffer_end, &chunk(buffer_end, b"")),
+                        DeferredLive::Ignore
+                    );
+                    assert!(t.retry_due(&timer));
+                }
+                CatchupReply::Failed { retry: None } => break,
+                other => panic!("{other:?}"),
+            }
+        }
+        assert_eq!(retries, 5);
+        assert!(t.defers_live("p"), "nothing may land on the old screen");
+        for frame in [
+            chunk(600, &[b'x'; 590]),
+            chunk(600, b""),
+            chunk(buffer_end, b""),
+        ] {
+            assert_eq!(
+                t.defer_live("p", buffer_end, &frame),
+                DeferredLive::ResumeFromZero,
+                "{frame:?}"
+            );
+        }
+        let again = t.begin("p").expect("a fresh round starts at once");
+        assert!(again.replaces_buffer());
+        assert_eq!(again.read_offset(buffer_end), 0);
+        assert_eq!(
+            t.finish(&again, false),
+            CatchupReply::Failed {
+                retry: Some((
+                    catchup_retry_delay(1).unwrap(),
+                    RetryTicket {
+                        pane_id: "p".into(),
+                        generation: again.generation,
+                        seq: t.panes["p"].retry_seq.unwrap(),
+                    }
+                ))
+            },
+            "the new round has a fresh bounded budget"
+        );
+    }
+
+    /// Review probe: a reconnected pump announces the new runner's end (10) behind ours (500)
+    /// while a read issued at 500 is in flight. That read must be voided and the next one must
+    /// read from 0 and replace the screen; an end of 0 counts the same.
+    #[test]
+    fn empty_announcement_behind_our_end_voids_the_read_and_rereads_from_zero() {
+        for end in [10, 0] {
+            let mut t = CatchupTracker::default();
+            let buffer_end = 500;
+            let old = t.begin("p").unwrap();
+            assert_eq!(old.read_offset(buffer_end), buffer_end);
+            assert_eq!(
+                t.defer_live("p", buffer_end, &chunk(end, b"")),
+                DeferredLive::RestartFromZero
+            );
+            assert_eq!(ok(&mut t, &old), CatchupReply::Stale);
+            let fresh = t.begin("p").unwrap();
+            assert_eq!(fresh.read_offset(buffer_end), 0);
+            assert!(fresh.replaces_buffer());
+            assert_eq!(ok(&mut t, &fresh), CatchupReply::Apply { rerun: false });
+            assert!(!t.defers_live("p"));
+        }
+        // Without a read in flight the same announcement also restarts from 0 (wired from
+        // `classify_live_chunk` in `apply_terminal_chunks`).
+        let mut t = CatchupTracker::default();
+        assert_eq!(
+            classify_live_chunk(500, &chunk(10, b"")),
+            LiveChunkAction::RestartFromZero
+        );
+        t.restart_from_zero("p");
+        let fresh = t.begin("p").unwrap();
+        assert_eq!(fresh.read_offset(500), 0);
+        assert!(fresh.replaces_buffer());
     }
 }
