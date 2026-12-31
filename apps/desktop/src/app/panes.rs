@@ -548,6 +548,9 @@ impl TmateApp {
         }
         self.terminal_buffers.remove(&sid);
         self.catchup.remove(&sid);
+        if self.term_search_pane_id.as_deref() == Some(sid.as_str()) {
+            self.reset_terminal_search();
+        }
 
         // Clear client-local zoom if the zoomed pane was closed or <= 1 live pane remains in the tab.
         if self.zoomed_pane_id.as_deref() == Some(sid.as_str()) {
@@ -1915,6 +1918,13 @@ impl TmateApp {
 
     fn finish_select_pane(&mut self, sid: String, group_changed: bool, cx: &mut Context<Self>) {
         self.clear_all_scrollbar_hovers(None, true, cx);
+        if self
+            .term_search_pane_id
+            .as_ref()
+            .is_some_and(|bound| *bound != sid)
+        {
+            self.reset_terminal_search();
+        }
         self.mark_pane_read(&sid);
         if group_changed {
             self.current_files_dir.clear();
@@ -2564,8 +2574,31 @@ impl TmateApp {
         }
     }
 
+    /// Pure rule for which pane shows the terminal search bar: the bound pane, and only while it
+    /// is still the active terminal pane. At most one pane in a split Tab can ever match.
+    pub(crate) fn terminal_search_target<'a>(
+        bound: Option<&'a str>,
+        active: Option<&str>,
+    ) -> Option<&'a str> {
+        bound.filter(|b| active == Some(*b))
+    }
+
+    pub(crate) fn terminal_search_pane(&self) -> Option<&str> {
+        Self::terminal_search_target(
+            self.term_search_pane_id.as_deref(),
+            self.active_terminal_pane_id().as_deref(),
+        )
+    }
+
     pub(crate) fn open_terminal_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.term_search_open = true;
+        let Some(sid) = self.active_terminal_pane_id() else {
+            return;
+        };
+        if self.term_search_pane_id.as_deref() != Some(sid.as_str()) {
+            self.term_search_matches.clear();
+            self.term_search_active_idx = 0;
+        }
+        self.term_search_pane_id = Some(sid);
         self.term_search_input
             .update(cx, |state, cx| state.focus(window, cx));
         self.refresh_terminal_search(cx);
@@ -2573,11 +2606,16 @@ impl TmateApp {
     }
 
     pub(crate) fn close_terminal_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.term_search_open = false;
-        self.term_search_matches.clear();
-        self.term_search_active_idx = 0;
+        self.reset_terminal_search();
         window.focus(&self.term_focus_handle, cx);
         cx.notify();
+    }
+
+    /// Drop the search binding and its matches (focus is left untouched).
+    pub(crate) fn reset_terminal_search(&mut self) {
+        self.term_search_pane_id = None;
+        self.term_search_matches.clear();
+        self.term_search_active_idx = 0;
     }
 
     pub(crate) fn refresh_terminal_search(&mut self, cx: &mut Context<Self>) {
@@ -2622,8 +2660,7 @@ impl TmateApp {
                     .await;
 
                 let _ = weak.update(cx, |this, cx| {
-                    if !this.term_search_open
-                        || this.active_terminal_pane_id().as_deref() != Some(sid.as_str())
+                    if this.terminal_search_pane() != Some(sid.as_str())
                         || this.term_search_input.read(cx).value().as_str() != query
                     {
                         return;

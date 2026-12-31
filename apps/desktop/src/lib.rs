@@ -1245,7 +1245,8 @@ pub struct TmateApp {
     pub(crate) terminal_font_size_input: Entity<InputState>,
     pub(crate) terminal_scrollback_lines: u32,
     pub(crate) terminal_scrollback_lines_input: Entity<InputState>,
-    pub(crate) term_search_open: bool,
+    /// Pane the terminal search bar is bound to; it is shown only while this pane is active.
+    pub(crate) term_search_pane_id: Option<String>,
     pub(crate) term_search_input: Entity<InputState>,
     pub(crate) term_search_matches: Vec<SearchMatch>,
     pub(crate) term_search_active_idx: usize,
@@ -1961,7 +1962,7 @@ impl TmateApp {
                     .update(cx, |this, cx| {
                         if this.active_view == ActiveView::Sessions
                             && this.active_modal.is_none()
-                            && !this.term_search_open
+                            && this.terminal_search_pane().is_none()
                             && this.term_focus_handle.is_focused(window)
                             && let Some(sid) = this.selected_pane_id.clone()
                         {
@@ -2073,7 +2074,7 @@ impl TmateApp {
                             this.close_active_modal(cx);
                         }
                         true
-                    } else if this.term_search_open {
+                    } else if this.terminal_search_pane().is_some() {
                         this.close_terminal_search(window, cx);
                         true
                     } else {
@@ -2135,7 +2136,7 @@ impl TmateApp {
             terminal_font_size_input,
             terminal_scrollback_lines,
             terminal_scrollback_lines_input,
-            term_search_open: false,
+            term_search_pane_id: None,
             term_search_input,
             term_search_matches: Vec::new(),
             term_search_active_idx: 0,

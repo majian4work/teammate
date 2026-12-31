@@ -22,12 +22,14 @@ impl TmateApp {
         let text_sid = sid.to_string();
         let drop_sid = sid.to_string();
 
-        let search_matches = if self.term_search_open {
+        // Search state belongs to exactly one pane; other split panes get no bar or highlights.
+        let search_here = self.terminal_search_pane() == Some(sid);
+        let search_matches = if search_here {
             self.term_search_matches.clone()
         } else {
             Vec::new()
         };
-        let active_search_match = if self.term_search_open && !self.term_search_matches.is_empty() {
+        let active_search_match = if search_here && !self.term_search_matches.is_empty() {
             Some(self.term_search_active_idx)
         } else {
             None
@@ -189,7 +191,7 @@ impl TmateApp {
 
             container = container.child(overlay);
         }
-        if self.term_search_open {
+        if search_here {
             let total = self.term_search_matches.len();
             let count_label = if total == 0 {
                 let q = self.term_search_input.read(cx).value();
@@ -232,7 +234,7 @@ impl TmateApp {
                         )
                     })
                     .child(
-                        Button::new("term-search-prev")
+                        Button::new(SharedString::from(format!("term-search-prev-{sid}")))
                             .ghost()
                             .xsmall()
                             .icon(IconName::ChevronUp)
@@ -242,7 +244,7 @@ impl TmateApp {
                             })),
                     )
                     .child(
-                        Button::new("term-search-next")
+                        Button::new(SharedString::from(format!("term-search-next-{sid}")))
                             .ghost()
                             .xsmall()
                             .icon(IconName::ChevronDown)
@@ -252,7 +254,7 @@ impl TmateApp {
                             })),
                     )
                     .child(
-                        Button::new("term-search-close")
+                        Button::new(SharedString::from(format!("term-search-close-{sid}")))
                             .ghost()
                             .xsmall()
                             .icon(IconName::Close)
@@ -2063,5 +2065,50 @@ mod tests {
         assert!(
             src.contains("self.render_pane_terminal(pane_id, !has_multiple || is_focused, cx)")
         );
+    }
+
+    /// Regression guard: in a split Tab, `Ctrl+Shift+F` used to render the search bar (sharing one
+    /// input entity and fixed element IDs) in every pane — duplicate IDs panic in debug builds.
+    #[test]
+    fn split_terminal_search_bar_renders_in_exactly_one_pane() {
+        use crate::TmateApp;
+        let split = ["pane-a", "pane-b", "pane-c"];
+        let shown = |bound: Option<&str>, active: Option<&str>| -> Vec<&str> {
+            split
+                .iter()
+                .copied()
+                .filter(|sid| TmateApp::terminal_search_target(bound, active) == Some(*sid))
+                .collect()
+        };
+        // Opened on the focused pane: exactly one bar, on that pane.
+        assert_eq!(shown(Some("pane-b"), Some("pane-b")), vec!["pane-b"]);
+        // Focus moved to another split pane: no stale bar anywhere.
+        assert!(shown(Some("pane-b"), Some("pane-a")).is_empty());
+        // Bound pane closed, another pane now active: nothing shown.
+        assert!(shown(Some("pane-gone"), Some("pane-a")).is_empty());
+        // Closed / never opened.
+        assert!(shown(None, Some("pane-a")).is_empty());
+        assert!(shown(None, None).is_empty());
+
+        let src = include_str!("workspaces.rs");
+        let prod = &src[..src.find("#[cfg(test)]").unwrap()];
+        assert!(prod.contains("let search_here = self.terminal_search_pane() == Some(sid);"));
+        assert!(prod.contains("if search_here {"));
+        for id in ["prev", "next", "close"] {
+            assert!(prod.contains(&format!("format!(\"term-search-{id}-{{sid}}\")")));
+            assert!(!prod.contains(&format!("Button::new(\"term-search-{id}\")")));
+        }
+    }
+
+    /// Switching split focus or closing the bound pane must drop the search binding and matches.
+    #[test]
+    fn terminal_search_binding_is_cleared_on_focus_switch_and_pane_close() {
+        let src = include_str!("../app/panes.rs");
+        let select = &src[src.find("fn finish_select_pane(").unwrap()..];
+        let select = &select[..select.find("\n    }\n").unwrap()];
+        assert!(select.contains("self.reset_terminal_search();"));
+        let close = &src[src.find("fn close_terminal_tab(").unwrap()..];
+        let close = &close[..close.find("// Clear client-local zoom").unwrap()];
+        assert!(close.contains("self.reset_terminal_search();"));
     }
 }
