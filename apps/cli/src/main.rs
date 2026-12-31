@@ -673,10 +673,18 @@ async fn run_logs_command(
     Ok(())
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
+    // Parse before entering the async body, and keep that body's large state machine on the
+    // heap: in debug builds clap's derived builders and the async poll frame each take hundreds
+    // of KiB, and stacked together they overflow the 1 MiB Windows main-thread stack.
     let cli = Cli::parse();
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(Box::pin(run(cli)))
+}
 
+async fn run(cli: Cli) -> anyhow::Result<()> {
     let client = build_client(&cli);
 
     match cli.cmd {
