@@ -842,11 +842,17 @@ impl TmateApp {
                     title,
                     meta: short_dir,
                     right_label,
-                    search_text: format!(
-                        "{ws_name} {tab_title} {srv_label} {} {addr} {short_addr} {live_cwd} {}",
-                        sess.server_id,
-                        detected_agent.as_deref().unwrap_or("")
+                    search_text: crate::views::workspaces::quick_switcher_pane_search_text(
+                        &ws_name,
+                        &tab_title,
+                        &srv_label,
+                        &sess.server_id,
+                        &addr,
+                        &short_addr,
+                        &live_cwd,
+                        detected_agent.as_deref(),
                     ),
+                    exact_keys: vec![addr, short_addr],
                     action: QuickSwitcherAction::SelectSession(sess.id.clone()),
                 });
             }
@@ -1053,6 +1059,7 @@ impl TmateApp {
                     meta: String::new(),
                     right_label: shortcut,
                     search_text: format!("{label} {keywords}"),
+                    exact_keys: Vec::new(),
                     action,
                 },
             )

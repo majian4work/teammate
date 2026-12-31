@@ -2078,6 +2078,24 @@ pub(crate) fn quick_switcher_pane_full_addr(
     .to_string()
 }
 
+/// Fuzzy-searchable text of a Quick Switcher pane row.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn quick_switcher_pane_search_text(
+    ws_name: &str,
+    tab_title: &str,
+    srv_label: &str,
+    server_id: &str,
+    addr: &str,
+    short_addr: &str,
+    live_cwd: &str,
+    agent: Option<&str>,
+) -> String {
+    format!(
+        "{ws_name} {tab_title} {srv_label} {server_id} {addr} {short_addr} {live_cwd} {}",
+        agent.unwrap_or("")
+    )
+}
+
 /// Sidebar Workspace rows under one Server, keyed by `workspace_id`.
 ///
 /// Rows are ordered by the owner-assigned `wN` (held for the Workspace's lifetime), then by the
@@ -2325,7 +2343,8 @@ mod tests {
                 title: String::new(),
                 meta: String::new(),
                 right_label: String::new(),
-                search_text: addr,
+                search_text: addr.clone(),
+                exact_keys: vec![addr],
                 action: QuickSwitcherAction::SelectSession(p.id.clone()),
             }
         };
@@ -2346,6 +2365,83 @@ mod tests {
             "crate::views::workspaces::quick_switcher_pane_full_addr(sess, ws_num(sess));"
         ));
         assert!(!app.contains("let addr = sess.addr().to_string();"));
+    }
+
+    /// An exact full (or short) address beats a closer-looking fuzzy subsequence: with the real
+    /// `worker/w9/t1/p1` next to `worker/w19/t1/p1` (pane mirror stuck at 8), `Enter` on the exact
+    /// address must land on `w9`. Uses the production row text.
+    #[test]
+    fn quick_switcher_exact_address_outranks_fuzzy_subsequence() {
+        use super::{
+            quick_switcher_pane_full_addr, quick_switcher_pane_search_text, resolve_workspace_num,
+            workspace_num_label,
+        };
+        use crate::{QuickSwitcherAction, QuickSwitcherItem, QuickSwitcherKind};
+        let mut w19 = pane("pane-w19", "ws-19", 8, 100);
+        let mut w9 = pane("pane-w9", "ws-9", 9, 200);
+        for p in [&mut w19, &mut w9] {
+            p.server_id = "worker".into();
+            p.tab_num = 1;
+            p.pane_num = 1;
+        }
+        let owner = [("ws-19", 19u32), ("ws-9", 9)];
+        let owner_num = |gid: &str| {
+            owner
+                .iter()
+                .find(|(id, _)| *id == gid)
+                .map_or(0, |(_, n)| *n)
+        };
+        let item = |p: &PaneRecord| {
+            let num = resolve_workspace_num(owner_num(&p.workspace_id), [p.workspace_num]);
+            let addr = quick_switcher_pane_full_addr(p, num);
+            let (title, short_addr) = crate::format_quick_switcher_pane_labels(
+                "teammate",
+                None,
+                "",
+                &workspace_num_label(num),
+                &p.tab_label(),
+            );
+            QuickSwitcherItem {
+                id: p.id.clone(),
+                kind: QuickSwitcherKind::Pane,
+                group_label: "worker".into(),
+                is_active: false,
+                agent_name: None,
+                title,
+                meta: "~/code/teammate".into(),
+                right_label: short_addr.clone(),
+                search_text: quick_switcher_pane_search_text(
+                    "teammate",
+                    "",
+                    "worker",
+                    &p.server_id,
+                    &addr,
+                    &short_addr,
+                    "/home/me/code/teammate",
+                    None,
+                ),
+                exact_keys: vec![addr, short_addr],
+                action: QuickSwitcherAction::SelectSession(p.id.clone()),
+            }
+        };
+        // The fuzzy score alone prefers the wrong pane, which is what the exact tier fixes.
+        let fuzzy =
+            |p: &PaneRecord| crate::fuzzy_match_score("worker/w9/t1/p1", &item(p).search_text);
+        assert!(fuzzy(&w19) > fuzzy(&w9));
+
+        let top = |q: &str| {
+            crate::rank_quick_switcher_items(q, vec![item(&w19), item(&w9)])
+                .first()
+                .map(|i| i.id.clone())
+        };
+        assert_eq!(top("worker/w9/t1/p1").as_deref(), Some("pane-w9"));
+        assert_eq!(top("WORKER/W9/T1/P1").as_deref(), Some("pane-w9"));
+        assert_eq!(top("w9/t1").as_deref(), Some("pane-w9"));
+        assert_eq!(top("worker/w19/t1/p1").as_deref(), Some("pane-w19"));
+
+        let app = include_str!("../app/workspaces.rs");
+        assert!(app.contains("crate::views::workspaces::quick_switcher_pane_search_text("));
+        assert!(app.contains("exact_keys: vec![addr, short_addr],"));
     }
 
     #[test]

@@ -180,6 +180,9 @@ pub(crate) struct QuickSwitcherItem {
     pub(crate) meta: String,
     pub(crate) right_label: String,
     pub(crate) search_text: String,
+    /// Structured addresses (e.g. `server/wN/tY/pZ`, `wN/tY`) that an exact, case-insensitive
+    /// query hit ranks above every fuzzy match.
+    pub(crate) exact_keys: Vec<String>,
     pub(crate) action: QuickSwitcherAction,
 }
 
@@ -224,16 +227,23 @@ pub(crate) fn rank_quick_switcher_items(
     if trimmed.is_empty() {
         return items;
     }
-    let mut scored: Vec<(i32, usize, QuickSwitcherItem)> = items
+    // `(exact address hit, fuzzy score)`: an exact address always outranks a closer-looking
+    // subsequence (e.g. `worker/w9/t1/p1` vs `worker/w19/t1/p1`).
+    let mut scored: Vec<((bool, i32), usize, QuickSwitcherItem)> = items
         .into_iter()
         .enumerate()
         .filter_map(|(idx, item)| {
+            let exact = item
+                .exact_keys
+                .iter()
+                .any(|k| k.eq_ignore_ascii_case(trimmed));
             let best = fuzzy_match_score(trimmed, &item.title)
                 .map(|s| s + 20)
                 .into_iter()
                 .chain(fuzzy_match_score(trimmed, &item.search_text))
-                .max()?;
-            Some((best, idx, item))
+                .max();
+            let best = if exact { best.unwrap_or(0) } else { best? };
+            Some(((exact, best), idx, item))
         })
         .collect();
     scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
@@ -3255,6 +3265,7 @@ mod tests {
                 meta: "~/code/teammate".into(),
                 right_label: "w1".into(),
                 search_text: "teammate bash bmg-dev node-abc123 bmg-dev/w1/t1/p1".into(),
+                exact_keys: Vec::new(),
                 action: super::QuickSwitcherAction::SelectSession("s1".into()),
             },
             super::QuickSwitcherItem {
@@ -3267,6 +3278,7 @@ mod tests {
                 meta: String::new(),
                 right_label: "Ctrl+Shift+T".into(),
                 search_text: "New Terminal Tab new tab terminal shell".into(),
+                exact_keys: Vec::new(),
                 action: super::QuickSwitcherAction::NewTerminalTab,
             },
         ];
@@ -3295,6 +3307,7 @@ mod tests {
             meta: String::new(),
             right_label: String::new(),
             search_text: id.into(),
+            exact_keys: Vec::new(),
             action: super::QuickSwitcherAction::NewTerminalTab,
         };
         let items = vec![
