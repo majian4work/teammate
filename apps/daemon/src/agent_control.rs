@@ -273,13 +273,7 @@ impl AgentControlRuntime {
 
         for sess in local_panes {
             let counters = diag.per_pane.get(&sess.id);
-            let is_active = matches!(
-                sess.status,
-                PaneStatus::Running
-                    | PaneStatus::Idle
-                    | PaneStatus::Starting
-                    | PaneStatus::NeedsApproval
-            );
+            let is_active = sess.status.is_live();
             let hook_count = counters.map(|c| c.hook_count).unwrap_or(0);
             let mcp_call_count = counters.map(|c| c.mcp_call_count).unwrap_or(0);
             if !is_active && hook_count == 0 && mcp_call_count == 0 {
@@ -1897,10 +1891,7 @@ fn resolve_pane_target(engine: &TmatedEngine, target: &str) -> Option<PaneRecord
             true
         })
         .collect();
-    if let Some(live) = matches
-        .iter()
-        .find(|s| matches!(s.status, PaneStatus::Running | PaneStatus::Starting))
-    {
+    if let Some(live) = matches.iter().find(|s| s.status.is_live()) {
         return Some(live.clone());
     }
     matches.into_iter().next()

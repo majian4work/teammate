@@ -18,7 +18,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::*;
 use tmate_domain::{
-    Dispatch, DispatchStatus, PaneRecord, PaneStatus, Team, TeamKind, TeamMember, TeamMessage,
+    Dispatch, DispatchStatus, PaneRecord, Team, TeamKind, TeamMember, TeamMessage,
     TeamMessageAuthor, new_id,
 };
 use tmate_i18n::{TextKey, t};
@@ -223,7 +223,7 @@ impl TmateApp {
             .sessions
             .iter()
             .filter(|s| {
-                matches!(s.status, PaneStatus::Running | PaneStatus::Starting)
+                s.status.is_live()
                     && self.pane_matches_team_kind(s, team_kind)
                     && if let Some(sid) = member.pane_id.as_deref().filter(|x| !x.is_empty()) {
                         s.id == sid
@@ -1293,7 +1293,7 @@ impl TmateApp {
             .snapshot
             .sessions
             .iter()
-            .filter(|s| matches!(s.status, PaneStatus::Running | PaneStatus::Starting))
+            .filter(|s| s.status.is_live())
             .collect();
         let mut used_aliases: std::collections::BTreeSet<String> =
             std::collections::BTreeSet::new();
@@ -1775,7 +1775,7 @@ impl TmateApp {
             .snapshot
             .sessions
             .iter()
-            .filter(|s| matches!(s.status, PaneStatus::Running | PaneStatus::Starting))
+            .filter(|s| s.status.is_live())
             .filter(|s| {
                 let ws_key = s.workspace_key();
                 !team.is_some_and(|tm| {

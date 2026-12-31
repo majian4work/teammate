@@ -287,13 +287,7 @@ impl TmateApp {
             .sessions
             .iter()
             .filter(|s| !Self::is_self_evolve_pane(s) && s.workspace_key() == group_id)
-            .map(|s| {
-                (
-                    s.id.clone(),
-                    s.server_id.clone(),
-                    matches!(s.status, PaneStatus::Running | PaneStatus::Starting),
-                )
-            })
+            .map(|s| (s.id.clone(), s.server_id.clone(), s.status.is_live()))
             .collect();
 
         let closed_server_id = group_tabs.first().map(|(_, srv, _)| srv.clone());
@@ -433,7 +427,7 @@ impl TmateApp {
             .sessions
             .iter()
             .find(|s| s.id == sid)
-            .map(|s| matches!(s.status, PaneStatus::Running | PaneStatus::Starting))
+            .map(|s| s.status.is_live())
             .unwrap_or(false);
 
         // Optimistically mark completed so the tab disappears immediately without UI stall.
@@ -453,7 +447,7 @@ impl TmateApp {
                 .filter(|s| {
                     s.workspace_id == *ws_id
                         && s.tab_num == tab_num
-                        && matches!(s.status, PaneStatus::Running | PaneStatus::Starting)
+                        && s.status.is_live()
                         && !Self::is_self_evolve_pane(s)
                 })
                 .count();
@@ -541,7 +535,7 @@ impl TmateApp {
             .filter(|s| {
                 s.workspace_id == ws_id
                     && s.tab_num == tab_num
-                    && matches!(s.status, PaneStatus::Running | PaneStatus::Starting)
+                    && s.status.is_live()
                     && !Self::is_self_evolve_pane(s)
             })
             .collect();
@@ -566,7 +560,7 @@ impl TmateApp {
                 s.workspace_id == workspace_id
                     && s.tab_num == tab_num
                     && s.id != new_pane_id
-                    && matches!(s.status, PaneStatus::Running | PaneStatus::Starting)
+                    && s.status.is_live()
                     && !Self::is_self_evolve_pane(s)
             })
             .collect();

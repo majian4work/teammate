@@ -679,7 +679,7 @@ impl TmatedEngine {
         // open directory handles before `git worktree remove --force`.
         let mut stopped_any = false;
         for pane in &panes_in_ws {
-            if pane.status == tmate_domain::PaneStatus::Running {
+            if pane.status.is_live() {
                 let _ = self.handle_stop_pane(pane.id.clone(), false).await;
                 stopped_any = true;
             }

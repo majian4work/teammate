@@ -256,15 +256,7 @@ impl TmatedEngine {
             .into_iter()
             .filter(|s| !self.is_pane_isolated_in(&isolated, s))
             .collect();
-        let active_panes = sessions
-            .iter()
-            .filter(|s| {
-                matches!(
-                    s.status,
-                    PaneStatus::Running | PaneStatus::Starting | PaneStatus::NeedsApproval
-                )
-            })
-            .count();
+        let active_panes = sessions.iter().filter(|s| s.status.is_live()).count();
         let pending_approvals = self
             .store
             .list_approvals()
@@ -654,10 +646,10 @@ impl TmatedEngine {
         {
             let mut stopped = 0usize;
             if let Ok(sessions) = self.store.list_panes() {
-                for sess in sessions.into_iter().filter(|s| {
-                    s.server_id == server_id
-                        && matches!(s.status, PaneStatus::Running | PaneStatus::Starting)
-                }) {
+                for sess in sessions
+                    .into_iter()
+                    .filter(|s| s.server_id == server_id && s.status.is_live())
+                {
                     if let Ok(ClientResponse::Pane(_) | ClientResponse::Ok { .. }) =
                         tokio::time::timeout(
                             std::time::Duration::from_secs(3),

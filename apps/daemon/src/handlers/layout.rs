@@ -1,7 +1,5 @@
 use chrono::Utc;
-use tmate_domain::{
-    LayoutNode, PaneStatus, RuntimeKind, SplitDirection, TabLayout, WorkspaceRecord,
-};
+use tmate_domain::{LayoutNode, RuntimeKind, SplitDirection, TabLayout, WorkspaceRecord};
 use tmate_protocol::{ClientRequest, ClientResponse};
 
 use crate::{TmatedEngine, err_resp};
@@ -13,7 +11,7 @@ pub(crate) struct SplitPlacement {
 }
 
 impl TmatedEngine {
-    /// Collect live (`Running` / `Starting`) pane IDs in `(workspace_id, tab_num)`,
+    /// Collect live (`PaneStatus::is_live`) pane IDs in `(workspace_id, tab_num)`,
     /// deterministically ordered by `(pane_num, id)`.
     pub(crate) fn live_pane_ids_in_tab(&self, workspace_id: &str, tab_num: u32) -> Vec<String> {
         let mut panes: Vec<_> = self
@@ -22,9 +20,7 @@ impl TmatedEngine {
             .unwrap_or_default()
             .into_iter()
             .filter(|p| {
-                p.workspace_id == workspace_id
-                    && p.tab_num == tab_num
-                    && matches!(p.status, PaneStatus::Running | PaneStatus::Starting)
+                p.workspace_id == workspace_id && p.tab_num == tab_num && p.status.is_live()
             })
             .collect();
         panes.sort_by(|a, b| a.pane_num.cmp(&b.pane_num).then_with(|| a.id.cmp(&b.id)));
@@ -342,7 +338,7 @@ impl TmatedEngine {
 mod tests {
     use super::*;
     use crate::DaemonConfig;
-    use tmate_domain::{PaneRecord, WorkspaceOwnership};
+    use tmate_domain::{PaneRecord, PaneStatus, WorkspaceOwnership};
 
     async fn test_engine() -> (tempfile::TempDir, std::sync::Arc<TmatedEngine>) {
         let dir = tempfile::tempdir().expect("tempdir");

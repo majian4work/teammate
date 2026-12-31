@@ -725,7 +725,7 @@ impl TmatedEngine {
         };
         let has_subscribers = self.active_l1_subscribers.load(Ordering::SeqCst) > 0;
         for pane in panes {
-            if !matches!(pane.status, PaneStatus::Running | PaneStatus::Starting) {
+            if !pane.status.is_live() {
                 continue;
             }
             let is_local =
@@ -801,7 +801,7 @@ impl TmatedEngine {
                 let Ok(Some(sess)) = engine.store.get_pane(&pane_id) else {
                     break;
                 };
-                if !matches!(sess.status, PaneStatus::Running | PaneStatus::Starting) {
+                if !sess.status.is_live() {
                     break;
                 }
                 let is_remote = engine.peer_mesh_addr(&sess.server_id).is_some();
@@ -885,7 +885,7 @@ impl TmatedEngine {
                         consecutive_unreachable += 1;
                         if consecutive_unreachable >= 3 {
                             if let Ok(Some(cur)) = engine.store.get_pane(&pane_id)
-                                && matches!(cur.status, PaneStatus::Running | PaneStatus::Starting)
+                                && cur.status.is_live()
                             {
                                 if cur.runner_socket != observed_socket
                                     && let Some(new_ep) = cur.runner_socket.as_deref()
@@ -969,10 +969,7 @@ impl TmatedEngine {
                                             continue;
                                         }
                                         if let Ok(Some(after)) = engine.store.get_pane(&pane_id)
-                                            && matches!(
-                                                after.status,
-                                                PaneStatus::Running | PaneStatus::Starting
-                                            )
+                                            && after.status.is_live()
                                             && after.runner_socket != observed_socket
                                             && let Some(new_ep) = after.runner_socket.as_deref()
                                         {
@@ -1065,7 +1062,7 @@ impl TmatedEngine {
             sess.detected_agent = detected_agent;
             dirty = true;
         }
-        if exited && matches!(sess.status, PaneStatus::Running | PaneStatus::Starting) {
+        if exited && sess.status.is_live() {
             sess.status = if exit_code == Some(0) {
                 PaneStatus::Completed
             } else {
@@ -1661,7 +1658,7 @@ impl TmatedEngine {
             }
         }
 
-        // Automatically restore all orphaned local panes that were still Running/Starting
+        // Automatically restore all orphaned local panes that were still live (`PaneStatus::is_live`)
         // (i.e. NOT explicitly closed by the user or exited normally with `exit`) after an OS
         // reboot, power loss, or runner crash. Restores run concurrently so startup stays fast.
         if let Ok(sessions) = self.store.list_panes() {
@@ -1670,7 +1667,7 @@ impl TmatedEngine {
                 .into_iter()
                 .filter(|sess| {
                     self.is_local_server_id(&sess.server_id)
-                        && matches!(sess.status, PaneStatus::Running | PaneStatus::Starting)
+                        && sess.status.is_live()
                         && !live_pane_ids.contains(&sess.id)
                         && !self.is_pane_isolated_in(&isolated, sess)
                 })
@@ -1707,9 +1704,7 @@ impl TmatedEngine {
         let Ok(Some(current)) = self.store.get_pane(&sess.id) else {
             return;
         };
-        if !matches!(current.status, PaneStatus::Running | PaneStatus::Starting)
-            || &current.runner_socket != expected_socket
-        {
+        if !current.status.is_live() || &current.runner_socket != expected_socket {
             return;
         }
         *sess = current;
@@ -1771,9 +1766,7 @@ impl TmatedEngine {
         let Ok(Some(current)) = self.store.get_pane(&sess.id) else {
             return false;
         };
-        if !matches!(current.status, PaneStatus::Running | PaneStatus::Starting)
-            || current.runner_socket != expected_socket
-        {
+        if !current.status.is_live() || current.runner_socket != expected_socket {
             return false;
         }
         sess = current;
@@ -1948,8 +1941,7 @@ impl TmatedEngine {
                 .ok()
                 .flatten()
                 .is_some_and(|current| {
-                    matches!(current.status, PaneStatus::Running | PaneStatus::Starting)
-                        && current.runner_socket == expected_socket
+                    current.status.is_live() && current.runner_socket == expected_socket
                 });
         if !still_valid {
             let _ = send_runner_request(&spawned.runner_endpoint, &RunnerRequest::Terminate).await;

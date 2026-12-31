@@ -944,10 +944,7 @@ impl TmatedEngine {
         require_agent: bool,
         mode: DispatchMode,
     ) -> Result<(), (String, String)> {
-        if matches!(
-            pane.status,
-            PaneStatus::Completed | PaneStatus::Failed | PaneStatus::UnknownOffline
-        ) {
+        if !pane.status.is_live() {
             return Err((
                 "pane_not_running".into(),
                 format!(
@@ -1086,7 +1083,7 @@ impl TmatedEngine {
         for d in local_inflight {
             let pane_opt = self.store.get_pane(&d.resolved_pane_id).ok().flatten();
             let pane_live = pane_opt.as_ref().is_some_and(|p| {
-                matches!(p.status, PaneStatus::Running | PaneStatus::Starting)
+                p.status.is_live()
                     && (p.runner_socket.is_some()
                         || (d.mode == DispatchMode::Context && p.is_agent_pane()))
             });

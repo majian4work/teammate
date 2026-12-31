@@ -1452,7 +1452,7 @@ fn member_matches_pane(member: &TeamMember, s: &PaneRecord) -> bool {
 }
 
 fn is_live_pane(s: &PaneRecord) -> bool {
-    matches!(s.status, PaneStatus::Running | PaneStatus::Starting)
+    s.status.is_live()
 }
 
 fn team_live_panes<'a>(team: &Team, sessions: &'a [PaneRecord]) -> Vec<&'a PaneRecord> {

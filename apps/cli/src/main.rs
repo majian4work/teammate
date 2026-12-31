@@ -1978,10 +1978,8 @@ fn format_pane_display_addr(
     let is_split = all_panes
         .iter()
         .filter(|other| {
-            matches!(
-                other.status,
-                tmate_domain::PaneStatus::Running | tmate_domain::PaneStatus::Starting
-            ) && other.workspace_key() == s.workspace_key()
+            other.status.is_live()
+                && other.workspace_key() == s.workspace_key()
                 && other.tab_num == s.tab_num
         })
         .count()
@@ -2113,12 +2111,7 @@ fn resolve_target_from_list(
     let live_matches: Vec<_> = matches
         .iter()
         .copied()
-        .filter(|s| {
-            matches!(
-                s.status,
-                tmate_domain::PaneStatus::Running | tmate_domain::PaneStatus::Starting
-            )
-        })
+        .filter(|s| s.status.is_live())
         .collect();
     let effective = if !live_matches.is_empty() {
         live_matches

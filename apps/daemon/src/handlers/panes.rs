@@ -67,7 +67,7 @@ impl TmatedEngine {
                 // Probe all running local runners concurrently so N sessions finish in ~1 RTT.
                 let mut probe_set = tokio::task::JoinSet::new();
                 for (idx, sess) in sessions.iter().enumerate() {
-                    if sess.status == PaneStatus::Running
+                    if sess.status.is_live()
                         && self.is_local_server_id(&sess.server_id)
                         && let Some(sock) = sess.runner_socket.clone()
                     {
@@ -1100,7 +1100,7 @@ impl TmatedEngine {
         // `scrollback_paging`; older runners are silently skipped.
         if let Ok(panes) = self.store.list_panes() {
             for pane in panes {
-                if !matches!(pane.status, PaneStatus::Running | PaneStatus::Starting) {
+                if !pane.status.is_live() {
                     continue;
                 }
                 if self.peer_mesh_addr(&pane.server_id).is_some() {

@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use thiserror::Error;
 use tmate_domain::{
     ApprovalItem, ApprovalStatus, AuditEntry, BotRule, BotRun, CausalEvent, DynamicCredentialState,
-    HlcTimestamp, PaneRecord, PaneStatus, ServerRecord, VersionVector, WorkspaceRecord,
+    HlcTimestamp, PaneRecord, ServerRecord, VersionVector, WorkspaceRecord,
 };
 
 pub const STORAGE_EPOCH: i64 = 1;
@@ -1050,7 +1050,7 @@ impl Store {
             for row in rows {
                 if let Ok(sess) = serde_json::from_str::<PaneRecord>(&row?)
                     && sess.server_id == server_id
-                    && matches!(sess.status, PaneStatus::Running | PaneStatus::Starting)
+                    && sess.status.is_live()
                     && sess.workspace_num > 0
                 {
                     used.insert(sess.workspace_num);
@@ -1073,7 +1073,7 @@ impl Store {
         Ok(self.reserve_smallest_free(&format!("w:{server_id}"), &mut used))
     }
 
-    /// Allocate the smallest free 1-based tab number (`tY`) among live (`Running`/`Starting`)
+    /// Allocate the smallest free 1-based tab number (`tY`) among live (`PaneStatus::is_live`)
     /// sessions inside `workspace_id`.
     pub fn alloc_tab_num(&self, workspace_id: &str) -> Result<u32, StorageError> {
         let conn = self.conn.lock().expect("store mutex poisoned");
@@ -1084,7 +1084,7 @@ impl Store {
             for row in rows {
                 if let Ok(sess) = serde_json::from_str::<PaneRecord>(&row?)
                     && sess.workspace_id == workspace_id
-                    && matches!(sess.status, PaneStatus::Running | PaneStatus::Starting)
+                    && sess.status.is_live()
                     && sess.tab_num > 0
                 {
                     used.insert(sess.tab_num);
@@ -1094,7 +1094,7 @@ impl Store {
         Ok(self.reserve_smallest_free(&format!("t:{workspace_id}"), &mut used))
     }
 
-    /// Allocate the smallest free 1-based pane number (`pZ`) among live (`Running`/`Starting`)
+    /// Allocate the smallest free 1-based pane number (`pZ`) among live (`PaneStatus::is_live`)
     /// sessions inside `(workspace_id, tab_num)`.
     pub fn alloc_pane_num(&self, workspace_id: &str, tab_num: u32) -> Result<u32, StorageError> {
         let conn = self.conn.lock().expect("store mutex poisoned");
@@ -1106,7 +1106,7 @@ impl Store {
                 if let Ok(sess) = serde_json::from_str::<PaneRecord>(&row?)
                     && sess.workspace_id == workspace_id
                     && sess.tab_num == tab_num
-                    && matches!(sess.status, PaneStatus::Running | PaneStatus::Starting)
+                    && sess.status.is_live()
                     && sess.pane_num > 0
                 {
                     used.insert(sess.pane_num);
@@ -1383,7 +1383,7 @@ impl Store {
             params![pane.id, json, pane.updated_at.to_rfc3339()],
         )?;
         drop(conn);
-        if !matches!(pane.status, PaneStatus::Running | PaneStatus::Starting) {
+        if !pane.status.is_live() {
             self.release_recent_alloc(&format!("t:{}", pane.workspace_id), pane.tab_num);
             self.release_recent_alloc(
                 &format!("p:{}:{}", pane.workspace_id, pane.tab_num),
@@ -2311,7 +2311,7 @@ impl Store {
 mod tests {
     use super::*;
     use tempfile::tempdir;
-    use tmate_domain::new_id;
+    use tmate_domain::{PaneStatus, new_id};
 
     #[test]
     fn causal_events_and_version_vector_reconcile() {
