@@ -59,19 +59,76 @@ jobs:
             echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Install Linux GPUI system dev packages
+      - name: Install Linux musl toolchain
         if: matrix.os_label == 'linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            clang libfontconfig-dev libwayland-dev libxkbcommon-dev \
-            libxkbcommon-x11-dev libx11-xcb-dev libxcb1-dev libssl-dev \
-            libzstd-dev libvulkan1 libvulkan-dev
+          sudo apt-get install -y --no-install-recommends musl-tools
 
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
-      - name: Build release binaries
+      - name: Build Linux static musl server binaries
+        if: matrix.os_label == 'linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          MUSL_TARGET="${{ matrix.arch }}-unknown-linux-musl"
+          rustup target add "${MUSL_TARGET}"
+          CC_VAR="CC_${{ matrix.arch }}_unknown_linux_musl"
+          export "${CC_VAR}=musl-gcc"
+          export RUSTFLAGS="-C target-feature=+crt-static"
+          cargo build --release --target "${MUSL_TARGET}" \
+            --bin tmated --bin tmate-runner --bin tmate
+          for b in tmated tmate-runner tmate; do
+            p="target/${MUSL_TARGET}/release/$b"
+            file "$p"
+            file "$p" | grep -qi "static"
+            "$p" --version
+          done
+
+      - name: Build Linux Desktop binary against GLIBC 2.31 baseline (ubuntu:20.04)
+        if: matrix.os_label == 'linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo fetch --locked
+          CARGO_HOME_HOST="${CARGO_HOME:-$HOME/.cargo}"
+          RUSTUP_HOME_HOST="${RUSTUP_HOME:-$HOME/.rustup}"
+          TOOLCHAIN_BIN="/rustup/toolchains/$(rustup show active-toolchain | awk '{print $1}')/bin"
+          mkdir -p target/desktop-glibc231/release
+          docker run --rm \
+            -v "${GITHUB_WORKSPACE}:/src" \
+            -v "${CARGO_HOME_HOST}:/cargo:ro" \
+            -v "${RUSTUP_HOME_HOST}:/rustup:ro" \
+            -e CARGO_HOME=/cargo \
+            -e RUSTUP_HOME=/rustup \
+            -e "HOST_UID=$(id -u)" \
+            -e "HOST_GID=$(id -g)" \
+            -e "PATH=${TOOLCHAIN_BIN}:/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+            -e CARGO_TARGET_DIR=/tmp/desktop-glibc231 \
+            -w /src \
+            ubuntu:20.04 \
+            bash -eu -c '
+              apt-get update -qq
+              DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+                ca-certificates git build-essential pkg-config clang \
+                libfontconfig1-dev libwayland-dev libxkbcommon-dev \
+                libxkbcommon-x11-dev libx11-xcb-dev libxcb1-dev libssl-dev \
+                libzstd-dev libvulkan1 libvulkan-dev
+              git config --global --add safe.directory /src
+              cargo build --release --offline --bin tmate-desktop
+              BIN="/tmp/desktop-glibc231/release/tmate-desktop"
+              MAX_GLIBC="$(objdump -T "$BIN" | grep -oE "GLIBC_[0-9]+\.[0-9]+" | sed "s/^GLIBC_//" | sort -t. -k1,1n -k2,2n | tail -n 1)"
+              echo "tmate-desktop max GLIBC=${MAX_GLIBC}"
+              awk -v v="$MAX_GLIBC" "BEGIN { split(v, a, \".\"); if (a[1] > 2 || (a[1] == 2 && a[2] > 31)) exit 1 }"
+              "$BIN" --version
+              install -m 755 "$BIN" /src/target/desktop-glibc231/release/tmate-desktop
+              chown "${HOST_UID}:${HOST_GID}" /src/target/desktop-glibc231/release/tmate-desktop
+            '
+
+      - name: Build release binaries (macOS / Windows)
+        if: matrix.os_label != 'linux'
         run: cargo build --release --workspace --bins
 
       - name: Package Linux Server & Desktop bundles
@@ -80,16 +137,18 @@ jobs:
         run: |
           set -euo pipefail
           TAG="${{ steps.meta.outputs.tag }}"
+          MUSL_DIR="target/${{ matrix.arch }}-unknown-linux-musl/release"
+          DESK_BIN="target/desktop-glibc231/release/tmate-desktop"
           mkdir -p dist
 
-          # Server bundle (matches `crates/ssh-bootstrap` extraction directly into ~/.local/bin)
+          # Server bundle (static musl; matches `crates/ssh-bootstrap` extraction directly into ~/.local/bin)
           SRV_VER="tmate-server-${TAG}-linux-${{ matrix.arch }}.tar.gz"
           SRV_LAT="tmate-server-latest-linux-${{ matrix.arch }}.tar.gz"
-          tar -czf "dist/${SRV_VER}" -C target/release \
+          tar -czf "dist/${SRV_VER}" -C "${MUSL_DIR}" \
             tmated tmate-runner tmate
           cp "dist/${SRV_VER}" "dist/${SRV_LAT}"
 
-          # Desktop bundle (native GPUI desktop + local daemon/runner/CLI + desktop icon/entry)
+          # Desktop bundle (GLIBC <= 2.31 GPUI desktop + identical static musl daemon/runner/CLI + desktop icon/entry)
           DESK_STAGE="desktop-stage"
           rm -rf "${DESK_STAGE}"
           mkdir -p "${DESK_STAGE}/share/applications" \
@@ -97,10 +156,10 @@ jobs:
             "${DESK_STAGE}/share/icons/hicolor/512x512/apps" \
             "${DESK_STAGE}/share/icons/hicolor/128x128/apps"
           install -m 755 \
-            target/release/tmate-desktop \
-            target/release/tmated \
-            target/release/tmate-runner \
-            target/release/tmate \
+            "${DESK_BIN}" \
+            "${MUSL_DIR}/tmated" \
+            "${MUSL_DIR}/tmate-runner" \
+            "${MUSL_DIR}/tmate" \
             "${DESK_STAGE}/"
           install -m 644 assets/icons/teammate.svg "${DESK_STAGE}/share/icons/hicolor/scalable/apps/teammate.svg"
           install -m 644 assets/icons/teammate.png "${DESK_STAGE}/share/icons/hicolor/512x512/apps/teammate.png"

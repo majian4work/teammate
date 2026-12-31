@@ -559,14 +559,14 @@ async fn v4_c_failed_candidate_auto_rolls_back_binary_and_db_backup() {
         .await
         .expect("create baseline team");
 
-    // Prepare a candidate binary that fails to start / exits immediately.
+    // Prepare a candidate binary that passes the pre-install `--version` probe
+    // (FU106) but fails immediately when launched with `tmated` daemon flags.
     let bad_dir = env.root.join("bad cand dir");
     std::fs::create_dir_all(&bad_dir).expect("create bad_dir");
     let bad_bin = bad_dir.join(exe_name("tmated"));
-    #[cfg(unix)]
-    write_executable_atomic(&bad_bin, b"#!/bin/sh\nexit 1\n");
-    #[cfg(windows)]
-    write_executable_atomic(&bad_bin, b"not-a-valid-pe-candidate\n");
+    let runner_src = tmated::find_sibling_runner_binary().expect("sibling tmate-runner binary");
+    let runner_bytes = std::fs::read(&runner_src).expect("read tmate-runner");
+    write_executable_atomic(&bad_bin, &runner_bytes);
 
     let outcome = client
         .upgrade_node(
@@ -1015,10 +1015,9 @@ async fn fu104_rollback_refuses_to_overwrite_db_while_lock_is_held() {
     let cand_dir = env.root.join("bad cand dir");
     std::fs::create_dir_all(&cand_dir).expect("create bad cand dir");
     let bad_bin = cand_dir.join(exe_name("tmated"));
-    #[cfg(unix)]
-    write_executable_atomic(&bad_bin, b"#!/bin/sh\nexit 1\n");
-    #[cfg(windows)]
-    std::fs::write(&bad_bin, b"not a valid PE executable").expect("write bad candidate");
+    let runner_src = tmated::find_sibling_runner_binary().expect("sibling tmate-runner binary");
+    let runner_bytes = std::fs::read(&runner_src).expect("read tmate-runner");
+    write_executable_atomic(&bad_bin, &runner_bytes);
 
     let _ = env.spawn_daemon();
     let pid1 = env.wait_for_ping(None, Duration::from_secs(15)).await;

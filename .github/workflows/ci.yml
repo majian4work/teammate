@@ -33,6 +33,21 @@ jobs:
         run: cargo build -p tmated -p tmate-runner -p tmate
       - name: Test headless crates & E2E Mesh workflows
         run: cargo test --workspace --exclude tmate-desktop --exclude tmate-term
+      - name: Verify static musl server build (x86_64-unknown-linux-musl)
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
+          rustup target add x86_64-unknown-linux-musl
+          CC_x86_64_unknown_linux_musl=musl-gcc \
+          RUSTFLAGS="-C target-feature=+crt-static" \
+          cargo build --release --target x86_64-unknown-linux-musl \
+            --bin tmated --bin tmate-runner --bin tmate
+          for b in tmated tmate-runner tmate; do
+            p="target/x86_64-unknown-linux-musl/release/$b"
+            file "$p" | grep -qi "static"
+            "$p" --version
+          done
 
   l0-cross-version:
     name: Cross-Version Compat (${{ matrix.os }})

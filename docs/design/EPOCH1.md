@@ -44,7 +44,7 @@ L0 guarantees that **any two Epoch 1 nodes, regardless of L1/L3 skew, can identi
 
 ### 3.1 Identity & `BuildInfo` (Carried in `Hello` / `HelloAck`)
 - `app_version`, `git_sha`, `build_profile` (`release` | `debug`), `channel` (`stable` | `dev`), `built_at`.
-- `target_triple` (e.g. `x86_64-unknown-linux-musl`, `x86_64-unknown-linux-gnu`, `x86_64-pc-windows-msvc`); Linux `gnu` builds include `min_glibc` (verified before install).
+- `target_triple` (e.g. `x86_64-unknown-linux-musl`, `x86_64-unknown-linux-gnu`, `x86_64-pc-windows-msvc`); all local, Mesh, and SSH install/upgrade paths probe every candidate binary (`--version`) on the target host before swapping files and reject incompatible glibc/architecture builds with a clear diagnostic.
 - Supported layer ranges: `l0`, `l1`, `l2`, `l3` as `[min, max]`, plus `storage_schema`.
 - Persistent `node_id` stored in the data directory so reinstalls never duplicate servers.
 - `data_dir_kind`, `control_capabilities`.
@@ -218,7 +218,7 @@ To guarantee that coding agents survive `tmated` restarts and upgrades without l
 - **Linux Artifact Sources (`a + c`)**:
   - **Source a (Local Mesh Build)**: building on any Linux server node automatically registers the artifact in that node's cache so all Mesh peers can fetch it directly (zero external network dependency).
   - **Source c (CI Rolling `dev` Prerelease)**: CI publishes a rolling `dev` prerelease (not marked `latest`) on `main` commits, integrated into the resolution chain.
-  - Linux server release builds prefer static `musl` (`cargo-zigbuild`); `gnu` builds record `min_glibc`.
+  - Linux server release builds (`tmated`, `tmate-runner`, `tmate`, shared by both server and desktop bundles) are statically linked `musl` (`musl-tools` + `-C target-feature=+crt-static`) for `x86_64` and `aarch64`; the Linux `tmate-desktop` release binary is built in an `ubuntu:20.04` (glibc ≤ 2.31) container; all install/upgrade paths probe candidate binaries (`--version`) before swapping.
 - **Self-Improve**: remains an isolated worktree PR workflow (`[Self-Improve]`) for user-submitted PRs and quick ideas rather than the primary daily development path.
 
 ---

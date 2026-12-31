@@ -243,11 +243,17 @@ async fn two_node_mesh_remote_pty_and_workspace_inspector() {
     );
 
     // 5b. Mesh OTA binary upgrade: stream multi-chunk (>1 MiB) binaries over mTLS from
-    //     `server-a` to `server-b`, verify SHA-256 and atomic installation into `data_b/bin`.
+    //     `server-a` to `server-b`, verify SHA-256, candidate `--version` probe, and atomic
+    //     installation into `data_b/bin`.
     let ota_src_dir = tmp_a.path().join("ota-src");
     std::fs::create_dir_all(&ota_src_dir).unwrap();
-    let payload_tmated = vec![0x7au8; 1_250_000]; // > 1 MiB to exercise multi-chunk transfer
-    let payload_runner = b"#!/bin/sh\necho runner-ota-ok\n".to_vec();
+    let payload_tmated = std::fs::read(env!("CARGO_BIN_EXE_tmated")).unwrap();
+    assert!(
+        payload_tmated.len() > 1_048_576,
+        "tmated binary should exceed 1 MiB to exercise multi-chunk transfer"
+    );
+    let runner_src = tmated::find_sibling_runner_binary().expect("sibling tmate-runner binary");
+    let payload_runner = std::fs::read(&runner_src).unwrap();
     let tmated_name = if cfg!(windows) {
         "tmated.exe"
     } else {
@@ -1047,14 +1053,14 @@ async fn l0_in_place_upgrade_bad_sha_refused_and_first_upgrade_rollback_restores
         "tmated"
     };
     let original_bytes = b"ORIGINAL_V040_TMATED_BINARY";
-    let upgraded_bytes = b"UPGRADED_V999_TMATED_BINARY";
+    let upgraded_bytes = std::fs::read(env!("CARGO_BIN_EXE_tmated")).unwrap();
     std::fs::write(bin_dir.join(daemon_name), original_bytes).unwrap();
 
     // Build a real archive (zip on Windows via PowerShell Compress-Archive, tar.gz on Unix)
     // containing the upgraded binary.
     let stage_dir = tmp.path().join("stage_pkg");
     std::fs::create_dir_all(&stage_dir).unwrap();
-    std::fs::write(stage_dir.join(daemon_name), upgraded_bytes).unwrap();
+    std::fs::write(stage_dir.join(daemon_name), &upgraded_bytes).unwrap();
     let archive_name = if cfg!(windows) {
         "tmate-server-v9.9.9-windows-x86_64.zip"
     } else {

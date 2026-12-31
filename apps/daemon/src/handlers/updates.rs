@@ -1959,6 +1959,18 @@ fi
             }
         }
 
+        // FU106: Probe every candidate binary before touching any live binary or DB backup.
+        if let Err(err_msg) = verify_candidate_binaries(&verified) {
+            let _ = std::fs::remove_dir_all(&stage_dir);
+            return MeshFrame::CommitBinaryUpgradeAck {
+                succeeded: false,
+                installed_dir: install_dir.to_string_lossy().to_string(),
+                new_version: None,
+                restarting: false,
+                error: Some(err_msg),
+            };
+        }
+
         // P0-6: Reject storage_schema downgrade unless a matching pre-upgrade DB backup exists.
         let mut downgrade_backup: Option<PathBuf> = None;
         for (name, part_path) in &verified {
@@ -2311,6 +2323,21 @@ fi
                     };
                 }
             }
+        }
+
+        // FU106: Probe every candidate binary before touching any live binary or DB backup.
+        if let Err(err_msg) = verify_candidate_binaries(&verified) {
+            let _ = std::fs::remove_dir_all(&stage_dir);
+            return MeshFrame::ActivateUpgradeAck {
+                request_id,
+                transfer_id,
+                activated: false,
+                installed_dir: install_dir_str,
+                new_version: None,
+                restarting: false,
+                rolled_back: false,
+                error: Some(err_msg),
+            };
         }
 
         // P0-6: Reject storage_schema downgrade unless a matching pre-upgrade DB backup exists.
@@ -3465,6 +3492,22 @@ fi
             };
         }
 
+        // FU106: Probe every candidate binary before touching any live binary or DB backup.
+        if let Err(err_msg) = verify_candidate_binaries(bins) {
+            return NodeUpgradeOutcome {
+                server_id: "local".to_string(),
+                succeeded: false,
+                method: method.to_string(),
+                previous_version: prev_ver,
+                new_version: None,
+                restarted_daemon: false,
+                desktop_updated: false,
+                desktop_bin_path: None,
+                message: err_msg,
+                error_code: None,
+            };
+        }
+
         // P0-6: Reject storage_schema downgrade unless a matching pre-upgrade DB backup exists.
         let mut downgrade_backup: Option<PathBuf> = None;
         for (name, src) in bins {
@@ -3874,6 +3917,83 @@ mod tests {
         assert!(
             err.contains("modified after the recorded upgrade"),
             "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn fu106_parse_and_format_candidate_probe_failure() {
+        let stderr = "/tmp/tmated: /lib/x86_64-linux-gnu/libc.so.6: version `GLIBC_2.34' not found (required by /tmp/tmated)\n\
+                      /tmp/tmated: /lib/x86_64-linux-gnu/libc.so.6: version `GLIBC_2.39' not found (required by /tmp/tmated)";
+        assert_eq!(
+            parse_required_glibc_from_stderr(stderr).as_deref(),
+            Some("2.39")
+        );
+        let msg = format_candidate_probe_failure("tmated", "exit code 1", stderr, Some("2.35"));
+        assert!(
+            msg.contains("target glibc 2.35 < required 2.39"),
+            "unexpected message: {msg}"
+        );
+
+        let musl_msg = format_candidate_probe_failure("tmated", "exit code 1", stderr, None);
+        assert!(
+            musl_msg.contains("requires glibc 2.39"),
+            "unexpected musl message: {musl_msg}"
+        );
+
+        let arch_msg = format_candidate_probe_failure(
+            "tmated",
+            "spawn error",
+            "Exec format error (os error 8)",
+            Some("2.39"),
+        );
+        assert!(
+            arch_msg.contains("binary failed to execute") && arch_msg.contains("Exec format error"),
+            "unexpected arch message: {arch_msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn fu106_install_local_binaries_atomic_refuses_unrunnable_candidate_without_touching_existing()
+     {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let install_dir = tmp.path().join("bin");
+        std::fs::create_dir_all(&install_dir).expect("mkdir");
+        let live_bin = install_dir.join("tmated");
+        std::fs::write(&live_bin, b"existing-good-binary").expect("write live");
+
+        // Stage a corrupt / non-executable ELF-like candidate that cannot execute `--version`.
+        let stage_dir = tmp.path().join("stage");
+        std::fs::create_dir_all(&stage_dir).expect("mkdir stage");
+        let bad_candidate = stage_dir.join("tmated");
+        std::fs::write(&bad_candidate, b"\x7fELFnot-a-valid-binary").expect("write bad");
+
+        let mut cfg = DaemonConfig::default_paths(true);
+        cfg.data_dir = tmp.path().join("data");
+        cfg.ipc_endpoint = tmp.path().join("probe.sock").to_string_lossy().to_string();
+        let engine = TmatedEngine::initialize(cfg).await.expect("engine");
+
+        let outcome = engine.install_local_binaries_atomic(
+            &install_dir,
+            &[("tmated".to_string(), bad_candidate)],
+            Some("0.4.0".to_string()),
+            "local_atomic",
+            "test",
+            None,
+        );
+        assert!(!outcome.succeeded, "bad candidate must be refused");
+        assert!(
+            outcome.message.contains("refusing to install 'tmated'"),
+            "unexpected message: {}",
+            outcome.message
+        );
+        assert_eq!(
+            std::fs::read(&live_bin).expect("read live"),
+            b"existing-good-binary",
+            "live binary must remain untouched when candidate probe fails"
+        );
+        assert!(
+            !install_dir.join("tmated.prev").exists(),
+            "*.prev must not be created when candidate probe fails"
         );
     }
 

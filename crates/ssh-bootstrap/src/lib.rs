@@ -1056,7 +1056,20 @@ pub fn build_ssh_bootstrap_remote_cmd(plan: &ReleaseBootstrapPlan) -> String {
          (cd \"$tmp\" && sha256sum -c --ignore-missing SHA256SUMS.txt); \
          mkdir -p \"$tmp/bin\"; \
          tar -xzf \"$tmp/{}\" -C \"$tmp/bin\"; \
-         find \"$tmp/bin\" -maxdepth 1 -type f -exec chmod +x {{}} ';' -exec mv -f {{}} \"$HOME/.local/bin/\" ';'; \
+         find \"$tmp/bin\" -maxdepth 1 -type f | while IFS= read -r f; do \
+           chmod +x \"$f\"; \
+           err=$(\"$f\" --version 2>&1 >/dev/null) || {{ \
+             req=$(printf '%s' \"$err\" | grep -oE 'GLIBC_[0-9]+\\.[0-9]+' | sed 's/^GLIBC_//' | sort -t. -k1,1n -k2,2n | tail -n1 || true); \
+             host_glibc=$(command -v ldd >/dev/null 2>&1 && ldd --version 2>&1 | head -n1 | awk '{{if (tolower($0) ~ /musl/) print \"\"; else if ($NF ~ /^[0-9]+\\.[0-9]+$/) print $NF}}' || true); \
+             if [ -n \"$req\" ] && [ -n \"$host_glibc\" ]; then \
+               echo \"refusing to install $(basename \"$f\"): target glibc $host_glibc < required $req ($err)\" >&2; \
+             else \
+               echo \"refusing to install $(basename \"$f\"): binary failed to execute: $err\" >&2; \
+             fi; \
+             exit 1; \
+           }}; \
+         done; \
+         find \"$tmp/bin\" -maxdepth 1 -type f -exec mv -f {{}} \"$HOME/.local/bin/\" ';'; \
          pkill -x tmated 2>/dev/null || true; \
          sleep 0.3; \
          rm -f \"$TM_DATA_DIR/tmated.sock\"; \
@@ -1498,7 +1511,21 @@ pub fn build_ssh_scp_install_remote_cmd_with_extra(
     let script = format!(
         "set -eu; \
          TM_DATA_DIR=\"${{XDG_DATA_HOME:-$HOME/.local/share}}/tmate\"; \
-         find \"$HOME/.local/bin/.tmate-scp-stage\" -maxdepth 1 -type f -exec chmod +x {{}} ';' -exec mv -f {{}} \"$HOME/.local/bin/\" ';'; \
+         find \"$HOME/.local/bin/.tmate-scp-stage\" -maxdepth 1 -type f | while IFS= read -r f; do \
+           chmod +x \"$f\"; \
+           err=$(\"$f\" --version 2>&1 >/dev/null) || {{ \
+             req=$(printf '%s' \"$err\" | grep -oE 'GLIBC_[0-9]+\\.[0-9]+' | sed 's/^GLIBC_//' | sort -t. -k1,1n -k2,2n | tail -n1 || true); \
+             host_glibc=$(command -v ldd >/dev/null 2>&1 && ldd --version 2>&1 | head -n1 | awk '{{if (tolower($0) ~ /musl/) print \"\"; else if ($NF ~ /^[0-9]+\\.[0-9]+$/) print $NF}}' || true); \
+             rm -rf \"$HOME/.local/bin/.tmate-scp-stage\" 2>/dev/null || true; \
+             if [ -n \"$req\" ] && [ -n \"$host_glibc\" ]; then \
+               echo \"refusing to install $(basename \"$f\"): target glibc $host_glibc < required $req ($err)\" >&2; \
+             else \
+               echo \"refusing to install $(basename \"$f\"): binary failed to execute: $err\" >&2; \
+             fi; \
+             exit 1; \
+           }}; \
+         done; \
+         find \"$HOME/.local/bin/.tmate-scp-stage\" -maxdepth 1 -type f -exec mv -f {{}} \"$HOME/.local/bin/\" ';'; \
          rmdir \"$HOME/.local/bin/.tmate-scp-stage\" 2>/dev/null || true; \
          pkill -x tmated 2>/dev/null || true; \
          for i in $(seq 1 15); do pgrep -x tmated >/dev/null 2>&1 || break; sleep 0.2; done; \

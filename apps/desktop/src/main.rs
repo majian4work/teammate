@@ -80,6 +80,13 @@ impl AssetSource for TmateAssets {
 }
 
 fn main() {
+    if let Some(arg) = std::env::args().nth(1)
+        && (arg == "--version" || arg == "-V")
+    {
+        println!("tmate-desktop {}", tmate_domain::FULL_VERSION);
+        return;
+    }
+
     gpui_kit::application()
         .with_assets(TmateAssets)
         .run(move |cx| {

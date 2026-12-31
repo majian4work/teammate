@@ -360,6 +360,152 @@ pub(crate) fn probe_binary_version(bin: &Path) -> Option<String> {
     parse_binary_version_output(&text)
 }
 
+/// Extract the highest `GLIBC_X.Y` version token mentioned in a dynamic linker error message.
+pub(crate) fn parse_required_glibc_from_stderr(stderr: &str) -> Option<String> {
+    let mut best: Option<((u64, u64), String)> = None;
+    let bytes = stderr.as_bytes();
+    let needle = b"GLIBC_";
+    let mut i = 0;
+    while i + needle.len() < bytes.len() {
+        if &bytes[i..i + needle.len()] == needle {
+            let start = i + needle.len();
+            let mut end = start;
+            while end < bytes.len() && (bytes[end].is_ascii_digit() || bytes[end] == b'.') {
+                end += 1;
+            }
+            let ver = &stderr[start..end];
+            let mut parts = ver.split('.');
+            if let (Some(maj), Some(min)) = (
+                parts.next().and_then(|s| s.parse::<u64>().ok()),
+                parts.next().and_then(|s| s.parse::<u64>().ok()),
+            ) {
+                let key = (maj, min);
+                if best.as_ref().is_none_or(|(b, _)| key > *b) {
+                    best = Some((key, format!("{maj}.{min}")));
+                }
+            }
+            i = end;
+        } else {
+            i += 1;
+        }
+    }
+    best.map(|(_, s)| s)
+}
+
+/// Best-effort detection of the host's installed glibc version (e.g. `"2.35"`), returning
+/// `None` on non-Linux hosts or musl-based distributions (like Alpine).
+#[cfg(target_os = "linux")]
+pub(crate) fn detect_local_glibc_version() -> Option<String> {
+    let out = hidden_command("ldd")
+        .arg("--version")
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let first_line = combined.lines().next().unwrap_or("");
+    if first_line.to_ascii_lowercase().contains("musl") {
+        return None;
+    }
+    // GNU ldd prints e.g. "ldd (Ubuntu GLIBC 2.39-0ubuntu8.14) 2.39" or "ldd (GNU libc) 2.35".
+    first_line
+        .split_whitespace()
+        .last()
+        .map(str::trim)
+        .filter(|tok| {
+            let mut p = tok.split('.');
+            p.next().and_then(|s| s.parse::<u64>().ok()).is_some()
+                && p.next().and_then(|s| s.parse::<u64>().ok()).is_some()
+        })
+        .map(ToString::to_string)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn detect_local_glibc_version() -> Option<String> {
+    None
+}
+
+pub(crate) fn format_candidate_probe_failure(
+    name: &str,
+    status_desc: &str,
+    stderr: &str,
+    local_glibc: Option<&str>,
+) -> String {
+    let trimmed = stderr.trim();
+    if let Some(required) = parse_required_glibc_from_stderr(trimmed) {
+        return match local_glibc {
+            Some(local) => format!(
+                "refusing to install '{name}': target glibc {local} < required {required} ({trimmed})"
+            ),
+            None => format!(
+                "refusing to install '{name}': requires glibc {required} which is unavailable on this host ({trimmed})"
+            ),
+        };
+    }
+    if trimmed.is_empty() {
+        format!("refusing to install '{name}': binary failed to execute ({status_desc})")
+    } else {
+        format!("refusing to install '{name}': binary failed to execute ({status_desc}): {trimmed}")
+    }
+}
+
+/// Probe a candidate binary on the target machine before swapping it into the live install dir.
+///
+/// Runs `<path> --version` (which never opens a GUI window, including for `tmate-desktop`).
+/// Rejects incompatible binaries (glibc mismatch, wrong architecture, missing dynamic loader)
+/// with a clear diagnostic message so an upgrade can never leave a broken installation behind.
+pub fn verify_candidate_binary(name: &str, path: &Path) -> Result<String, String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = std::fs::metadata(path) {
+            let mode = meta.permissions().mode();
+            if mode & 0o111 == 0 {
+                let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755));
+            }
+        }
+    }
+
+    let mut cmd = hidden_command(path);
+    cmd.arg("--version").stdin(Stdio::null());
+    match output_retry_etxtbsy(&mut cmd) {
+        Ok(out) if out.status.success() => {
+            Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+        }
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let status_desc = out
+                .status
+                .code()
+                .map(|c| format!("exit code {c}"))
+                .unwrap_or_else(|| "terminated by signal".to_string());
+            Err(format_candidate_probe_failure(
+                name,
+                &status_desc,
+                &stderr,
+                detect_local_glibc_version().as_deref(),
+            ))
+        }
+        Err(e) => Err(format_candidate_probe_failure(
+            name,
+            "spawn error",
+            &e.to_string(),
+            detect_local_glibc_version().as_deref(),
+        )),
+    }
+}
+
+/// Verify every candidate binary in `bins` before touching any live binary on disk.
+pub fn verify_candidate_binaries(bins: &[(String, PathBuf)]) -> Result<(), String> {
+    for (name, path) in bins {
+        verify_candidate_binary(name, path)?;
+    }
+    Ok(())
+}
+
 #[cfg(windows)]
 fn download_url_via_powershell(url: &str, dest: &Path) -> Result<(), String> {
     let ps_cmd = format!(

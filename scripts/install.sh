@@ -160,10 +160,29 @@ if [ "$BUNDLE" = "desktop" ] && [ "$OS" = "linux" ] && [ -f "${TMP_DIR}/extract/
         echo "  Arch:          sudo pacman -S --needed fontconfig wayland libxkbcommon libxkbcommon-x11 libx11 libxcb openssl zstd vulkan-icd-loader"
         ;;
     esac
-    echo "Continuing installation..."
     echo ""
   fi
 fi
+
+# Verify every extracted candidate binary can execute on this host before touching BIN_DIR.
+for bin in "${TMP_DIR}/extract"/tmate*; do
+  if [ -f "$bin" ]; then
+    chmod +x "$bin"
+    if ! PROBE_ERR="$("$bin" --version 2>&1 >/dev/null)"; then
+      REQ_GLIBC="$(printf '%s' "$PROBE_ERR" | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sed 's/^GLIBC_//' | sort -t. -k1,1n -k2,2n | tail -n1 || true)"
+      HOST_GLIBC=""
+      if command -v ldd >/dev/null 2>&1; then
+        HOST_GLIBC="$(ldd --version 2>&1 | head -n1 | awk '{if (tolower($0) ~ /musl/) print ""; else if ($NF ~ /^[0-9]+\.[0-9]+$/) print $NF}' || true)"
+      fi
+      if [ -n "$REQ_GLIBC" ] && [ -n "$HOST_GLIBC" ]; then
+        echo "Refusing to install $(basename "$bin"): target glibc ${HOST_GLIBC} < required ${REQ_GLIBC} (${PROBE_ERR})" >&2
+      else
+        echo "Refusing to install $(basename "$bin"): binary failed to execute: ${PROBE_ERR}" >&2
+      fi
+      exit 1
+    fi
+  fi
+done
 
 # Resolve Teammate data directory and IPC socket without ever auto-spawning tmated.
 if [ "$OS" = "macos" ]; then
