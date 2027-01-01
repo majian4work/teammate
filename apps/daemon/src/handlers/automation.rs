@@ -2,13 +2,20 @@ use crate::*;
 
 impl TmatedEngine {
     pub(crate) fn handle_upsert_bot_rule(&self, rule: BotRule) -> ClientResponse {
+        let payload = serde_json::to_string(&rule).unwrap_or_default();
+        // A rule too large to replicate is refused before it is saved, never saved unsynced.
+        if let Err(e) =
+            tmate_storage::check_causal_event_size(&self.node_id, "bot_rule", &rule.id, &payload)
+        {
+            return err_resp("storage", e);
+        }
         match self.store.upsert_bot_rule(&rule) {
             Ok(()) => {
                 let _ = self.store.append_local_causal_event(
                     &self.node_id,
                     "bot_rule",
                     &rule.id,
-                    &serde_json::to_string(&rule).unwrap_or_default(),
+                    &payload,
                 );
                 self.emit_event(
                     "bot.updated",

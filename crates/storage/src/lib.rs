@@ -30,6 +30,35 @@ pub const TEAM_MESSAGE_MAX_PER_TEAM: usize = 100_000;
 /// Messages whose Team row is missing are kept this long before being treated as orphans.
 pub const TEAM_MESSAGE_ORPHAN_GRACE_MS: i64 = 24 * 60 * 60 * 1000;
 
+/// Delivered Team reports kept for history views beyond which the oldest are pruned.
+pub const TEAM_REPORT_MAX_DELIVERED: usize = 2000;
+
+/// What one [`Store::prune_team_reports`] pass removed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TeamReportPrune {
+    /// Delivered longer ago than the retention window.
+    pub expired: usize,
+    /// Delivered, but beyond [`TEAM_REPORT_MAX_DELIVERED`] newer delivered reports.
+    pub over_cap: usize,
+    /// Recipient pane or Team is gone: can never be delivered.
+    pub undeliverable: usize,
+}
+
+impl TeamReportPrune {
+    pub fn total(&self) -> usize {
+        self.expired + self.over_cap + self.undeliverable
+    }
+}
+
+/// Runs `PRAGMA incremental_vacuum` to completion: it frees one page per result row step, so
+/// `execute_batch` (which stops after the first step) would release almost nothing.
+fn step_incremental_vacuum(conn: &Connection) -> Result<(), StorageError> {
+    let mut stmt = conn.prepare("PRAGMA incremental_vacuum")?;
+    let mut rows = stmt.query([])?;
+    while rows.next()?.is_some() {}
+    Ok(())
+}
+
 /// Rows removed by one [`Store::prune_team_messages`] pass.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct TeamMessagePrune {
@@ -44,11 +73,16 @@ impl TeamMessagePrune {
     }
 }
 
-mod causal_log;
 /// Authoritative Epoch 1 baseline `v1` table/column contract.
 /// Pre-v0.4.0 dev tables retired before the Epoch 1 baseline tag.
 /// Existing dev databases may still contain these tables; ignore them silently without dropping.
+mod causal_budget;
+mod causal_log;
 mod remote_events;
+pub use causal_budget::{
+    MAX_CAUSAL_EVENT_WIRE_BYTES, MissingChunk, SYNC_BATCH_ENVELOPE_BYTES, causal_event_wire_bytes,
+    check_causal_event_size,
+};
 mod todos;
 pub use remote_events::RemoteProjection;
 pub use todos::TODO_ENTITY_TYPE;
@@ -158,6 +192,12 @@ pub enum StorageError {
     BotRunMissing { approval_id: String, run_id: String },
     #[error("conflict: {0}")]
     Conflict(String),
+    #[error("{entity_type} {entity_id} is too large to replicate ({bytes} bytes)")]
+    CausalEventTooLarge {
+        entity_type: String,
+        entity_id: String,
+        bytes: usize,
+    },
 }
 
 /// Outcome of [`Store::resolve_approval_and_record`].
@@ -2709,6 +2749,7 @@ impl Store {
         payload_json: &str,
         hlc: HlcTimestamp,
     ) -> Result<CausalEvent, StorageError> {
+        check_causal_event_size(origin_node_id, entity_type, entity_id, payload_json)?;
         let last_seq: i64 = conn.query_row(
             causal_log::NEXT_SEQ_BASE_SQL,
             params![origin_node_id],
@@ -3216,28 +3257,57 @@ impl Store {
             .is_some())
     }
 
-    /// Drop delivered reports older than `delivered_before_ms` and reports addressed to
-    /// panes in `gone_pane_ids`. Pending reports for live recipients are never pruned.
+    /// Drops finished Team reports and returns what was removed:
+    /// - delivered reports older than `delivered_before_ms`, and beyond the newest
+    ///   `max_delivered` delivered ones;
+    /// - reports that can never be delivered: addressed to a pane in `gone_pane_ids`.
+    ///
+    /// Pending reports of live recipients are never pruned, whatever their age — including those
+    /// whose Team was deleted since (they are still delivered to the pane). Deletes run in
+    /// one transaction; freed pages are then handed back with `PRAGMA incremental_vacuum`.
     pub fn prune_team_reports(
         &self,
         delivered_before_ms: i64,
+        max_delivered: usize,
         gone_pane_ids: &std::collections::HashSet<String>,
-    ) -> Result<usize, StorageError> {
-        let stale: Vec<String> = self
-            .list_team_reports()?
-            .into_iter()
-            .filter(|d| {
-                gone_pane_ids.contains(&d.recipient_pane_id)
-                    || d.delivered_at_ms.is_some_and(|t| t < delivered_before_ms)
-            })
-            .map(|d| format!("{TEAM_REPORT_META_PREFIX}{}", d.key()))
-            .collect();
-        let conn = self.conn.lock().expect("store mutex poisoned");
-        let mut removed = 0;
-        for key in stale {
-            removed += conn.execute("DELETE FROM meta WHERE key = ?1", params![key])?;
+    ) -> Result<TeamReportPrune, StorageError> {
+        let mut out = TeamReportPrune::default();
+        let mut stale: Vec<String> = Vec::new();
+        let mut delivered: Vec<(i64, String)> = Vec::new();
+        for d in self.list_team_reports()? {
+            let key = format!("{TEAM_REPORT_META_PREFIX}{}", d.key());
+            if gone_pane_ids.contains(&d.recipient_pane_id) {
+                out.undeliverable += 1;
+                stale.push(key);
+            } else if let Some(at) = d.delivered_at_ms {
+                if at < delivered_before_ms {
+                    out.expired += 1;
+                    stale.push(key);
+                } else {
+                    delivered.push((at, key));
+                }
+            }
         }
-        Ok(removed)
+        if delivered.len() > max_delivered {
+            delivered.sort();
+            let over = delivered.len() - max_delivered;
+            out.over_cap = over;
+            stale.extend(delivered.into_iter().take(over).map(|(_, key)| key));
+        }
+        if stale.is_empty() {
+            return Ok(out);
+        }
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        {
+            let mut del = tx.prepare("DELETE FROM meta WHERE key = ?1")?;
+            for key in &stale {
+                del.execute(params![key])?;
+            }
+        }
+        tx.commit()?;
+        step_incremental_vacuum(&conn)?;
+        Ok(out)
     }
 
     /// Bounds Team Chat history (see [`TEAM_MESSAGE_RETENTION_ACTIVE_DAYS`] and
@@ -5194,14 +5264,118 @@ mod tests {
         let mut other = pending.clone();
         other.message_id = "tmsg-2".into();
         store.merge_team_report(&other, false).unwrap();
+        let none = std::collections::HashSet::new();
         assert_eq!(
-            store.prune_team_reports(21, &Default::default()).unwrap(),
+            store
+                .prune_team_reports(21, TEAM_REPORT_MAX_DELIVERED, &none)
+                .unwrap()
+                .expired,
             1
         );
         assert_eq!(store.list_team_reports().unwrap().len(), 1);
         let gone = std::collections::HashSet::from(["pane-lead".to_string()]);
-        assert_eq!(store.prune_team_reports(0, &gone).unwrap(), 1);
+        assert_eq!(
+            store
+                .prune_team_reports(0, TEAM_REPORT_MAX_DELIVERED, &gone)
+                .unwrap()
+                .undeliverable,
+            1
+        );
         assert!(store.list_team_reports().unwrap().is_empty());
+    }
+
+    fn report(
+        msg: &str,
+        team: &str,
+        pane: &str,
+        at: i64,
+        delivered: Option<i64>,
+    ) -> tmate_domain::TeamReportDelivery {
+        tmate_domain::TeamReportDelivery {
+            message_id: msg.into(),
+            team_id: team.into(),
+            recipient_pane_id: pane.into(),
+            recipient_server_id: "node-a".into(),
+            body: "x".repeat(2_000),
+            created_at_ms: at,
+            delivered_at_ms: delivered,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn team_report_prune_caps_delivered_drops_undeliverable_and_never_touches_pending() {
+        let store = Store::open_in_memory().unwrap();
+        // Old pending reports for live recipients: never pruned, whatever their age.
+        for i in 0..5 {
+            let d = report(&format!("tmsg-p{i}"), "team-1", "pane-live", i, None);
+            store.merge_team_report(&d, false).unwrap();
+        }
+        // Delivered within retention: only the newest 3 survive the cap.
+        for i in 0..6 {
+            let d = report(
+                &format!("tmsg-d{i}"),
+                "team-1",
+                "pane-live",
+                100 + i,
+                Some(1_000 + i),
+            );
+            store.merge_team_report(&d, true).unwrap();
+        }
+        // Delivered before the retention cutoff.
+        store
+            .merge_team_report(&report("tmsg-old", "team-1", "pane-live", 1, Some(5)), true)
+            .unwrap();
+        // Pending in a since-deleted Team, live recipient: still delivered, so kept.
+        store
+            .merge_team_report(&report("tmsg-t", "team-gone", "pane-live", 7, None), false)
+            .unwrap();
+        store
+            .merge_team_report(&report("tmsg-g", "team-1", "pane-gone", 8, None), false)
+            .unwrap();
+
+        let gone_panes = std::collections::HashSet::from(["pane-gone".to_string()]);
+        let pruned = store.prune_team_reports(500, 3, &gone_panes).unwrap();
+        assert_eq!(
+            pruned,
+            TeamReportPrune {
+                expired: 1,
+                over_cap: 3,
+                undeliverable: 1,
+            }
+        );
+        assert_eq!(pruned.total(), 5);
+        let left = store.list_team_reports().unwrap();
+        let pending: Vec<_> = left
+            .iter()
+            .filter(|d| d.is_pending())
+            .map(|d| d.message_id.as_str())
+            .collect();
+        assert_eq!(
+            pending,
+            [
+                "tmsg-p0", "tmsg-p1", "tmsg-p2", "tmsg-p3", "tmsg-p4", "tmsg-t"
+            ]
+        );
+        let mut delivered: Vec<_> = left
+            .iter()
+            .filter(|d| !d.is_pending())
+            .map(|d| d.message_id.as_str())
+            .collect();
+        delivered.sort();
+        assert_eq!(
+            delivered,
+            ["tmsg-d3", "tmsg-d4", "tmsg-d5"],
+            "newest delivered kept"
+        );
+        // Idempotent: nothing left to prune.
+        assert_eq!(
+            store
+                .prune_team_reports(500, 3, &gone_panes)
+                .unwrap()
+                .total(),
+            0
+        );
     }
 
     #[test]

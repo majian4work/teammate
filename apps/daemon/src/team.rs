@@ -32,7 +32,7 @@ pub(crate) fn spawn_team_message_pruner(engine: std::sync::Arc<TmatedEngine>) {
             tokio::select! {
                 _ = ticker.tick() => {
                     let eng = std::sync::Arc::clone(&engine);
-                    let _ = tokio::task::spawn_blocking(move || eng.prune_team_messages_now()).await;
+                    let _ = tokio::task::spawn_blocking(move || eng.run_low_frequency_maintenance()).await;
                 }
                 _ = shutdown.changed() => {
                     if *shutdown.borrow() {
@@ -45,6 +45,14 @@ pub(crate) fn spawn_team_message_pruner(engine: std::sync::Arc<TmatedEngine>) {
 }
 
 impl TmatedEngine {
+    /// Low-frequency maintenance (startup + every [`TEAM_MESSAGE_PRUNE_INTERVAL`]): bound Team
+    /// Chat history and finished Team reports, then hand freed heap back to the OS.
+    pub(crate) fn run_low_frequency_maintenance(&self) {
+        self.prune_team_messages_now();
+        self.prune_team_reports_now();
+        crate::platform::release_free_heap();
+    }
+
     /// One Team Chat retention pass (orphans, 30 active days, per-Team cap).
     pub(crate) fn prune_team_messages_now(&self) -> tmate_storage::TeamMessagePrune {
         match self.store.prune_team_messages(
@@ -605,21 +613,6 @@ impl TmatedEngine {
                 })
                 .collect()
         } else {
-            if !mentions.is_empty() {
-                self.emit_event(
-                    "team.hop_guard_blocked",
-                    &msg_id,
-                    format!(
-                        "Blocked agent-to-agent dispatch at hop {hop_depth}/{MAX_TEAM_HOP_DEPTH}"
-                    ),
-                    serde_json::json!({
-                        "team_id": team_id,
-                        "message_id": msg_id,
-                        "hop_depth": hop_depth,
-                        "max_hops": MAX_TEAM_HOP_DEPTH,
-                    }),
-                );
-            }
             Vec::new()
         };
 
@@ -693,10 +686,35 @@ impl TmatedEngine {
             extra: Default::default(),
         };
 
+        // Admitted before any side effect: a message that cannot replicate as one Mesh frame is
+        // refused here instead of being stored, shown and dispatched locally only.
+        let json = match self.team_message_causal_json(&msg) {
+            Ok(json) => json,
+            Err(e) => return err_resp("send_team_message", e),
+        };
         if let Err(e) = self.store.upsert_team_message(&msg) {
             return err_resp("send_team_message", e);
         }
-        self.replicate_team_message(&msg);
+        if let Err(e) =
+            self.store
+                .append_local_causal_event(&self.node_id, "team_message", &msg.id, &json)
+        {
+            tracing::error!(message_id = %msg.id, error = %e, "team message not replicated");
+        }
+        self.emit_team_message_created(&msg);
+        if hop_guard_blocked && !msg.mentions.is_empty() {
+            self.emit_event(
+                "team.hop_guard_blocked",
+                &msg.id,
+                format!("Blocked agent-to-agent dispatch at hop {hop_depth}/{MAX_TEAM_HOP_DEPTH}"),
+                serde_json::json!({
+                    "team_id": team_id,
+                    "message_id": msg.id,
+                    "hop_depth": hop_depth,
+                    "max_hops": MAX_TEAM_HOP_DEPTH,
+                }),
+            );
+        }
 
         // Optional strict chain approval policy: gate multi-hop agent-to-agent dispatches
         // (`hop_depth > 0`) behind the Needs You interactive approval queue.
@@ -968,11 +986,25 @@ impl TmatedEngine {
         );
     }
 
+    /// The `team_message` causal payload of `msg`, or why it cannot replicate: every peer
+    /// receives it inside one Mesh frame, escaped once more, so the size is checked on the
+    /// encoded frame.
+    pub(crate) fn team_message_causal_json(
+        &self,
+        msg: &TeamMessage,
+    ) -> Result<String, tmate_storage::StorageError> {
+        let json = serde_json::to_string(msg)?;
+        tmate_storage::check_causal_event_size(&self.node_id, "team_message", &msg.id, &json)?;
+        Ok(json)
+    }
+
+    /// Replicate an update of an already stored message (dispatch progress).
     pub(crate) fn replicate_team_message(&self, msg: &TeamMessage) {
-        if let Ok(json) = serde_json::to_string(msg) {
-            let _ =
-                self.store
-                    .append_local_causal_event(&self.node_id, "team_message", &msg.id, &json);
+        if let Err(e) = self.team_message_causal_json(msg).and_then(|json| {
+            self.store
+                .append_local_causal_event(&self.node_id, "team_message", &msg.id, &json)
+        }) {
+            tracing::error!(message_id = %msg.id, error = %e, "team message update not replicated");
         }
         self.emit_team_message_created(msg);
     }
@@ -2070,8 +2102,17 @@ mod tests {
             .filter(|c| !c.is_whitespace())
             .collect();
         let team = &team[..team.find("#[cfg(test)]").unwrap_or(team.len())];
-        // The store call runs off the async workers; the interval's first tick is the startup pass.
-        assert!(team.contains("spawn_blocking(move||eng.prune_team_messages_now())"));
+        // The store calls run off the async workers; the interval's first tick is the startup pass.
+        assert!(team.contains("spawn_blocking(move||eng.run_low_frequency_maintenance())"));
+        let maintenance = &team[team.find("fnrun_low_frequency_maintenance").unwrap()..];
+        let maintenance = &maintenance[..maintenance.find("}").unwrap()];
+        for call in [
+            "self.prune_team_messages_now();",
+            "self.prune_team_reports_now();",
+            "crate::platform::release_free_heap();",
+        ] {
+            assert!(maintenance.contains(call), "maintenance must run {call}");
+        }
     }
 
     #[test]

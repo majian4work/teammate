@@ -35,8 +35,8 @@ pub(crate) const NEXT_SEQ_BASE_SQL: &str =
     "SELECT COALESCE(MAX(origin_seq), 0) FROM causal_events WHERE origin_node_id = ?1";
 pub(crate) const TEAM_DELETED_IDS_SQL: &str =
     "SELECT entity_id FROM causal_events WHERE entity_type = 'team_deleted'";
-const FIRST_ORIGIN_SQL: &str = "SELECT MIN(origin_node_id) FROM causal_events";
-const NEXT_ORIGIN_SQL: &str =
+pub(crate) const FIRST_ORIGIN_SQL: &str = "SELECT MIN(origin_node_id) FROM causal_events";
+pub(crate) const NEXT_ORIGIN_SQL: &str =
     "SELECT MIN(origin_node_id) FROM causal_events WHERE origin_node_id > ?1";
 const MAX_SEQ_OF_ORIGIN_SQL: &str =
     "SELECT MAX(origin_seq) FROM causal_events WHERE origin_node_id = ?1";
@@ -50,7 +50,7 @@ const EVENTS_OF_ORIGIN_IN_SQL: &str =
 
 /// The unsigned seq range `[first, u64::MAX]` as stored `i64` ranges (inclusive): one per
 /// sign half it touches, each order-preserving under the `as i64` cast.
-fn stored_seq_ranges(first: u64) -> impl Iterator<Item = (i64, i64)> {
+pub(crate) fn stored_seq_ranges(first: u64) -> impl Iterator<Item = (i64, i64)> {
     const HIGH: u64 = 1 << 63;
     let low = (first < HIGH).then_some((first as i64, i64::MAX));
     let high = Some((first.max(HIGH) as i64, -1));

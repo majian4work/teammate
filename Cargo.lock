@@ -7248,6 +7248,7 @@ dependencies = [
  "tmate-protocol",
  "tmate-storage",
  "tokio",
+ "tracing",
  "uuid",
 ]
 

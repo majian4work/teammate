@@ -23,6 +23,9 @@ use tmate_protocol::{
 use tmate_storage::{StorageError, Store};
 use uuid::Uuid;
 
+mod sync_batch;
+use sync_batch::{Direction, SyncSlots, chunk_may_be_truncated};
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MeshSyncSummary {
     pub peers_checked: usize,
@@ -93,6 +96,9 @@ const FULL_MESH_SYNC_THRESHOLD: usize = 6;
 const GOSSIP_FANOUT_PER_TICK: usize = 4;
 const MAX_CONCURRENT_PEER_SYNCS: usize = 4;
 const PEER_PROBE_TIMEOUT: Duration = Duration::from_secs(4);
+/// Bounded `SyncBatch` chunks exchanged per direction with one peer in one anti-entropy round;
+/// anything left continues in the next round.
+const MAX_SYNC_CHUNKS_PER_ROUND: usize = 8;
 const OFFLINE_BACKOFF_BASE_SECS: u64 = 15;
 const OFFLINE_BACKOFF_MAX_SHIFT: u32 = 3; // 15s -> 30s -> 60s -> 120s
 
@@ -186,6 +192,8 @@ pub struct MeshSyncEngine {
     mirror_reconcile_dirty: Arc<AtomicBool>,
     /// Ids of Todos whose projection changed from an inbound causal event (any path).
     todo_changes: tokio::sync::broadcast::Sender<String>,
+    /// Oversized and deferred stored slots learned by earlier sync chunks.
+    sync_slots: SyncSlots,
     store: Store,
     transport: TlsMeshTransport,
 }
@@ -231,6 +239,7 @@ impl MeshSyncEngine {
             gossip_cursor: Arc::new(AtomicUsize::new(0)),
             mirror_reconcile_dirty: Arc::new(AtomicBool::new(false)),
             todo_changes: tokio::sync::broadcast::channel(256).0,
+            sync_slots: SyncSlots::default(),
             store,
             transport,
         })
@@ -1715,24 +1724,25 @@ impl MeshSyncEngine {
         authenticated_peer_node_id: Option<&str>,
     ) -> Result<MeshFrame, MeshSyncError> {
         self.handle_incoming_authenticated_with_applied(frame, authenticated_peer_node_id)
-            .map(|(reply, _)| reply)
+            .0
     }
 
     /// Handle an incoming peer `MeshFrame` and also return the count of newly applied inbound
     /// state mutations (`SyncBatch` causal events or `GossipPeers` updates) so `tmated` can
-    /// immediately push L1 subscription events without polling.
+    /// immediately push L1 subscription events without polling. The count is returned even
+    /// with an error: a `SyncBatch` refused for one origin still committed the others.
     pub fn handle_incoming_authenticated_with_applied(
         &self,
         frame: MeshFrame,
         authenticated_peer_node_id: Option<&str>,
-    ) -> Result<(MeshFrame, usize), MeshSyncError> {
+    ) -> (Result<MeshFrame, MeshSyncError>, usize) {
         let mut applied = 0usize;
         let reply = self.handle_incoming_authenticated_inner(
             frame,
             authenticated_peer_node_id,
             &mut applied,
-        )?;
-        Ok((reply, applied))
+        );
+        (reply, applied)
     }
 
     fn peer_identity(
@@ -2231,13 +2241,21 @@ impl MeshSyncEngine {
                 ) {
                     return Ok(Self::deny_to_mesh_frame(reason));
                 }
-                let events = self
-                    .store
-                    .events_missing_for(&version_vector)?
-                    .iter()
-                    .map(sanitize_causal_event_for_wire)
-                    .collect();
-                Ok(MeshFrame::SyncBatch { events })
+                // One bounded chunk per request: the requester's vector advances and its next
+                // round asks for the rest, so a large log never exceeds one frame.
+                // The reply is the delivery: the requester's next vector shows what it applied.
+                let requester = authenticated_peer_node_id.unwrap_or_default();
+                let chunk = self.sync_slots.missing_chunk(
+                    &self.store,
+                    Direction::Pull,
+                    requester,
+                    &version_vector,
+                )?;
+                self.sync_slots
+                    .delivered(Direction::Pull, requester, &chunk);
+                Ok(MeshFrame::SyncBatch {
+                    events: chunk.events,
+                })
             }
             MeshFrame::SyncBatch { events } => {
                 if let Decision::Deny(reason) = authorize(
@@ -2247,7 +2265,9 @@ impl MeshSyncEngine {
                 ) {
                     return Ok(Self::deny_to_mesh_frame(reason));
                 }
-                *applied += self.apply_causal_batch(&events)?;
+                let (committed, result) = self.apply_causal_batch_counted(&events);
+                *applied += committed;
+                result?;
                 Ok(MeshFrame::Heartbeat {
                     node_id: self.local_node_id.clone(),
                     timestamp: Utc::now(),
@@ -2854,9 +2874,13 @@ impl MeshSyncEngine {
                 }
                 summary.peers_online = 1;
 
-                // 2. Pull missing causal events from peer
-                if let Ok(local_vv) = self.store.version_vector()
-                    && let Ok(Ok((MeshFrame::SyncBatch { events }, _))) = tokio::time::timeout(
+                // 2. Pull missing causal events from peer (bounded chunks; a chunk cut at the
+                //    budget is followed by another pull in this round).
+                for _ in 0..MAX_SYNC_CHUNKS_PER_ROUND {
+                    let Ok(local_vv) = self.store.version_vector() else {
+                        break;
+                    };
+                    let Ok(Ok((MeshFrame::SyncBatch { events }, _))) = tokio::time::timeout(
                         PEER_PROBE_TIMEOUT,
                         self.transport.send_and_recv_pinned(
                             &peer_addr,
@@ -2867,38 +2891,105 @@ impl MeshSyncEngine {
                         ),
                     )
                     .await
-                    && let Ok(applied) = self.apply_causal_batch(&events)
-                {
+                    else {
+                        break;
+                    };
+                    let (applied, result) = self.apply_causal_batch_counted(&events);
                     summary.events_pulled += applied;
+                    if result.is_err() {
+                        break;
+                    }
+                    if applied == 0 || !chunk_may_be_truncated(&events) {
+                        break;
+                    }
                 }
 
-                // 3. Push our missing local causal events to peer (incremental via `peer_vvs`)
-                let peer_vv = self
-                    .peer_vvs
-                    .lock()
-                    .expect("peer_vvs lock")
-                    .get(&peer_addr)
-                    .cloned()
-                    .unwrap_or_default();
-                if let Ok(to_push) = self.store.events_missing_for(&peer_vv)
-                    && !to_push.is_empty()
-                {
-                    let to_push: Vec<CausalEvent> =
-                        to_push.iter().map(sanitize_causal_event_for_wire).collect();
-                    if let Ok(Ok((reply, _))) = tokio::time::timeout(
+                // 3. Push our missing local causal events to peer (incremental via `peer_vvs`),
+                //    in bounded chunks; a chunk that gets no reply stops the round for a retry.
+                // Each chunk is read up to the budget from the vector the peer acknowledged so
+                // far, so a large backlog is never held in memory whole.
+                //
+                // A refused chunk (the peer failed to store one of its origins and kept the
+                // others, or not) acknowledges nothing, so `peer_vvs` stays put and no seq is
+                // skipped. Resending the same mixed chunk would stall every origin behind the
+                // failing one, so the round goes on origin by origin: each acknowledged lane
+                // moves its own vector entry, and a refused lane only moves the round-robin
+                // past it (it is retried next round).
+                let mut by_lane = false;
+                let mut refused_lanes: HashSet<String> = HashSet::new();
+                for _ in 0..MAX_SYNC_CHUNKS_PER_ROUND {
+                    let peer_vv = self
+                        .peer_vvs
+                        .lock()
+                        .expect("peer_vvs lock")
+                        .get(&peer_addr)
+                        .cloned()
+                        .unwrap_or_default();
+                    let cursor_key = peer_pin.as_deref().unwrap_or(&peer_addr);
+                    let read = if by_lane {
+                        SyncSlots::missing_lane_chunk
+                    } else {
+                        SyncSlots::missing_chunk
+                    };
+                    let Ok(mut chunk) = read(
+                        &self.sync_slots,
+                        &self.store,
+                        Direction::Push,
+                        cursor_key,
+                        &peer_vv,
+                    ) else {
+                        break;
+                    };
+                    if chunk.events.is_empty() {
+                        if chunk.complete {
+                            break;
+                        }
+                        // Only a refused slot was read: nothing to send, move past it.
+                        self.sync_slots
+                            .delivered(Direction::Push, cursor_key, &chunk);
+                        continue;
+                    }
+                    let lane = chunk.events[0].origin_node_id.clone();
+                    if by_lane && refused_lanes.contains(&lane) {
+                        // Every lagging lane had its turn this round.
+                        break;
+                    }
+                    let frame = MeshFrame::SyncBatch {
+                        events: std::mem::take(&mut chunk.events),
+                    };
+                    let Ok(Ok((reply, _))) = tokio::time::timeout(
                         PEER_PROBE_TIMEOUT,
                         self.transport.send_and_recv_pinned(
                             &peer_addr,
                             peer_pin.as_deref(),
-                            &MeshFrame::SyncBatch {
-                                events: to_push.clone(),
-                            },
+                            &frame,
                         ),
                     )
                     .await
-                        && self.record_push_ack(&peer_addr, &reply, &to_push)
-                    {
-                        summary.events_pushed += to_push.len();
+                    else {
+                        break;
+                    };
+                    let MeshFrame::SyncBatch { events } = frame else {
+                        unreachable!("built as SyncBatch above");
+                    };
+                    if !self.record_push_ack(&peer_addr, &reply, &events) {
+                        let one_lane = events.iter().all(|ev| ev.origin_node_id == lane);
+                        if !by_lane && !one_lane {
+                            // Retry the same start, one lane at a time.
+                            by_lane = true;
+                            continue;
+                        }
+                        by_lane = true;
+                        refused_lanes.insert(lane);
+                        self.sync_slots
+                            .delivered(Direction::Push, cursor_key, &chunk);
+                        continue;
+                    }
+                    self.sync_slots
+                        .delivered(Direction::Push, cursor_key, &chunk);
+                    summary.events_pushed += events.len();
+                    if chunk.complete {
+                        break;
                     }
                 }
             }
@@ -3200,6 +3291,16 @@ impl MeshSyncEngine {
     }
 
     pub fn apply_causal_batch(&self, events: &[CausalEvent]) -> Result<usize, MeshSyncError> {
+        let (applied, result) = self.apply_causal_batch_counted(events);
+        result.map(|()| applied)
+    }
+
+    /// [`Self::apply_causal_batch`] that also counts what it committed when an origin failed:
+    /// the other origins' events are stored and must still be projected by the caller.
+    pub fn apply_causal_batch_counted(
+        &self,
+        events: &[CausalEvent],
+    ) -> (usize, Result<(), MeshSyncError>) {
         let mut applied = 0usize;
         // Every event is stored AND materialized before the next one is looked at, in
         // [`causal_apply_order`]. The version vector is the per-origin MAX(seq) of stored
@@ -3247,10 +3348,10 @@ impl MeshSyncEngine {
                 }
             }
         }
-        if let Some(e) = first_err {
-            return Err(e);
+        match first_err {
+            Some(e) => (applied, Err(e)),
+            None => (applied, Ok(())),
         }
-        Ok(applied)
     }
 
     /// Store a `workspace` / `pane` event together with its mirror (one transaction). Returns
@@ -8168,24 +8269,23 @@ mod tests {
         let tok = engine.create_join_token_for(Some("dvt02".into()));
 
         // Simulate pre-Epoch-1 0.2.4 inbound Hello (epoch=0, server_slug=None).
-        let (reply, applied) = engine
-            .handle_incoming_authenticated_with_applied(
-                MeshFrame::Hello {
-                    epoch: 0,
-                    l0_supported: [0, 0],
-                    protocol_version: 2,
-                    min_supported_protocol: 0,
-                    node_id: dvt_node_id.clone(),
-                    server_slug: None,
-                    server_slug_claimed: false,
-                    daemon_version: "0.2.4".into(),
-                    mesh_addr: "10.0.0.22:47200".into(),
-                    control_capabilities: Vec::new(),
-                    join_token: Some(tok),
-                },
-                Some(&dvt_node_id),
-            )
-            .unwrap();
+        let (reply, applied) = engine.handle_incoming_authenticated_with_applied(
+            MeshFrame::Hello {
+                epoch: 0,
+                l0_supported: [0, 0],
+                protocol_version: 2,
+                min_supported_protocol: 0,
+                node_id: dvt_node_id.clone(),
+                server_slug: None,
+                server_slug_claimed: false,
+                daemon_version: "0.2.4".into(),
+                mesh_addr: "10.0.0.22:47200".into(),
+                control_capabilities: Vec::new(),
+                join_token: Some(tok),
+            },
+            Some(&dvt_node_id),
+        );
+        let reply = reply.unwrap();
         assert!(matches!(
             reply,
             MeshFrame::HelloAck {
@@ -8212,24 +8312,23 @@ mod tests {
         // The stale Foreign entry (keyed by server_id/mesh_addr/old node_id) must be cleared.
         let new_node_id = "node-newepoch1reinstalled".to_string();
         let tok2 = engine.create_join_token_for(Some("dvt02".into()));
-        let (reply2, _) = engine
-            .handle_incoming_authenticated_with_applied(
-                MeshFrame::Hello {
-                    epoch: EPOCH,
-                    l0_supported: L0_SUPPORTED,
-                    protocol_version: PROTOCOL_VERSION,
-                    min_supported_protocol: MIN_COMPAT_PROTOCOL_VERSION,
-                    node_id: new_node_id.clone(),
-                    server_slug: Some("dvt02".into()),
-                    server_slug_claimed: true,
-                    daemon_version: env!("CARGO_PKG_VERSION").into(),
-                    mesh_addr: "10.0.0.22:47200".into(),
-                    control_capabilities: default_control_capabilities(),
-                    join_token: Some(tok2),
-                },
-                Some(&new_node_id),
-            )
-            .unwrap();
+        let (reply2, _) = engine.handle_incoming_authenticated_with_applied(
+            MeshFrame::Hello {
+                epoch: EPOCH,
+                l0_supported: L0_SUPPORTED,
+                protocol_version: PROTOCOL_VERSION,
+                min_supported_protocol: MIN_COMPAT_PROTOCOL_VERSION,
+                node_id: new_node_id.clone(),
+                server_slug: Some("dvt02".into()),
+                server_slug_claimed: true,
+                daemon_version: env!("CARGO_PKG_VERSION").into(),
+                mesh_addr: "10.0.0.22:47200".into(),
+                control_capabilities: default_control_capabilities(),
+                join_token: Some(tok2),
+            },
+            Some(&new_node_id),
+        );
+        let reply2 = reply2.unwrap();
         assert!(matches!(
             reply2,
             MeshFrame::HelloAck {
@@ -9573,5 +9672,526 @@ mod tests {
             team_b.members[0].extra.get("future_member_ext"),
             Some(&serde_json::json!("m-ok"))
         );
+    }
+
+    /// A log larger than one frame (`MAX_FRAME_BYTES`). Before bounded chunks its `SyncBatch`
+    /// failed in `write_frame` every round: never acknowledged, rebuilt every 15 s.
+    fn store_with_oversized_log(origin: &str) -> (Store, usize) {
+        let store = Store::open_in_memory().unwrap();
+        let blob = serde_json::to_string(&"x".repeat(60_000)).unwrap();
+        let n = 320;
+        for i in 0..n {
+            store
+                .append_local_causal_event(origin, "test_blob", &format!("blob-{i}"), &blob)
+                .unwrap();
+        }
+        (store, n)
+    }
+
+    #[test]
+    fn a_sync_request_advances_only_the_requesters_pull_cursor() {
+        let id = NodeIdentity::generate_ephemeral().unwrap();
+        let (store, _) = store_with_oversized_log("node-a");
+        let blob = serde_json::to_string(&"x".repeat(60_000)).unwrap();
+        for i in 0..100 {
+            store
+                .append_local_causal_event("node-b", "test_blob", &format!("b-{i}"), &blob)
+                .unwrap();
+        }
+        let engine = MeshSyncEngine::new(id, "local".into(), "0.4.0".into(), store).unwrap();
+        // Our push round to the same peer stands at `node-b`; the pull must not start there.
+        let pushed = tmate_storage::MissingChunk {
+            next_start: Some("node-b".into()),
+            ..Default::default()
+        };
+        engine.sync_slots.delivered(Direction::Push, "", &pushed);
+        let reply = engine
+            .handle_incoming(MeshFrame::SyncRequest {
+                version_vector: VersionVector::new(),
+            })
+            .unwrap();
+        assert!(
+            matches!(reply, MeshFrame::SyncBatch { ref events } if !events.is_empty()),
+            "{reply:?}"
+        );
+        let MeshFrame::SyncBatch { events } = reply else {
+            unreachable!();
+        };
+        assert_eq!(events[0].origin_node_id, "node-a");
+        assert!(engine.sync_slots.cursor(Direction::Pull, "").is_some());
+        assert_eq!(
+            engine.sync_slots.cursor(Direction::Push, ""),
+            Some("node-b".into())
+        );
+    }
+
+    #[test]
+    fn sync_request_replies_stay_under_one_frame_and_drain_the_log() {
+        let id = NodeIdentity::generate_ephemeral().unwrap();
+        let origin = id.node_id.clone();
+        let (store, n) = store_with_oversized_log(&origin);
+        let engine = MeshSyncEngine::new(id, "local".into(), "0.4.0".into(), store).unwrap();
+        let mut vv = VersionVector::new();
+        let mut rounds = 0;
+        loop {
+            let reply = engine
+                .handle_incoming(MeshFrame::SyncRequest {
+                    version_vector: vv.clone(),
+                })
+                .unwrap();
+            let wire = serde_json::to_vec(&reply).unwrap().len();
+            assert!(wire < tmate_protocol::MAX_FRAME_BYTES, "{wire} bytes");
+            let MeshFrame::SyncBatch { events } = reply else {
+                panic!("expected SyncBatch");
+            };
+            if events.is_empty() {
+                break;
+            }
+            for ev in &events {
+                let cur = vv.entry(ev.origin_node_id.clone()).or_insert(0);
+                assert_eq!(ev.origin_seq, *cur + 1, "gap-free per origin");
+                *cur = ev.origin_seq;
+            }
+            rounds += 1;
+            assert!(rounds < 20);
+        }
+        assert_eq!(vv.get(&origin), Some(&(n as u64)));
+        assert!(rounds > 1);
+    }
+
+    /// Mesh peer that acknowledges every `SyncBatch` (counting its events) and answers
+    /// `SyncRequest` through `source`'s real handler (or with an empty batch).
+    async fn spawn_sync_peer(
+        id_peer: &NodeIdentity,
+        source: Option<Arc<MeshSyncEngine>>,
+    ) -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+        let (addr, received, _, task) = spawn_sync_peer_refusing(id_peer, source, None).await;
+        (addr, received, task)
+    }
+
+    /// [`spawn_sync_peer`] that stores the events of each `SyncBatch` like a real receiver
+    /// (asserting every origin's seqs arrive gap-free) except those of `refuse_origin`, and
+    /// refuses a batch holding any of them, as a failing store does.
+    async fn spawn_sync_peer_refusing(
+        id_peer: &NodeIdentity,
+        source: Option<Arc<MeshSyncEngine>>,
+        refuse_origin: Option<&'static str>,
+    ) -> (
+        String,
+        Arc<AtomicUsize>,
+        Arc<std::sync::Mutex<VersionVector>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let held = Arc::new(std::sync::Mutex::new(VersionVector::new()));
+        let held_srv = Arc::clone(&held);
+        let (listener, peer_addr) = bind_tls_mesh_listener("127.0.0.1:0", id_peer)
+            .await
+            .unwrap();
+        let received = Arc::new(AtomicUsize::new(0));
+        let received_srv = Arc::clone(&received);
+        let peer_nid = id_peer.node_id.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let received_srv = Arc::clone(&received_srv);
+                let held_srv = Arc::clone(&held_srv);
+                let peer_nid = peer_nid.clone();
+                let source = source.clone();
+                tokio::spawn(async move {
+                    while let Ok(frame) = read_frame::<_, MeshFrame>(&mut sock).await {
+                        let reply = match frame {
+                            MeshFrame::Hello { .. } => MeshFrame::HelloAck {
+                                epoch: EPOCH,
+                                l0_version: L0_VERSION,
+                                l0_supported: L0_SUPPORTED,
+                                protocol_version: PROTOCOL_VERSION,
+                                min_supported_protocol: MIN_COMPAT_PROTOCOL_VERSION,
+                                app_version: "0.4.0".into(),
+                                control_only: false,
+                                node_id: peer_nid.clone(),
+                                assigned_server_slug: None,
+                                control_capabilities: default_control_capabilities(),
+                                reason: None,
+                            },
+                            MeshFrame::GossipPeers { .. } => {
+                                MeshFrame::GossipPeers { peers: Vec::new() }
+                            }
+                            req @ MeshFrame::SyncRequest { .. } => match &source {
+                                Some(src) => src.handle_incoming(req).unwrap(),
+                                None => MeshFrame::SyncBatch { events: Vec::new() },
+                            },
+                            MeshFrame::SyncBatch { events } => {
+                                received_srv.fetch_add(events.len(), Ordering::SeqCst);
+                                let mut refused = false;
+                                let mut held = held_srv.lock().unwrap();
+                                for ev in &events {
+                                    if Some(ev.origin_node_id.as_str()) == refuse_origin {
+                                        refused = true;
+                                        continue;
+                                    }
+                                    let seen = held.entry(ev.origin_node_id.clone()).or_insert(0);
+                                    assert!(ev.origin_seq <= *seen + 1, "gap before {ev:?}");
+                                    *seen = (*seen).max(ev.origin_seq);
+                                }
+                                drop(held);
+                                if refused {
+                                    MeshFrame::Reject {
+                                        reason: "fake peer: cannot store this origin".into(),
+                                    }
+                                } else {
+                                    MeshFrame::Heartbeat {
+                                        node_id: peer_nid.clone(),
+                                        timestamp: Utc::now(),
+                                    }
+                                }
+                            }
+                            _ => continue,
+                        };
+                        if write_frame(&mut sock, &reply).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        (peer_addr.to_string(), received, held, task)
+    }
+
+    fn register_peer(store: &Store, id_peer: &NodeIdentity, addr: &str) {
+        store
+            .upsert_server(&ServerRecord {
+                id: "peer-big".into(),
+                display_name: "peer-big".into(),
+                node_id: Some(id_peer.node_id.clone()),
+                source: ServerSource::MeshPeer,
+                status: ServerStatus::Online,
+                mesh_addr: Some(addr.to_string()),
+                ..Default::default()
+            })
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn oversized_push_is_acknowledged_in_bounded_chunks() {
+        let id_local = NodeIdentity::generate_ephemeral().unwrap();
+        let id_peer = NodeIdentity::generate_ephemeral().unwrap();
+        let (store, n) = store_with_oversized_log(&id_local.node_id);
+        let (addr, received, task) = spawn_sync_peer(&id_peer, None).await;
+        register_peer(&store, &id_peer, &addr);
+        let engine =
+            MeshSyncEngine::new(id_local, "local".into(), "0.4.0".into(), store.clone()).unwrap();
+
+        let first = engine.sync_all_peers_force().await.unwrap().events_pushed;
+        assert!(first > n / 2, "several chunks per round, got {first}");
+        let mut pushed = first;
+        for _ in 0..3 {
+            if pushed == n {
+                break;
+            }
+            pushed += engine.sync_all_peers_force().await.unwrap().events_pushed;
+        }
+        assert_eq!(pushed, n, "whole log acknowledged within a few rounds");
+        assert_eq!(received.load(Ordering::SeqCst), n);
+        // Acknowledged: the next round has nothing left to rebuild or resend.
+        let s2 = engine.sync_all_peers_force().await.unwrap();
+        assert_eq!(s2.events_pushed, 0);
+        assert_eq!(received.load(Ordering::SeqCst), n);
+        task.abort();
+    }
+
+    /// The peer keeps refusing every batch holding `node-a` (it stores the rest): origins past
+    /// the first chunk's budget still reach it by push alone, and no seq is ever skipped.
+    #[tokio::test]
+    async fn a_lane_the_peer_keeps_refusing_does_not_starve_the_lanes_past_the_budget() {
+        let id_local = NodeIdentity::generate_ephemeral().unwrap();
+        let id_peer = NodeIdentity::generate_ephemeral().unwrap();
+        let store = Store::open_in_memory().unwrap();
+        // 1.5 MiB each: a 4 MiB chunk starting at `node-a` holds a1 and b1, never `node-c`.
+        let blob = serde_json::to_string(&"x".repeat(1536 * 1024)).unwrap();
+        for origin in ["node-a", "node-b", "node-c"] {
+            for i in 0..4 {
+                store
+                    .append_local_causal_event(origin, "test_blob", &format!("{origin}-{i}"), &blob)
+                    .unwrap();
+            }
+        }
+        let (addr, received, held, task) =
+            spawn_sync_peer_refusing(&id_peer, None, Some("node-a")).await;
+        register_peer(&store, &id_peer, &addr);
+        let engine = MeshSyncEngine::new(id_local, "local".into(), "0.4.0".into(), store).unwrap();
+
+        let mut pushed = 0;
+        for _ in 0..3 {
+            pushed += engine.sync_all_peers_force().await.unwrap().events_pushed;
+        }
+        assert_eq!(pushed, 8, "every healthy event acknowledged");
+        // Per round at most the mixed first chunk and one lone chunk of `node-a` are refused.
+        let refused = received.load(Ordering::SeqCst) - pushed;
+        assert!(
+            refused <= 3 * 4,
+            "the refused lane is retried once per round, got {refused}"
+        );
+        let held = held.lock().unwrap().clone();
+        assert_eq!(held.get("node-b"), Some(&4));
+        assert_eq!(held.get("node-c"), Some(&4));
+        assert_eq!(held.get("node-a"), None);
+        let acked = engine.peer_vvs.lock().unwrap().get(&addr).cloned().unwrap();
+        assert_eq!(
+            acked.get("node-a"),
+            None,
+            "nothing of the refused lane counts as held"
+        );
+        assert_eq!(acked.get("node-c"), Some(&4));
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn a_push_round_moves_past_a_refused_head_instead_of_stalling() {
+        let id_local = NodeIdentity::generate_ephemeral().unwrap();
+        let id_peer = NodeIdentity::generate_ephemeral().unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let event = |origin: &str, entity_id: String| CausalEvent {
+            origin_node_id: origin.into(),
+            origin_seq: 1,
+            hlc: tmate_domain::HlcTimestamp {
+                wall_ms: 1,
+                logical: 0,
+                node_id: origin.into(),
+            },
+            entity_type: "test_blob".into(),
+            entity_id,
+            payload_json: "null".into(),
+            extra: Default::default(),
+        };
+        // First in origin order, and too large for one frame once escaped.
+        store
+            .apply_remote_causal_event(&event("node-a", "\u{1}".repeat(3 * 1024 * 1024)))
+            .unwrap();
+        store
+            .apply_remote_causal_event(&event("node-b", "ok".into()))
+            .unwrap();
+        let (addr, received, task) = spawn_sync_peer(&id_peer, None).await;
+        register_peer(&store, &id_peer, &addr);
+        let engine = MeshSyncEngine::new(id_local, "local".into(), "0.4.0".into(), store).unwrap();
+        let pushed = engine.sync_all_peers_force().await.unwrap().events_pushed;
+        assert_eq!(pushed, 1, "the healthy origin is pushed in the same round");
+        assert_eq!(received.load(Ordering::SeqCst), 1);
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn pushed_chunks_advance_the_peer_round_robin_once_acknowledged() {
+        let id_local = NodeIdentity::generate_ephemeral().unwrap();
+        let id_peer = NodeIdentity::generate_ephemeral().unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let blob = serde_json::to_string(&"x".repeat(60_000)).unwrap();
+        for seq in 1..=100u64 {
+            for origin in ["node-a", "node-b"] {
+                store
+                    .apply_remote_causal_event(&CausalEvent {
+                        origin_node_id: origin.into(),
+                        origin_seq: seq,
+                        hlc: tmate_domain::HlcTimestamp {
+                            wall_ms: seq as i64,
+                            logical: 0,
+                            node_id: origin.into(),
+                        },
+                        entity_type: "test_blob".into(),
+                        entity_id: format!("blob-{origin}-{seq}"),
+                        payload_json: blob.clone(),
+                        extra: Default::default(),
+                    })
+                    .unwrap();
+            }
+        }
+        let (addr, _, task) = spawn_sync_peer(&id_peer, None).await;
+        register_peer(&store, &id_peer, &addr);
+        let engine = MeshSyncEngine::new(id_local, "local".into(), "0.4.0".into(), store).unwrap();
+        assert_eq!(
+            engine.sync_slots.cursor(Direction::Push, &id_peer.node_id),
+            None
+        );
+        let pushed = engine.sync_all_peers_force().await.unwrap().events_pushed;
+        assert_eq!(pushed, 200);
+        assert!(
+            engine
+                .sync_slots
+                .cursor(Direction::Push, &id_peer.node_id)
+                .is_some(),
+            "keyed by the peer's NodeId once acknowledged"
+        );
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn oversized_pull_catches_up_in_bounded_chunks() {
+        let id_local = NodeIdentity::generate_ephemeral().unwrap();
+        let id_peer = NodeIdentity::generate_ephemeral().unwrap();
+        let id_source = NodeIdentity::generate_ephemeral().unwrap();
+        let origin = id_source.node_id.clone();
+        let (source_store, n) = store_with_oversized_log(&origin);
+        let source = Arc::new(
+            MeshSyncEngine::new(id_source, "src".into(), "0.4.0".into(), source_store).unwrap(),
+        );
+        let (addr, _, task) = spawn_sync_peer(&id_peer, Some(source)).await;
+        let store = Store::open_in_memory().unwrap();
+        register_peer(&store, &id_peer, &addr);
+        let engine =
+            MeshSyncEngine::new(id_local, "local".into(), "0.4.0".into(), store.clone()).unwrap();
+
+        let first = engine.sync_all_peers_force().await.unwrap().events_pulled;
+        assert!(first > n / 2, "several chunks per round, got {first}");
+        let mut pulled = first;
+        for _ in 0..3 {
+            if pulled == n {
+                break;
+            }
+            pulled += engine.sync_all_peers_force().await.unwrap().events_pulled;
+        }
+        assert_eq!(pulled, n);
+        assert_eq!(
+            store.version_vector().unwrap().get(&origin),
+            Some(&(n as u64))
+        );
+        task.abort();
+    }
+
+    /// A pulled chunk refused for one origin still counts the other origins' committed
+    /// events, so the daemon projects them (it only reconciles after a pull that applied some).
+    #[tokio::test]
+    async fn a_partly_failed_pull_still_counts_what_it_committed() {
+        let id_local = NodeIdentity::generate_ephemeral().unwrap();
+        let id_peer = NodeIdentity::generate_ephemeral().unwrap();
+        let id_source = NodeIdentity::generate_ephemeral().unwrap();
+        let source_store = Store::open_in_memory().unwrap();
+        source_store
+            .insert_local_todo(
+                "node-bad",
+                &tmate_domain::TodoItem {
+                    id: "todo-bad".into(),
+                    title: "t".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        source_store
+            .append_local_causal_event("node-good", "test_blob", "blob-good", "{}")
+            .unwrap();
+        let source = Arc::new(
+            MeshSyncEngine::new(id_source, "src".into(), "0.4.0".into(), source_store).unwrap(),
+        );
+        let (addr, _, task) = spawn_sync_peer(&id_peer, Some(source)).await;
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("t.db");
+        let store = Store::open(&db).unwrap();
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER fail_todo BEFORE INSERT ON todos
+                 BEGIN SELECT RAISE(ABORT, 'injected'); END;",
+            )
+            .unwrap();
+        register_peer(&store, &id_peer, &addr);
+        let engine =
+            MeshSyncEngine::new(id_local, "local".into(), "0.4.0".into(), store.clone()).unwrap();
+
+        let pulled = engine.sync_all_peers_force().await.unwrap().events_pulled;
+        assert_eq!(pulled, 1);
+        let vv = store.version_vector().unwrap();
+        assert_eq!(vv.get("node-good"), Some(&1));
+        assert!(!vv.contains_key("node-bad"), "{vv:?}");
+        task.abort();
+    }
+
+    /// A stored event one frame cannot carry (e.g. a huge bot rule from before local writes
+    /// were capped), followed by a normal event of the same origin, plus one event of another
+    /// origin.
+    fn store_with_unframeable_event(origin: &str) -> Store {
+        let store = Store::open_in_memory().unwrap();
+        let huge = serde_json::to_string(&"\"".repeat(9 * 1024 * 1024)).unwrap();
+        for (origin, seq, ty, id, payload) in [
+            (origin, 1, "bot_rule", "rule-huge", huge),
+            (origin, 2, "test_blob", "blob-after", "\"ok\"".to_string()),
+            (
+                "node-other",
+                1,
+                "test_blob",
+                "blob-other",
+                "\"ok\"".to_string(),
+            ),
+        ] {
+            store
+                .apply_remote_causal_event(&CausalEvent {
+                    origin_node_id: origin.into(),
+                    origin_seq: seq,
+                    hlc: tmate_domain::HlcTimestamp {
+                        wall_ms: seq as i64,
+                        logical: 0,
+                        node_id: origin.into(),
+                    },
+                    entity_type: ty.into(),
+                    entity_id: id.into(),
+                    payload_json: payload,
+                    extra: Default::default(),
+                })
+                .unwrap();
+        }
+        store
+    }
+
+    /// The unframeable slot is never stood in for (the receiver would count it and lose its
+    /// content for good): its origin stops there in both directions, the other origin still
+    /// syncs, and later rounds neither fail nor resend anything.
+    #[tokio::test]
+    async fn an_unframeable_event_blocks_only_its_origin_in_either_direction() {
+        let id_local = NodeIdentity::generate_ephemeral().unwrap();
+        let id_peer = NodeIdentity::generate_ephemeral().unwrap();
+        let id_source = NodeIdentity::generate_ephemeral().unwrap();
+        let origin = "node-legacy";
+
+        // Pull: the source answers over real TLS frames.
+        let source = Arc::new(
+            MeshSyncEngine::new(
+                id_source,
+                "src".into(),
+                "0.4.0".into(),
+                store_with_unframeable_event(origin),
+            )
+            .unwrap(),
+        );
+        let (addr, _, task) = spawn_sync_peer(&id_peer, Some(source)).await;
+        let store = Store::open_in_memory().unwrap();
+        register_peer(&store, &id_peer, &addr);
+        let engine = MeshSyncEngine::new(
+            id_local.clone(),
+            "local".into(),
+            "0.4.0".into(),
+            store.clone(),
+        )
+        .unwrap();
+        let mut pulled = 0;
+        for _ in 0..3 {
+            pulled += engine.sync_all_peers_force().await.unwrap().events_pulled;
+        }
+        assert_eq!(pulled, 1);
+        let vv = store.version_vector().unwrap();
+        assert_eq!(vv.get(origin), None);
+        assert_eq!(vv.get("node-other"), Some(&1));
+        task.abort();
+
+        // Push: only the other origin is sent, once.
+        let store = store_with_unframeable_event(origin);
+        let (addr, received, task) = spawn_sync_peer(&id_peer, None).await;
+        register_peer(&store, &id_peer, &addr);
+        let engine = MeshSyncEngine::new(id_local, "local".into(), "0.4.0".into(), store).unwrap();
+        let mut pushed = 0;
+        for _ in 0..3 {
+            pushed += engine.sync_all_peers_force().await.unwrap().events_pushed;
+        }
+        assert_eq!(pushed, 1);
+        assert_eq!(received.load(Ordering::SeqCst), 1);
+        task.abort();
     }
 }

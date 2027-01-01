@@ -10,6 +10,9 @@ pub(crate) struct ForwardPin {
     addr: String,
 }
 
+/// Events moved in one Mesh round beyond which freed heap is returned to the OS right away.
+const LARGE_SYNC_EVENTS: usize = 256;
+
 impl TmatedEngine {
     /// Handle an incoming Mesh frame authenticated by Mutual TLS (`peer_node_id` derived directly
     /// from the verified X.509 client certificate), enforcing identity binding & paired-peer trust
@@ -26,7 +29,11 @@ impl TmatedEngine {
             .flatten()
             .map(|s| s.capabilities)
             .unwrap_or_else(probe_local_capabilities);
-        match self.mesh.join_peer(&peer_addr, &token, caps).await {
+        let joined = self.mesh.join_peer(&peer_addr, &token, caps).await;
+        // The join pull may have committed events even when it then failed.
+        self.reconcile_team_report_events();
+        self.spawn_delegation_reconcile(Vec::new());
+        match joined {
             Ok(merged) => {
                 self.trigger_pending_peer_auto_upgrades();
                 self.emit_event(
@@ -713,28 +720,27 @@ impl TmatedEngine {
                 }
                 self.handle_activate_upgrade(request_id, transfer_id, restart_daemon)
             }
-            other => match self
-                .mesh
-                .handle_incoming_authenticated_with_applied(other, authenticated_peer_node_id)
-            {
-                Ok((reply, applied)) => {
-                    if applied > 0 {
-                        self.reconcile_team_report_events();
-                        self.spawn_delegation_reconcile(Vec::new());
-                        let peer_id = authenticated_peer_node_id.unwrap_or("mesh");
-                        self.emit_event(
-                            "mesh.synced",
-                            peer_id,
-                            format!("Applied {applied} inbound Mesh update(s)"),
-                            serde_json::json!({ "applied": applied }),
-                        );
-                    }
-                    reply
+            other => {
+                let (reply, applied) = self
+                    .mesh
+                    .handle_incoming_authenticated_with_applied(other, authenticated_peer_node_id);
+                // Projected even when the batch is refused for one origin: the others are
+                // committed, and their resend is a no-op that would never project them.
+                if applied > 0 {
+                    self.reconcile_team_report_events();
+                    self.spawn_delegation_reconcile(Vec::new());
+                    let peer_id = authenticated_peer_node_id.unwrap_or("mesh");
+                    self.emit_event(
+                        "mesh.synced",
+                        peer_id,
+                        format!("Applied {applied} inbound Mesh update(s)"),
+                        serde_json::json!({ "applied": applied }),
+                    );
                 }
-                Err(e) => MeshFrame::Reject {
+                reply.unwrap_or_else(|e| MeshFrame::Reject {
                     reason: e.to_string(),
-                },
-            },
+                })
+            }
         }
     }
 
@@ -760,6 +766,11 @@ impl TmatedEngine {
             events_pulled: sum.events_pulled,
             events_pushed: sum.events_pushed,
         };
+        // A catch-up (restart, new peer) moves the log in bounded chunks but still peaks the
+        // per-thread malloc arenas; hand that back now instead of at the next maintenance.
+        if report.events_pulled + report.events_pushed >= LARGE_SYNC_EVENTS {
+            tokio::task::spawn_blocking(crate::platform::release_free_heap);
+        }
         // Deferred reports may be unblocked by pane/team mirrors that arrive outside the
         // causal log (authoritative peer snapshots), so retry them on every sync cycle.
         if report.events_pulled > 0 || self.has_deferred_team_reports() {

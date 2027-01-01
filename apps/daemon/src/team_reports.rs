@@ -100,7 +100,7 @@ impl ReconcileState {
 /// Per-pass memo so one reconcile pass looks each tombstone up at most once.
 #[derive(Default)]
 struct ReconcilePass {
-    tombstones: std::collections::HashMap<(&'static str, String), bool>,
+    tombstones: std::collections::HashMap<(&'static str, String, Option<String>), bool>,
     /// Reports whose delivered transition this pass skipped as expired history.
     expired_delivered: std::collections::HashSet<String>,
 }
@@ -1349,21 +1349,28 @@ impl TmatedEngine {
         }
     }
 
-    /// Whether a replicated tombstone (`team_deleted`, `pane_deleted`, ...) exists.
+    /// Whether a replicated tombstone (`team_deleted`, `pane_deleted`, ...) exists, recorded
+    /// by `owner_node_id` when given (only the owner may delete its panes and workspaces).
     fn tombstoned(
         &self,
         pass: &mut ReconcilePass,
         entity_type: &'static str,
         id: &str,
+        owner_node_id: Option<&str>,
     ) -> Result<bool, ()> {
-        if let Some(hit) = pass.tombstones.get(&(entity_type, id.to_string())) {
+        let key = (
+            entity_type,
+            id.to_string(),
+            owner_node_id.map(str::to_string),
+        );
+        if let Some(hit) = pass.tombstones.get(&key) {
             return Ok(*hit);
         }
         let hit = self
             .store
-            .has_causal_event(entity_type, id)
+            .has_tombstone_from(entity_type, id, owner_node_id)
             .map_err(|_| ())?;
-        pass.tombstones.insert((entity_type, id.to_string()), hit);
+        pass.tombstones.insert(key, hit);
         Ok(hit)
     }
 
@@ -1390,7 +1397,7 @@ impl TmatedEngine {
         let team = match self.store.get_team(&d.team_id) {
             Ok(Some(team)) => team,
             Ok(None) => {
-                return match self.tombstoned(pass, "team_deleted", &d.team_id) {
+                return match self.tombstoned(pass, "team_deleted", &d.team_id, None) {
                     Ok(true) => EventOutcome::Rejected,
                     Ok(false) => EventOutcome::MissingData,
                     Err(()) => EventOutcome::StorageError,
@@ -1405,14 +1412,16 @@ impl TmatedEngine {
                 return EventOutcome::Rejected;
             }
             Ok(None) => {
+                let owner = self.resolve_owner_node_id(&d.recipient_server_id);
                 let workspace = team
                     .members
                     .iter()
                     .find(|m| m.pane_id.as_deref() == Some(d.recipient_pane_id.as_str()))
                     .map(|m| m.workspace_id.clone());
-                let pane_gone = self.tombstoned(pass, "pane_deleted", &d.recipient_pane_id);
+                let pane_gone =
+                    self.tombstoned(pass, "pane_deleted", &d.recipient_pane_id, Some(&owner));
                 let ws_gone = match workspace {
-                    Some(ws) => self.tombstoned(pass, "workspace_deleted", &ws),
+                    Some(ws) => self.tombstoned(pass, "workspace_deleted", &ws, Some(&owner)),
                     None => Ok(false),
                 };
                 return match (pane_gone, ws_gone) {
@@ -1485,36 +1494,76 @@ impl TmatedEngine {
             *state = ReconcileState::default();
         }
         self.reconcile_team_report_events();
+        self.prune_team_reports_now();
+    }
+
+    /// Drops finished Team reports (startup and periodic maintenance): delivered ones past
+    /// [`DELIVERED_RETENTION_MS`] or [`tmate_storage::TEAM_REPORT_MAX_DELIVERED`], and ones that
+    /// can never be delivered because their recipient pane is gone.
+    ///
+    /// Pending reports of live recipients are never pruned, even when their Team was deleted
+    /// (they are still delivered). "Gone" never guesses: if panes cannot be listed nothing is
+    /// pruned for it; this node's own panes count as closed when absent, a remote pane only
+    /// when a stored `pane_deleted` event declares as its origin the stable `NodeId` this node
+    /// resolves as the pane's owner. A missing mirror, or a tombstone stored under another
+    /// origin, is not evidence. This filters by the declared origin of stored events; it is not
+    /// a defence against every forgery (that rests on how Mesh admits relayed events).
+    pub(crate) fn prune_team_reports_now(&self) -> tmate_storage::TeamReportPrune {
         let reports = match self.store.list_team_reports() {
             Ok(reports) => reports,
             Err(e) => {
                 tracing::warn!(error = %e, "list team reports; skipping prune");
-                return;
+                return Default::default();
             }
         };
-        let gone: std::collections::HashSet<String> = match self.store.list_panes() {
+        let mut gone_panes = std::collections::HashSet::new();
+        match self.store.list_panes() {
             Ok(panes) => {
                 let known: std::collections::HashSet<String> =
                     panes.into_iter().map(|p| p.id).collect();
-                reports
-                    .into_iter()
-                    .filter(|d| {
-                        self.resolve_owner_node_id(&d.recipient_server_id) == self.node_id
-                            && !known.contains(&d.recipient_pane_id)
-                    })
-                    .map(|d| d.recipient_pane_id)
-                    .collect()
+                for d in &reports {
+                    if known.contains(&d.recipient_pane_id)
+                        || gone_panes.contains(&d.recipient_pane_id)
+                    {
+                        continue;
+                    }
+                    // Only count a tombstone stored under the owner's NodeId as its origin.
+                    let owner = self.resolve_owner_node_id(&d.recipient_server_id);
+                    let gone = owner == self.node_id
+                        || self
+                            .store
+                            .has_tombstone_from("pane_deleted", &d.recipient_pane_id, Some(&owner))
+                            .unwrap_or(false);
+                    if gone {
+                        gone_panes.insert(d.recipient_pane_id.clone());
+                    }
+                }
             }
             Err(e) => {
                 tracing::warn!(error = %e, "list panes; skipping closed-pane report prune");
+            }
+        }
+        drop(reports);
+        match self.store.prune_team_reports(
+            Utc::now().timestamp_millis() - DELIVERED_RETENTION_MS,
+            tmate_storage::TEAM_REPORT_MAX_DELIVERED,
+            &gone_panes,
+        ) {
+            Ok(pruned) => {
+                if pruned.total() > 0 {
+                    tracing::info!(
+                        expired = pruned.expired,
+                        over_cap = pruned.over_cap,
+                        undeliverable = pruned.undeliverable,
+                        "pruned team reports"
+                    );
+                }
+                pruned
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "prune team reports");
                 Default::default()
             }
-        };
-        if let Err(e) = self.store.prune_team_reports(
-            Utc::now().timestamp_millis() - DELIVERED_RETENTION_MS,
-            &gone,
-        ) {
-            tracing::warn!(error = %e, "prune team reports");
         }
     }
 }
@@ -1600,6 +1649,60 @@ mod tests {
         .await
         .expect("engine");
         (dir, engine)
+    }
+
+    /// A message that passes L1 but would not fit one Mesh frame once escaped again inside
+    /// its causal event is refused before anything is stored, emitted or dispatched.
+    #[tokio::test]
+    async fn a_team_message_too_large_to_replicate_is_refused_without_side_effects() {
+        let (_dir, engine) = engine().await;
+        engine
+            .store
+            .upsert_team(&Team {
+                id: "team-big".into(),
+                name: "big".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let mut events = engine.subscribe_internal_events();
+        // ~12 MiB inside one L1 frame (`\"` each), ~24 MiB inside a causal event.
+        let body = "\"".repeat(6 * 1024 * 1024);
+        let resp = engine
+            .handle_send_team_message("team-big".into(), body, Vec::new(), None, None, 0)
+            .await;
+        assert!(
+            matches!(&resp, ClientResponse::Error { code, message }
+                if code == "send_team_message" && message.contains("too large")),
+            "{resp:?}"
+        );
+        assert!(
+            engine
+                .store
+                .list_team_messages("team-big", 10, None)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            engine
+                .store
+                .list_causal_events_of_type_after("team_message", 0)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(events.try_recv().is_err(), "nothing emitted");
+
+        let ok = engine
+            .handle_send_team_message("team-big".into(), "hi".into(), Vec::new(), None, None, 0)
+            .await;
+        assert!(matches!(ok, ClientResponse::TeamMessage(_)), "{ok:?}");
+        assert_eq!(
+            engine
+                .store
+                .list_causal_events_of_type_after("team_message", 0)
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     fn pane(id: &str, server: &str) -> PaneRecord {
@@ -2546,6 +2649,41 @@ mod tests {
         assert!(engine.store.list_bot_runs(10).unwrap().is_empty());
     }
 
+    #[tokio::test]
+    async fn a_bot_rule_too_large_to_replicate_is_refused_before_saving() {
+        let (_dir, engine) = engine().await;
+        let mut rule = tmate_domain::BotRule {
+            id: "bot-huge".into(),
+            name: "x".repeat(tmate_storage::MAX_CAUSAL_EVENT_WIRE_BYTES),
+            target_server_id: "local".into(),
+            ..Default::default()
+        };
+        let resp = engine.handle_upsert_bot_rule(rule.clone());
+        assert!(
+            matches!(&resp, ClientResponse::Error { code, .. } if code == "storage"),
+            "{resp:?}"
+        );
+        assert!(engine.store.list_bot_rules().unwrap().is_empty());
+        assert!(
+            engine
+                .store
+                .list_causal_events_of_type_after("bot_rule", 0)
+                .unwrap()
+                .is_empty()
+        );
+        rule.name = "small".into();
+        let resp = engine.handle_upsert_bot_rule(rule);
+        assert!(matches!(resp, ClientResponse::Ok { .. }), "{resp:?}");
+        assert_eq!(
+            engine
+                .store
+                .list_causal_events_of_type_after("bot_rule", 0)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
     /// Restart recovery survives storage errors (listing all cards, reading a question): it
     /// keeps the card, retries, and delivers a decision made meanwhile from the latest state.
     #[tokio::test]
@@ -3042,6 +3180,90 @@ mod tests {
         );
     }
 
+    /// A SyncBatch refused because one origin fails still committed the other origins'
+    /// events: a Team report among them is projected right away, not after some later event
+    /// or a restart (its resend is deduplicated and would never project it).
+    #[tokio::test]
+    async fn a_report_committed_in_a_partly_refused_batch_is_projected_immediately() {
+        let (dir, engine, [alpha, _, _]) = fault_fixture().await;
+        let node = engine.node_id.clone();
+        engine
+            .store
+            .upsert_pane(&pane("pane-peer", "node-peer"))
+            .unwrap();
+        let mut team = engine.store.get_team("team-f").unwrap().unwrap();
+        team.members.push(TeamMember {
+            server_id: "node-peer".into(),
+            workspace_id: "ws-pane-peer".into(),
+            pane_id: Some("pane-peer".into()),
+            alias: "peer".into(),
+            ..Default::default()
+        });
+        engine.store.upsert_team(&team).unwrap();
+
+        // Another origin's todo lane fails to project on this receiver.
+        sqlite(&dir)
+            .execute_batch(
+                "CREATE TRIGGER fail_todo BEFORE INSERT ON todos
+                 BEGIN SELECT RAISE(ABORT, 'injected'); END;",
+            )
+            .unwrap();
+        let source = tmate_storage::Store::open_in_memory().unwrap();
+        source
+            .insert_local_todo(
+                "node-bad",
+                &tmate_domain::TodoItem {
+                    id: "todo-bad".into(),
+                    title: "t".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let bad = source
+            .events_missing_for(&Default::default())
+            .unwrap()
+            .remove(0);
+        let report = remote_event(
+            "node-peer",
+            1,
+            &peer_report("tmsg-mixed", "team-f", &alpha, &node),
+        );
+
+        let reply = engine
+            .handle_mesh_frame(
+                tmate_protocol::MeshFrame::SyncBatch {
+                    events: vec![bad, report.clone()],
+                },
+                None,
+            )
+            .await;
+        assert!(
+            matches!(reply, tmate_protocol::MeshFrame::Reject { .. }),
+            "{reply:?}"
+        );
+        assert_eq!(
+            pending_for(&engine, &alpha),
+            1,
+            "projected without a resend"
+        );
+
+        // The healthy lane's resend is a deduplicated no-op.
+        let reply = engine
+            .handle_mesh_frame(
+                tmate_protocol::MeshFrame::SyncBatch {
+                    events: vec![report],
+                },
+                None,
+            )
+            .await;
+        assert!(
+            matches!(reply, tmate_protocol::MeshFrame::Heartbeat { .. }),
+            "{reply:?}"
+        );
+        assert_eq!(engine.store.list_team_reports().unwrap().len(), 1);
+        assert_eq!(pending_for(&engine, &alpha), 1);
+    }
+
     #[tokio::test]
     async fn restart_restores_own_reports_and_prune_never_guesses() {
         let (dir, engine, [alpha, beta, _]) = fault_fixture().await;
@@ -3093,6 +3315,82 @@ mod tests {
             .map(|d| d.message_id)
             .collect();
         assert_eq!(left, vec!["tmsg-remote".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn periodic_report_prune_drops_only_finished_or_undeliverable_reports() {
+        let (_dir, engine, [alpha, _, _]) = fault_fixture().await;
+        let remote = |mid: &str, team: &str, pane_id: &str| TeamReportDelivery {
+            created_at_ms: 1,
+            ..peer_report(mid, team, &pane(pane_id, "node-peer"), "node-peer")
+        };
+        let reports = [
+            // Pending, live recipients: kept however old (no delivered event ever arrived).
+            TeamReportDelivery {
+                created_at_ms: 1,
+                ..peer_report("tmsg-local-old", "team-f", &alpha, "local")
+            },
+            remote("tmsg-remote-old", "team-f", "pane-remote-live"),
+            // Team missing here without a tombstone: not evidence of deletion.
+            remote("tmsg-team-unsynced", "team-unsynced", "pane-remote-live"),
+            // A deleted Team's unread reports still reach the live pane.
+            remote("tmsg-team-deleted", "team-dead", "pane-remote-live"),
+            // Replicated pane tombstone: can never be delivered.
+            remote("tmsg-pane-deleted", "team-f", "pane-remote-dead"),
+            // No mirror and a tombstone forged by another node: the recipient may be alive.
+            remote("tmsg-pane-forged", "team-f", "pane-remote-forged"),
+        ];
+        for d in &reports {
+            engine.store.merge_team_report(d, false).unwrap();
+        }
+        let mut delivered = remote("tmsg-delivered-old", "team-f", "pane-remote-live");
+        delivered.delivered_at_ms = Some(1);
+        engine.store.merge_team_report(&delivered, true).unwrap();
+        for (kind, id) in [
+            ("pane_deleted", "pane-remote-dead"),
+            ("team_deleted", "team-dead"),
+        ] {
+            engine
+                .store
+                .append_local_causal_event("node-peer", kind, id, "{}")
+                .unwrap();
+        }
+        engine
+            .store
+            .append_local_causal_event("node-impostor", "pane_deleted", "pane-remote-forged", "{}")
+            .unwrap();
+
+        let pruned = engine.prune_team_reports_now();
+        assert_eq!(
+            pruned,
+            tmate_storage::TeamReportPrune {
+                expired: 1,
+                over_cap: 0,
+                undeliverable: 1,
+            }
+        );
+        let mut left: Vec<String> = engine
+            .store
+            .list_team_reports()
+            .unwrap()
+            .into_iter()
+            .map(|d| d.message_id)
+            .collect();
+        left.sort();
+        assert_eq!(
+            left,
+            [
+                "tmsg-local-old",
+                "tmsg-pane-forged",
+                "tmsg-remote-old",
+                "tmsg-team-deleted",
+                "tmsg-team-unsynced"
+            ]
+        );
+        assert_eq!(engine.prune_team_reports_now().total(), 0);
+        // The periodic maintenance pass runs the same prune.
+        engine.run_low_frequency_maintenance();
+        assert_eq!(engine.store.list_team_reports().unwrap().len(), 5);
     }
 
     fn pending_for(engine: &TmatedEngine, pane: &PaneRecord) -> usize {
@@ -3405,6 +3703,60 @@ mod tests {
             1,
             "late membership still delivers"
         );
+    }
+
+    #[tokio::test]
+    async fn only_the_recipient_owner_tombstone_rejects_a_report_without_mirror() {
+        let (_dir, engine, _) = fault_fixture().await;
+        let far = pane("pane-far", "node-far");
+        let mut team = engine.store.get_team("team-f").unwrap().unwrap();
+        team.members.push(TeamMember {
+            server_id: "node-far".into(),
+            workspace_id: far.workspace_id.clone(),
+            pane_id: Some(far.id.clone()),
+            alias: "far".into(),
+            ..Default::default()
+        });
+        engine.store.upsert_team(&team).unwrap();
+        let report = peer_report("tmsg-far", "team-f", &far, "node-far");
+        engine
+            .store
+            .apply_remote_causal_event(&remote_event("node-peer", 1, &report))
+            .unwrap();
+        // Another node's tombstones for the recipient pane and its workspace prove nothing:
+        // the report waits for the mirror instead of being dropped.
+        for (seq, kind, id) in [
+            (1, "pane_deleted", far.id.as_str()),
+            (2, "workspace_deleted", far.workspace_id.as_str()),
+        ] {
+            engine
+                .store
+                .apply_remote_causal_event(&tombstone("node-impostor", seq, kind, id))
+                .unwrap();
+        }
+        engine.init_team_reports();
+        assert!(engine.has_deferred_team_reports());
+
+        for (kind, id) in [
+            ("pane_deleted", far.id.as_str()),
+            ("workspace_deleted", far.workspace_id.as_str()),
+        ] {
+            let (_dir2, probe, _) = fault_fixture().await;
+            probe.store.upsert_team(&team).unwrap();
+            probe
+                .store
+                .apply_remote_causal_event(&remote_event("node-peer", 1, &report))
+                .unwrap();
+            probe
+                .store
+                .apply_remote_causal_event(&tombstone("node-far", 1, kind, id))
+                .unwrap();
+            probe.init_team_reports();
+            assert!(
+                !probe.has_deferred_team_reports(),
+                "{kind} by the owner rejects"
+            );
+        }
     }
 
     #[tokio::test]

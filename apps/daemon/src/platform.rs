@@ -602,6 +602,23 @@ pub(crate) fn spawn_detached_runner_pending(
     }
 }
 
+/// Hands free heap pages back to the OS after a large transient allocation burst.
+///
+/// glibc keeps up to `8 × cores` malloc arenas and never shrinks one below its peak on its own,
+/// so a long-running daemon's RSS otherwise stays at the sum of every worker thread's worst
+/// moment. Other allocators/platforms already return memory and make this a no-op.
+pub(crate) fn release_free_heap() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        unsafe extern "C" {
+            fn malloc_trim(pad: usize) -> i32;
+        }
+        unsafe {
+            malloc_trim(0);
+        }
+    }
+}
+
 #[cfg(unix)]
 pub(crate) fn libc_setsid() -> i32 {
     unsafe extern "C" {
