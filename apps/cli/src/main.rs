@@ -25,7 +25,7 @@ struct Cli {
     #[arg(long, global = true)]
     ipc: Option<String>,
 
-    /// Connect to isolated Self-Evolve sandbox daemon.
+    /// Connect to isolated Self-Improve sandbox daemon.
     #[arg(long, global = true, default_value_t = false)]
     sandbox: bool,
 
@@ -202,7 +202,7 @@ enum Commands {
         #[arg(long)]
         count: Option<usize>,
     },
-    /// Plan/launch a Self-Evolve worktree, or run isolated `trial` / `sandbox-trial` checks.
+    /// Plan/launch a Self-Improve worktree, or run isolated `trial` / `sandbox-trial` checks.
     #[command(args_conflicts_with_subcommands = true)]
     Evolve {
         #[command(subcommand)]
@@ -549,7 +549,7 @@ enum EvolveCmd {
         #[arg(long, default_value_t = 15)]
         health_timeout_secs: u64,
     },
-    /// Launch a candidate binary for Self-Evolve trial and capture crash stderr on failure.
+    /// Launch a candidate binary for Self-Improve trial and capture crash stderr on failure.
     Trial {
         #[arg(long)]
         candidate_bin: PathBuf,
@@ -1662,7 +1662,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 } else {
                     let stderr = String::from_utf8_lossy(&output.stderr);
                     anyhow::bail!(
-                        "trial build exited with {:?}; captured stderr for Self-Evolve feedback:\n{}",
+                        "trial build exited with {:?}; captured stderr for Self-Improve feedback:\n{}",
                         output.status.code(),
                         stderr
                     );
@@ -2736,7 +2736,7 @@ async fn run_evolve_sandbox_trial(
                 .map(|s| s.trim().to_string())
                 .unwrap_or_default();
             anyhow::bail!(
-                "sandbox trial FAILED ({err}); captured output for Self-Evolve feedback:\n{stderr}"
+                "sandbox trial FAILED ({err}); captured output for Self-Improve feedback:\n{stderr}"
             );
         }
     }

@@ -174,6 +174,11 @@ pub enum TextKey {
     SelfImproveSessionStopped,
     SelfImproveDeleteWorktreeAction,
     SelfImproveDeletingWorktreeStatus,
+    SelfImproveWorktreeDeleted,
+    SelfImproveWorktreeReady,
+    SelfImprovePlanned,
+    SelfImproveDeleteFailed,
+    SelfImproveLaunchFailed,
     StartIsolatedShell,
     DaemonNotConnected,
     ActionRemember,
@@ -506,6 +511,20 @@ pub enum TextKey {
     ErrorDaemonUnavailable,
     ErrorConnectGeneric,
     ErrorUpdateGeneric,
+    ErrorWorkspaceNotFound,
+    ErrorWorkspaceNoRecordedWorktree,
+    ErrorWorkspaceBusy,
+    ErrorWorkspaceNotLocalOwner,
+    ErrorWorkspaceSharedWorktree,
+    ErrorWorkspaceRunnerAlive,
+    ErrorWorkspaceInvalidTarget,
+    ErrorWorkspaceGitFailed,
+    ErrorWorkspaceInvalidRequest,
+    ErrorWorkspaceStorage,
+    ErrorWorkspaceInterrupted,
+    ErrorWorkspaceRunnerMissing,
+    ErrorWorkspaceRunnerSpawn,
+    ErrorWorkspaceActionGeneric,
     TabTooltipOscTitle,
     TabTooltipAgent,
     TabTooltipTeam,
@@ -562,16 +581,16 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
         (Locale::ZhCn, TextKey::NavSettings) => "设置",
 
         (Locale::En, TextKey::NavSelfImproveDebug) => "Self-Improve & Debug",
-        (Locale::ZhCn, TextKey::NavSelfImproveDebug) => "自我进化与调试",
+        (Locale::ZhCn, TextKey::NavSelfImproveDebug) => "自我改进与调试",
 
         (Locale::En, TextKey::TabSelfImprove) => "Self-Improve",
-        (Locale::ZhCn, TextKey::TabSelfImprove) => "自我进化",
+        (Locale::ZhCn, TextKey::TabSelfImprove) => "自我改进",
 
         (Locale::En, TextKey::TabDebug) => "Debug",
         (Locale::ZhCn, TextKey::TabDebug) => "调试",
 
         (Locale::En, TextKey::StartSelfImproveAgent) => "Start Self-Improve Agent",
-        (Locale::ZhCn, TextKey::StartSelfImproveAgent) => "启动自我进化 Agent",
+        (Locale::ZhCn, TextKey::StartSelfImproveAgent) => "启动自我改进 Agent",
 
         (Locale::En, TextKey::NewSelfImproveWorktree) => "New Worktree",
         (Locale::ZhCn, TextKey::NewSelfImproveWorktree) => "新建隔离 Worktree",
@@ -587,13 +606,13 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
         (Locale::ZhCn, TextKey::ImproveTeammate) => "改进 Teammate",
 
         (Locale::En, TextKey::SelfImproveDebugTitle) => "Self-Improve & Debug",
-        (Locale::ZhCn, TextKey::SelfImproveDebugTitle) => "自我进化与调试",
+        (Locale::ZhCn, TextKey::SelfImproveDebugTitle) => "自我改进与调试",
 
         (Locale::En, TextKey::SelfImproveDebugSubtitle) => {
-            "In-app Self-Evolve workflow, live component versions, runner diagnostics, and recent events."
+            "In-app Self-Improve workflow, live component versions, runner diagnostics, and recent events."
         }
         (Locale::ZhCn, TextKey::SelfImproveDebugSubtitle) => {
-            "应用内自我进化工作流、各组件实时版本与构建时间、Runner 诊断及最近事件。"
+            "应用内自我改进工作流、各组件实时版本与构建时间、Runner 诊断及最近事件。"
         }
 
         (Locale::En, TextKey::DebugVersionsTitle) => "Component Versions & Runtime",
@@ -953,13 +972,25 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
         }
         (Locale::ZhCn, TextKey::SelfImproveStartingTerminal) => "正在启动隔离的自我改进 Agent 终端",
         (Locale::En, TextKey::SelfImproveSwitchSessionTooltip) => "Switch Self-Improve session",
-        (Locale::ZhCn, TextKey::SelfImproveSwitchSessionTooltip) => "切换自我进化会话",
+        (Locale::ZhCn, TextKey::SelfImproveSwitchSessionTooltip) => "切换自我改进会话",
         (Locale::En, TextKey::SelfImproveSessionStopped) => "Stopped",
         (Locale::ZhCn, TextKey::SelfImproveSessionStopped) => "已停止",
         (Locale::En, TextKey::SelfImproveDeleteWorktreeAction) => "Delete worktree & branch",
         (Locale::ZhCn, TextKey::SelfImproveDeleteWorktreeAction) => "删除 Worktree 与分支",
         (Locale::En, TextKey::SelfImproveDeletingWorktreeStatus) => "Deleting worktree…",
         (Locale::ZhCn, TextKey::SelfImproveDeletingWorktreeStatus) => "正在删除 Worktree…",
+        (Locale::En, TextKey::SelfImproveWorktreeDeleted) => "Self-Improve worktree deleted",
+        (Locale::ZhCn, TextKey::SelfImproveWorktreeDeleted) => "已删除自我改进 Worktree",
+        (Locale::En, TextKey::SelfImproveWorktreeReady) => "Self-Improve worktree ready ({branch})",
+        (Locale::ZhCn, TextKey::SelfImproveWorktreeReady) => "自我改进 Worktree 已就绪（{branch}）",
+        (Locale::En, TextKey::SelfImprovePlanned) => "Self-Improve planned: {branch}",
+        (Locale::ZhCn, TextKey::SelfImprovePlanned) => "已生成自我改进计划：{branch}",
+        (Locale::En, TextKey::SelfImproveDeleteFailed) => {
+            "Couldn't delete the Self-Improve worktree: {reason}"
+        }
+        (Locale::ZhCn, TextKey::SelfImproveDeleteFailed) => "无法删除自我改进 Worktree：{reason}",
+        (Locale::En, TextKey::SelfImproveLaunchFailed) => "Couldn't start Self-Improve: {reason}",
+        (Locale::ZhCn, TextKey::SelfImproveLaunchFailed) => "无法启动自我改进：{reason}",
         (Locale::En, TextKey::StartIsolatedShell) => "Start isolated shell",
         (Locale::ZhCn, TextKey::StartIsolatedShell) => "启动隔离终端",
         (Locale::En, TextKey::DaemonNotConnected) => "tmated: not connected",
@@ -1033,13 +1064,13 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
             "Self-Improve & Debug · {n} waiting for your approval · click to jump"
         }
         (Locale::ZhCn, TextKey::SelfImproveApprovalHintTooltip) => {
-            "自我进化与调试 · {n} 个会话等待你审批 · 点击依次跳转"
+            "自我改进与调试 · {n} 个会话等待你审批 · 点击依次跳转"
         }
         (Locale::En, TextKey::SelfImproveUnreadHintTooltip) => {
             "Self-Improve & Debug · {n} finished, not yet viewed · click to jump"
         }
         (Locale::ZhCn, TextKey::SelfImproveUnreadHintTooltip) => {
-            "自我进化与调试 · {n} 个会话已完成未查看 · 点击依次跳转"
+            "自我改进与调试 · {n} 个会话已完成未查看 · 点击依次跳转"
         }
 
         (Locale::En, TextKey::AgentWaitingApproval) => "Waiting for approval",
@@ -1304,7 +1335,7 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
         (Locale::En, TextKey::ActionAddBot) => "Add rule",
         (Locale::ZhCn, TextKey::ActionAddBot) => "新增规则",
 
-        (Locale::En, TextKey::ActionGeneratePlan) => "Plan Self-Evolve",
+        (Locale::En, TextKey::ActionGeneratePlan) => "Plan Self-Improve",
         (Locale::ZhCn, TextKey::ActionGeneratePlan) => "生成自我改进计划",
 
         (Locale::En, TextKey::ActionLaunchSelfEvolve) => "Create Worktree & Launch",
@@ -2045,6 +2076,77 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
         }
         (Locale::ZhCn, TextKey::ErrorUpdateGeneric) => "更新服务器失败，可展开详情查看诊断信息。",
 
+        (Locale::En, TextKey::ErrorWorkspaceNotFound) => "This workspace no longer exists.",
+        (Locale::ZhCn, TextKey::ErrorWorkspaceNotFound) => "该工作区已不存在。",
+        (Locale::En, TextKey::ErrorWorkspaceNoRecordedWorktree) => {
+            "This workspace has no recorded worktree and its folder still exists. Remove it manually."
+        }
+        (Locale::ZhCn, TextKey::ErrorWorkspaceNoRecordedWorktree) => {
+            "该工作区没有记录对应的 Worktree，且其目录仍然存在，请手动清理。"
+        }
+        (Locale::En, TextKey::ErrorWorkspaceBusy) => {
+            "This workspace is busy with another operation. Try again in a moment."
+        }
+        (Locale::ZhCn, TextKey::ErrorWorkspaceBusy) => "该工作区正在执行其他操作，请稍后重试。",
+        (Locale::En, TextKey::ErrorWorkspaceNotLocalOwner) => {
+            "This workspace belongs to another server. Delete it on that server."
+        }
+        (Locale::ZhCn, TextKey::ErrorWorkspaceNotLocalOwner) => {
+            "该工作区属于其他服务器，请在对应服务器上删除。"
+        }
+        (Locale::En, TextKey::ErrorWorkspaceSharedWorktree) => {
+            "Another workspace is still using this worktree or branch. Close it first."
+        }
+        (Locale::ZhCn, TextKey::ErrorWorkspaceSharedWorktree) => {
+            "其他工作区仍在使用该 Worktree 或分支，请先关闭它。"
+        }
+        (Locale::En, TextKey::ErrorWorkspaceRunnerAlive) => {
+            "A terminal in this workspace is still running. Close it and try again."
+        }
+        (Locale::ZhCn, TextKey::ErrorWorkspaceRunnerAlive) => {
+            "该工作区中仍有终端在运行，请关闭后重试。"
+        }
+        (Locale::En, TextKey::ErrorWorkspaceInvalidTarget) => {
+            "The recorded worktree path or branch is not valid. Remove it manually."
+        }
+        (Locale::ZhCn, TextKey::ErrorWorkspaceInvalidTarget) => {
+            "记录的 Worktree 路径或分支无效，请手动清理。"
+        }
+        (Locale::En, TextKey::ErrorWorkspaceGitFailed) => {
+            "A Git operation on the worktree or branch failed. Check the repository and try again."
+        }
+        (Locale::ZhCn, TextKey::ErrorWorkspaceGitFailed) => {
+            "Worktree 或分支的 Git 操作失败，请检查仓库后重试。"
+        }
+        (Locale::En, TextKey::ErrorWorkspaceInvalidRequest) => {
+            "The request is missing the workspace. Refresh and try again."
+        }
+        (Locale::ZhCn, TextKey::ErrorWorkspaceInvalidRequest) => "请求缺少工作区，请刷新后重试。",
+        (Locale::En, TextKey::ErrorWorkspaceStorage) => {
+            "Could not read or write Teammate's local data. Check the disk and try again."
+        }
+        (Locale::ZhCn, TextKey::ErrorWorkspaceStorage) => "读写本地数据失败，请检查磁盘后重试。",
+        (Locale::En, TextKey::ErrorWorkspaceInterrupted) => {
+            "The background task stopped unexpectedly. Please try again."
+        }
+        (Locale::ZhCn, TextKey::ErrorWorkspaceInterrupted) => "后台任务意外中断，请重试。",
+        (Locale::En, TextKey::ErrorWorkspaceRunnerMissing) => {
+            "Teammate's terminal runner is missing. Reinstall Teammate and try again."
+        }
+        (Locale::ZhCn, TextKey::ErrorWorkspaceRunnerMissing) => {
+            "未找到 Teammate 终端运行组件，请重新安装 Teammate 后重试。"
+        }
+        (Locale::En, TextKey::ErrorWorkspaceRunnerSpawn) => {
+            "Could not start the terminal runner. Check disk space and permissions, then try again."
+        }
+        (Locale::ZhCn, TextKey::ErrorWorkspaceRunnerSpawn) => {
+            "无法启动终端运行组件，请检查磁盘空间和权限后重试。"
+        }
+        (Locale::En, TextKey::ErrorWorkspaceActionGeneric) => {
+            "The operation failed. Please try again."
+        }
+        (Locale::ZhCn, TextKey::ErrorWorkspaceActionGeneric) => "操作失败，请重试。",
+
         (Locale::En, TextKey::TabTooltipOscTitle) => "Terminal",
         (Locale::ZhCn, TextKey::TabTooltipOscTitle) => "终端标题",
 
@@ -2125,6 +2227,32 @@ pub fn format_user_facing_update_error(locale: Locale, raw: &str) -> String {
         classify_user_facing_error(raw, TextKey::ErrorUpdateGeneric),
     )
     .to_string()
+}
+
+/// Localizes a failed workspace / Self-Improve worktree action from the daemon's structured
+/// error `code` (`daemon_unavailable` when the local daemon is unreachable, `None` for other
+/// transport failures), so no raw code or English daemon text reaches
+/// the UI.
+pub fn format_workspace_action_error(locale: Locale, code: Option<&str>, raw: &str) -> String {
+    let key = match code {
+        Some("not_found") => TextKey::ErrorWorkspaceNotFound,
+        Some("invalid_workspace") => TextKey::ErrorWorkspaceNoRecordedWorktree,
+        Some("busy") => TextKey::ErrorWorkspaceBusy,
+        Some("not_local_owner") => TextKey::ErrorWorkspaceNotLocalOwner,
+        Some("shared_worktree") => TextKey::ErrorWorkspaceSharedWorktree,
+        Some("runner_alive") => TextKey::ErrorWorkspaceRunnerAlive,
+        Some("invalid_worktree_path" | "invalid_branch") => TextKey::ErrorWorkspaceInvalidTarget,
+        Some("self_evolve_delete" | "self_evolve_worktree") => TextKey::ErrorWorkspaceGitFailed,
+        Some("daemon_unavailable") => TextKey::ErrorDaemonUnavailable,
+        Some("invalid_request") => TextKey::ErrorWorkspaceInvalidRequest,
+        Some("store_error" | "storage") => TextKey::ErrorWorkspaceStorage,
+        Some("self_evolve_join") => TextKey::ErrorWorkspaceInterrupted,
+        Some("runner_missing") => TextKey::ErrorWorkspaceRunnerMissing,
+        Some("runner_spawn") => TextKey::ErrorWorkspaceRunnerSpawn,
+        Some(_) => TextKey::ErrorWorkspaceActionGeneric,
+        None => classify_user_facing_error(raw, TextKey::ErrorWorkspaceActionGeneric),
+    };
+    t(locale, key).to_string()
 }
 
 fn classify_user_facing_error(raw: &str, fallback: TextKey) -> TextKey {
@@ -2289,6 +2417,85 @@ mod tests {
             violations.is_empty(),
             "English i18n strings must use canonical Server glossary (no Node/Machine/Peer):\n{}",
             violations.join("\n")
+        );
+    }
+
+    #[test]
+    fn workspace_action_errors_are_localized_by_code_without_raw_text() {
+        // Every code the Self-Improve plan/launch/delete handlers return, with its message.
+        const CODES: &[(&str, TextKey)] = &[
+            ("invalid_request", TextKey::ErrorWorkspaceInvalidRequest),
+            ("not_found", TextKey::ErrorWorkspaceNotFound),
+            (
+                "invalid_workspace",
+                TextKey::ErrorWorkspaceNoRecordedWorktree,
+            ),
+            ("busy", TextKey::ErrorWorkspaceBusy),
+            ("not_local_owner", TextKey::ErrorWorkspaceNotLocalOwner),
+            ("shared_worktree", TextKey::ErrorWorkspaceSharedWorktree),
+            ("runner_alive", TextKey::ErrorWorkspaceRunnerAlive),
+            (
+                "invalid_worktree_path",
+                TextKey::ErrorWorkspaceInvalidTarget,
+            ),
+            ("invalid_branch", TextKey::ErrorWorkspaceInvalidTarget),
+            ("self_evolve_delete", TextKey::ErrorWorkspaceGitFailed),
+            ("self_evolve_worktree", TextKey::ErrorWorkspaceGitFailed),
+            ("self_evolve_join", TextKey::ErrorWorkspaceInterrupted),
+            ("runner_missing", TextKey::ErrorWorkspaceRunnerMissing),
+            ("runner_spawn", TextKey::ErrorWorkspaceRunnerSpawn),
+            ("store_error", TextKey::ErrorWorkspaceStorage),
+            ("storage", TextKey::ErrorWorkspaceStorage),
+            ("daemon_unavailable", TextKey::ErrorDaemonUnavailable),
+            ("some_future_code", TextKey::ErrorWorkspaceActionGeneric),
+        ];
+        let raw =
+            "workspace 'self-evolve-x' has no recorded Self-Evolve worktree; remove it manually";
+        for locale in [Locale::En, Locale::ZhCn] {
+            let generic = t(locale, TextKey::ErrorWorkspaceActionGeneric);
+            for &(code, key) in CODES {
+                let msg = format_workspace_action_error(locale, Some(code), raw);
+                assert_eq!(msg, t(locale, key), "{locale:?} {code}");
+                if key != TextKey::ErrorWorkspaceActionGeneric {
+                    assert_ne!(
+                        msg, generic,
+                        "{locale:?} {code} fell back to the generic text"
+                    );
+                }
+                assert!(!msg.trim().is_empty(), "{locale:?} {code}");
+                if code.contains('_') {
+                    assert!(!msg.contains(code), "{locale:?} leaked code {code}: {msg}");
+                }
+                assert!(!msg.contains("Self-Evolve"), "{locale:?} {code}: {msg}");
+                if locale == Locale::ZhCn {
+                    let english = msg
+                        .split(|c: char| !c.is_ascii_alphabetic())
+                        .filter(|w| !w.is_empty() && !matches!(*w, "Git" | "Worktree" | "Teammate"))
+                        .collect::<Vec<_>>();
+                    assert!(english.is_empty(), "zh-CN shows English {english:?}: {msg}");
+                }
+            }
+        }
+        assert_eq!(
+            format_workspace_action_error(Locale::ZhCn, Some("invalid_workspace"), raw),
+            t(Locale::ZhCn, TextKey::ErrorWorkspaceNoRecordedWorktree)
+        );
+        assert_eq!(
+            format_workspace_action_error(Locale::ZhCn, Some("runner_alive"), raw),
+            t(Locale::ZhCn, TextKey::ErrorWorkspaceRunnerAlive)
+        );
+        // Transport failures (no daemon code) reuse the shared classification.
+        assert_eq!(
+            format_workspace_action_error(
+                Locale::ZhCn,
+                None,
+                "failed to connect to tmated named pipe"
+            ),
+            t(Locale::ZhCn, TextKey::ErrorDaemonUnavailable)
+        );
+        assert_eq!(
+            format_workspace_action_error(Locale::ZhCn, None, "io error: broken"),
+            t(Locale::ZhCn, TextKey::ErrorWorkspaceActionGeneric)
         );
     }
 

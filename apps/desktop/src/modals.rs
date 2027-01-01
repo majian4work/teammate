@@ -2,7 +2,7 @@
 //! - Causal `+ New session` (Target Server -> Folder -> Live-Probed Runtime -> Local Aliases)
 //! - `+ Add server…` (saved strictly to Teammate `servers.toml`, never modifying `~/.ssh/config`)
 //! - `Setup / Connect…` (GitHub Releases bootstrap + copyable Manual Fallback commands)
-//! - `Improve Teammate…` (Built-in Self-Evolve planner)
+//! - `Improve Teammate…` (Built-in Self-Improve planner)
 
 use crate::{ActiveModal, PairMeshTab, QuickSwitcherKind, TmateApp, agent_icon};
 use gpui::prelude::FluentBuilder as _;

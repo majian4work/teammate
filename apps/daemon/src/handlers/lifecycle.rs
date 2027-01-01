@@ -445,7 +445,7 @@ impl TmatedEngine {
     /// A pinned name survives `cd` and a rename keeps the name pinned. A root inside the
     /// worktrees dir identifies the instance; a name alone only when its worktree still
     /// exists, so an ordinary pinned workspace with that name is not marked. Returns the slug.
-    /// This only classifies (never auto-retired); it grants no deletion target.
+    /// This only classifies for display (never auto-retired); it never authorizes a deletion.
     fn legacy_self_evolve_slug(&self, ws: &tmate_domain::WorkspaceRecord) -> Option<String> {
         if !ws.name_pinned {
             return None;
@@ -603,8 +603,11 @@ impl TmatedEngine {
     /// (kept, never auto-retired); no branch or worktree is ever inferred for it, because its
     /// current name or root cannot prove historical ownership (an ordinary workspace may sit in
     /// a renamed-away instance's directory), so it is never deletable through the Self-Evolve
-    /// flow. The done bit is written only once every marker was persisted, so a failed write is
-    /// retried on the next startup. Later workspaces are marked with metadata at launch.
+    /// flow — not even once its directory is gone: the `{}` marker written here is a display
+    /// classification, never the deletion authorization that only launch records (branch +
+    /// worktree metadata) carry. The done bit is written only once every marker was persisted,
+    /// so a failed write is retried on the next startup. Later workspaces are marked with
+    /// metadata at launch.
     pub(crate) fn backfill_legacy_self_evolve_markers(&self) {
         if self
             .store
@@ -3667,5 +3670,145 @@ mod tests {
             .await;
         assert!(shutdown, "woken by shutdown");
         assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    /// A launched Self-Evolve worktree whose directory (here the whole worktrees root) was
+    /// removed from disk by hand still deletes: the workspace and pane records are cleared
+    /// and the recorded repository's branch and stale registration are cleaned up.
+    #[tokio::test]
+    async fn self_evolve_delete_succeeds_after_the_worktree_dir_was_removed_from_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let (engine, wt, _dirty) = engine_with_git_worktree(dir.path(), "rm").await;
+        let repo = dir.path().join("repo");
+        let (repo_s, repo_id, wt_id) = launch_identity(&repo, &wt);
+        let local = engine.node_id.clone();
+        let wt_s = wt.to_string_lossy().into_owned();
+        let mut ws = workspace("ws-rm", "self-evolve-rm", &local);
+        ws.root_path = wt_s.clone();
+        engine.store.upsert_workspace(&ws).unwrap();
+        engine
+            .mark_self_evolve_workspace(
+                "ws-rm",
+                "self-evolve/rm",
+                &wt_s,
+                Some((&repo_s, &repo_id, &wt_id)),
+            )
+            .unwrap();
+        let mut stopped = pane("pane-rm", &ws, &local, PaneStatus::Completed);
+        stopped.runner_socket = None;
+        engine.store.upsert_pane(&stopped).unwrap();
+        std::fs::remove_dir_all(wt.parent().unwrap()).unwrap();
+
+        let resp = engine
+            .handle_delete_self_evolve_worktree("ws-rm".into())
+            .await;
+        assert!(
+            !matches!(resp, ClientResponse::Error { .. }),
+            "a missing directory never blocks the deletion: {resp:?}"
+        );
+        assert!(engine.store.get_workspace("ws-rm").unwrap().is_none());
+        assert!(engine.store.get_pane("pane-rm").unwrap().is_none());
+        assert!(engine.self_evolve_metadata("ws-rm").is_none());
+        assert!(!has_branch(&repo, "self-evolve/rm"));
+        let listed = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["worktree", "list", "--porcelain"])
+            .output()
+            .unwrap();
+        assert!(!String::from_utf8_lossy(&listed.stdout).contains("tmate--rm"));
+    }
+
+    /// Startup migration → delete: a pre-marker workspace the migration classified from its
+    /// name or root (a `{}` marker) is display-only and never deletable, even once its folder is
+    /// gone. Only the branch + worktree recorded at launch authorize a deletion (see
+    /// `self_evolve_delete_succeeds_after_the_worktree_dir_was_removed_from_disk`).
+    #[tokio::test]
+    async fn self_evolve_delete_refuses_migrated_classifications_whose_dir_is_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = engine(dir.path()).await;
+        let local = engine.node_id.clone();
+        let worktrees = engine.config.data_dir.join("self-evolve-worktrees");
+        let gone_root = |slug: &str| {
+            worktrees
+                .join(format!("tmate--{slug}"))
+                .to_string_lossy()
+                .into_owned()
+        };
+        let delete = |id: &str| engine.handle_delete_self_evolve_worktree(id.into());
+        let refused = |code: &'static str| {
+            move |resp: ClientResponse| match resp {
+                ClientResponse::Error { code: c, .. } => assert_eq!(c, code),
+                other => panic!("expected {code}, got {other:?}"),
+            }
+        };
+        refused("not_found")(delete("ws-missing").await);
+
+        // Startup migration classifies a pinned pre-marker workspace rooted in the managed
+        // worktrees dir (its folder gone), plus one named `self-evolve-*` whose worktree still
+        // exists, whose folder is removed afterwards.
+        let mut legacy = workspace("ws-leg", "self-evolve-leg", &local);
+        legacy.name_pinned = true;
+        legacy.root_path = gone_root("leg");
+        let named_wt = worktrees.join("tmate--nleg");
+        std::fs::create_dir_all(&named_wt).unwrap();
+        let mut named_legacy = workspace("ws-nleg", "self-evolve-nleg", &local);
+        named_legacy.name_pinned = true;
+        named_legacy.root_path = dir.path().join("nleg-root").to_string_lossy().into_owned();
+        // Unmarked, directory gone: only named `self-evolve-*` (unpinned), or rooted in the
+        // managed worktrees dir (unpinned), or neither.
+        let mut named = workspace("ws-nam", "self-evolve-nam", &local);
+        named.root_path = dir.path().join("moved-away").to_string_lossy().into_owned();
+        let mut managed_root = workspace("ws-mgd", "mgd", &local);
+        managed_root.root_path = gone_root("mgd");
+        let mut plain = workspace("ws-plain", "notes", &local);
+        plain.root_path = dir.path().join("nowhere").to_string_lossy().into_owned();
+        let all = [&legacy, &named_legacy, &named, &managed_root, &plain];
+        for ws in all {
+            engine.store.upsert_workspace(ws).unwrap();
+            let live = pane(&format!("pane-{}", ws.id), ws, &local, PaneStatus::Running);
+            engine.store.upsert_pane(&live).unwrap();
+        }
+        engine.store.delete_meta(SELF_EVOLVE_BACKFILL_KEY).unwrap();
+        engine.backfill_legacy_self_evolve_markers();
+        std::fs::remove_dir_all(&named_wt).unwrap();
+        assert!(engine.is_self_evolve_workspace(&legacy), "migrated");
+        assert!(engine.is_self_evolve_workspace(&named_legacy), "migrated");
+        for ws in [&named, &managed_root, &plain] {
+            assert!(!engine.is_self_evolve_workspace(ws), "{} unmarked", ws.id);
+        }
+
+        // A migrated (display-only) classification never authorizes deleting the record or
+        // stopping panes, even with its folder gone; neither do a name or managed root alone.
+        for ws in all {
+            refused("invalid_workspace")(delete(&ws.id).await);
+            assert!(
+                engine.store.get_workspace(&ws.id).unwrap().is_some(),
+                "{} kept",
+                ws.id
+            );
+            let p = engine.store.get_pane(&format!("pane-{}", ws.id)).unwrap();
+            assert_eq!(
+                p.map(|p| p.status),
+                Some(PaneStatus::Running),
+                "{} pane untouched",
+                ws.id
+            );
+        }
+        assert!(
+            engine.is_self_evolve_workspace(&legacy),
+            "classification kept"
+        );
+
+        // Owned by a Mesh peer with the same classification: never cleared here either.
+        let mut remote = workspace("ws-remote", "self-evolve-remote", "peer-node");
+        remote.root_path = gone_root("remote");
+        engine.store.upsert_workspace(&remote).unwrap();
+        engine
+            .store
+            .set_meta(&format!("{SELF_EVOLVE_WS_PREFIX}ws-remote"), "{}")
+            .unwrap();
+        refused("invalid_workspace")(delete("ws-remote").await);
+        assert!(engine.store.get_workspace("ws-remote").unwrap().is_some());
     }
 }

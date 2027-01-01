@@ -1452,7 +1452,10 @@ impl TmatedEngine {
 
             let lower_dir = sess.working_dir.to_ascii_lowercase();
             let lower_title = sess.title.to_ascii_lowercase();
-            if lower_dir.contains("self-evolve") || lower_title.contains("self-evolve") {
+            if lower_dir.contains("self-evolve")
+                || lower_title.contains("self-evolve")
+                || lower_title.contains("self-improve")
+            {
                 self.agent_control.enqueue_context(
                     &event.pane_id,
                     "Self-Evolve guardrails: keep crate boundaries (apps/desktop & apps/ctl communicate via tmate-client only; apps/runner has no SQLite/Mesh/GUI), mark new protocol fields #[serde(default)], add en+zh-CN i18n keys, and trial daemon/protocol changes in --sandbox.".to_string(),

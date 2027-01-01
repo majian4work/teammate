@@ -621,7 +621,7 @@ impl TmatedEngine {
             "self_evolve.planned",
             &plan.slug,
             format!(
-                "Planned Self-Evolve branch {} ({})",
+                "Planned Self-Improve branch {} ({})",
                 plan.branch,
                 plan.trial_mode.as_label()
             ),
@@ -685,7 +685,7 @@ impl TmatedEngine {
         };
 
         let ws_name = format!("self-evolve-{}", plan.slug);
-        let title = format!("Self-Evolve · {}", plan.slug);
+        let title = format!("Self-Improve · {}", plan.slug);
         let worktree_str = prov.worktree_path.to_string_lossy().to_string();
         let repo_root_owned = prov.repo_root.to_string_lossy().to_string();
         let repo_root_str = Some((
@@ -811,7 +811,7 @@ impl TmatedEngine {
             "self_evolve.launched",
             &plan.slug,
             format!(
-                "Launched Self-Evolve pane '{}' in isolated worktree {}",
+                "Launched Self-Improve pane '{}' in isolated worktree {}",
                 plan.branch, worktree_str
             ),
             serde_json::json!({
@@ -866,7 +866,7 @@ impl TmatedEngine {
             return ClientResponse::Error {
                 code: "invalid_workspace".into(),
                 message: format!(
-                    "workspace '{}' has no recorded Self-Evolve worktree; remove it manually",
+                    "workspace '{}' has no recorded Self-Improve worktree; remove it manually",
                     ws.name
                 ),
             };
@@ -1084,7 +1084,7 @@ impl TmatedEngine {
             "self_evolve.deleted",
             &slug,
             format!(
-                "Deleted Self-Evolve worktree {} and branch '{}'",
+                "Deleted Self-Improve worktree {} and branch '{}'",
                 worktree_str, branch
             ),
             serde_json::json!({

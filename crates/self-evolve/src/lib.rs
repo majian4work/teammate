@@ -454,29 +454,57 @@ pub fn validate_self_evolve_branch(branch: &str) -> Result<(), SelfEvolveError> 
     let Some(slug) = branch.strip_prefix("self-evolve/") else {
         return Err(SelfEvolveError::InvalidBranch(branch.to_string()));
     };
-    if slug.is_empty()
-        || slug.contains("..")
-        || slug.contains('/')
-        || slug.contains('\\')
-        || slug.chars().any(char::is_whitespace)
-    {
+    if !is_valid_ref_component(slug) {
         return Err(SelfEvolveError::InvalidBranch(branch.to_string()));
     }
     Ok(())
 }
 
-/// Validate that `candidate` resolves strictly to a direct child inside `worktrees_root`
-/// (never `worktrees_root` itself, any parent/sibling directory, or an unrelated repo).
+/// `slug` is a single ref component that `git check-ref-format --branch` accepts: non-empty,
+/// no `/`, `\`, whitespace, control characters, `~ ^ : ? * [`, `..` or `@{`, not starting or
+/// ending with `.`, and not ending with `.lock`.
+fn is_valid_ref_component(slug: &str) -> bool {
+    !slug.is_empty()
+        && !slug.starts_with('.')
+        && !slug.ends_with('.')
+        && !slug.ends_with(".lock")
+        && !slug.contains("..")
+        && !slug.contains("@{")
+        && !slug.chars().any(|c| {
+            c.is_whitespace()
+                || c.is_control()
+                || matches!(c, '/' | '\\' | '~' | '^' | ':' | '?' | '*' | '[')
+        })
+}
+
+/// Validate that `candidate` is an absolute, `.`/`..`-free `tmate--<slug>` path that resolves
+/// strictly to a direct child inside `worktrees_root` (never `worktrees_root` itself, any
+/// parent/sibling directory, or an unrelated repo), whether or not the root still exists.
 pub fn validate_self_evolve_worktree_path(
     worktrees_root: &Path,
     candidate: &Path,
 ) -> Result<PathBuf, SelfEvolveError> {
-    let canon_root = std::fs::canonicalize(worktrees_root).map_err(|_| {
-        SelfEvolveError::InvalidWorktreePath(format!(
-            "worktrees root does not exist: {}",
-            worktrees_root.display()
-        ))
-    })?;
+    // Same input rules whether or not the root still exists; containment is checked below.
+    let Some(name) = plain_worktree_dir_name(candidate) else {
+        return Err(SelfEvolveError::InvalidWorktreePath(
+            candidate.display().to_string(),
+        ));
+    };
+    let canon_root = match std::fs::canonicalize(worktrees_root) {
+        Ok(root) => root,
+        // The whole worktrees root was removed from disk, so nothing under it can be deleted
+        // any more: accept only a lexically direct `tmate--*` child that is gone as well, and
+        // let the caller clear what is left (git registration, branch, records).
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return validate_gone_worktree_path(worktrees_root, candidate);
+        }
+        Err(_) => {
+            return Err(SelfEvolveError::InvalidWorktreePath(format!(
+                "worktrees root is not accessible: {}",
+                worktrees_root.display()
+            )));
+        }
+    };
 
     if candidate.exists() {
         let canon_candidate = std::fs::canonicalize(candidate)
@@ -484,6 +512,7 @@ pub fn validate_self_evolve_worktree_path(
         if canon_candidate == canon_root
             || !canon_candidate.starts_with(&canon_root)
             || canon_candidate.parent() != Some(canon_root.as_path())
+            || canon_candidate.file_name() != Some(std::ffi::OsStr::new(name))
         {
             return Err(SelfEvolveError::InvalidWorktreePath(
                 candidate.display().to_string(),
@@ -492,39 +521,46 @@ pub fn validate_self_evolve_worktree_path(
         return Ok(canon_candidate);
     }
 
-    // If the directory was already removed on disk, still require its parent to be
-    // `canon_root`, reject any `..` traversal, and require the `tmate--` naming convention.
+    // The directory was already removed on disk: its parent must still be `canon_root`.
+    let canon_parent = candidate
+        .parent()
+        .and_then(|parent| std::fs::canonicalize(parent).ok())
+        .filter(|parent| *parent == canon_root)
+        .ok_or_else(|| SelfEvolveError::InvalidWorktreePath(candidate.display().to_string()))?;
+    Ok(canon_parent.join(name))
+}
+
+/// The `tmate--<slug>` directory name of `candidate` when it is an absolute path without `.`
+/// or `..` components whose slug is non-empty and follows the branch slug rules.
+fn plain_worktree_dir_name(candidate: &Path) -> Option<&str> {
+    // On the raw text: `Path::components` silently drops interior `.` segments.
+    let plain = candidate.is_absolute()
+        && candidate
+            .to_str()?
+            .split(['/', '\\'])
+            .all(|segment| segment != "." && segment != "..");
+    let name = candidate.file_name()?.to_str()?;
+    let slug = name.strip_prefix("tmate--")?;
+    (plain && validate_self_evolve_branch(&format!("self-evolve/{slug}")).is_ok()).then_some(name)
+}
+
+/// [`validate_self_evolve_worktree_path`] when `worktrees_root` itself no longer exists.
+fn validate_gone_worktree_path(
+    worktrees_root: &Path,
+    candidate: &Path,
+) -> Result<PathBuf, SelfEvolveError> {
+    // Under a root that is gone, nothing can exist either: no existence check is needed. The
+    // candidate is plain, so a parent equal to the root also rules out a non-plain root.
     if candidate
-        .components()
-        .any(|c| matches!(c, std::path::Component::ParentDir))
+        .parent()
+        .map(Path::components)
+        .is_none_or(|parent| !parent.eq(worktrees_root.components()))
     {
         return Err(SelfEvolveError::InvalidWorktreePath(
             candidate.display().to_string(),
         ));
     }
-    let Some(parent) = candidate.parent() else {
-        return Err(SelfEvolveError::InvalidWorktreePath(
-            candidate.display().to_string(),
-        ));
-    };
-    let canon_parent = std::fs::canonicalize(parent)
-        .map_err(|_| SelfEvolveError::InvalidWorktreePath(candidate.display().to_string()))?;
-    if canon_parent != canon_root {
-        return Err(SelfEvolveError::InvalidWorktreePath(
-            candidate.display().to_string(),
-        ));
-    }
-    let Some(name) = candidate.file_name().and_then(|n| n.to_str()) else {
-        return Err(SelfEvolveError::InvalidWorktreePath(
-            candidate.display().to_string(),
-        ));
-    };
-    if !name.starts_with("tmate--") {
-        return Err(SelfEvolveError::InvalidWorktreePath(
-            candidate.display().to_string(),
-        ));
-    }
-    Ok(canon_parent.join(name))
+    Ok(candidate.to_path_buf())
 }
 
 fn git_cmd() -> Command {
@@ -1220,6 +1256,154 @@ mod tests {
         assert!(
             validate_self_evolve_worktree_path(&root, &root.join("..").join("other-repo")).is_err()
         );
+    }
+
+    /// The whole worktrees root was removed from disk: a recorded `tmate--*` child is still a
+    /// valid (already gone) target, but traversal, nesting, other names or paths outside the
+    /// root stay rejected.
+    #[test]
+    fn path_guard_accepts_a_gone_child_when_the_whole_root_is_gone() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path().join("self-evolve-worktrees");
+        assert!(!root.exists());
+        let gone = root.join("tmate--gone");
+        assert_eq!(
+            validate_self_evolve_worktree_path(&root, &gone).unwrap(),
+            gone
+        );
+        for bad in [
+            root.clone(),
+            root.join("tmate--"),
+            root.join("not-tmate"),
+            root.join("tmate--a").join("nested"),
+            root.join("..").join("tmate--x"),
+            tmp.path().join("tmate--outside"),
+            PathBuf::from("tmate--relative"),
+        ] {
+            assert!(
+                validate_self_evolve_worktree_path(&root, &bad).is_err(),
+                "{}",
+                bad.display()
+            );
+        }
+        // A root that is not a plain absolute path is never trusted lexically.
+        for odd_root in [
+            tmp.path()
+                .join("missing")
+                .join("..")
+                .join("self-evolve-worktrees"),
+            PathBuf::from("relative-worktrees"),
+        ] {
+            assert!(
+                validate_self_evolve_worktree_path(&odd_root, &odd_root.join("tmate--x")).is_err(),
+                "{}",
+                odd_root.display()
+            );
+        }
+        // Something still sits outside the gone root: never accepted.
+        let outside = tmp.path().join("tmate--live");
+        std::fs::create_dir_all(&outside).unwrap();
+        assert!(validate_self_evolve_worktree_path(&root, &outside).is_err());
+    }
+
+    /// One input rule set for both branches (root present or gone): absolute, no `.`/`..`,
+    /// a `tmate--<slug>` name with a valid non-empty slug. An existing directory under an
+    /// existing root is no exception, and neither is a `tmate--*` link to a sibling.
+    #[test]
+    fn path_guard_applies_the_same_input_rules_whether_or_not_the_root_exists() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path().join("self-evolve-worktrees");
+        let bad = |root: &Path| {
+            vec![
+                root.join("plain-dir"),
+                root.join("tmate--"),
+                root.join("tmate--a b"),
+                root.join("tmate--a..b"),
+                root.join("tmate--fix~1"),
+                root.join("tmate--a^b"),
+                root.join("tmate--a:b"),
+                root.join("tmate--a?b"),
+                root.join("tmate--a*b"),
+                root.join("tmate--a[b"),
+                root.join("tmate--a\tb"),
+                root.join("tmate--a\u{1}b"),
+                root.join("tmate--a@{b"),
+                root.join("tmate--.hidden"),
+                root.join("tmate--trail."),
+                root.join("tmate--x.lock"),
+                root.join("sub").join("..").join("tmate--dots"),
+                root.join(".").join("tmate--cur"),
+                PathBuf::from("tmate--relative"),
+            ]
+        };
+        for gone_root in [true, false] {
+            if !gone_root {
+                for p in bad(&root).iter().chain([&root.join("sub")]) {
+                    if p.is_absolute() {
+                        let _ = std::fs::create_dir_all(p);
+                    }
+                }
+                std::fs::create_dir_all(root.join("tmate--dots")).unwrap();
+            }
+            for candidate in bad(&root) {
+                assert!(
+                    validate_self_evolve_worktree_path(&root, &candidate).is_err(),
+                    "root gone={gone_root}: {}",
+                    candidate.display()
+                );
+            }
+            assert!(validate_self_evolve_worktree_path(&root, &root.join("tmate--ok")).is_ok());
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(root.join("plain-dir"), root.join("tmate--link")).unwrap();
+            assert!(validate_self_evolve_worktree_path(&root, &root.join("tmate--link")).is_err());
+        }
+    }
+
+    /// Slug rules match `git check-ref-format --branch` for every single-component slug.
+    #[test]
+    fn branch_guard_matches_git_check_ref_format() {
+        let slugs = [
+            "fix-1",
+            "fix~1",
+            "a^b",
+            "a:b",
+            "a?b",
+            "a*b",
+            "a[b",
+            "a\\b",
+            "a b",
+            "a\tb",
+            "a\u{1}b",
+            "a\u{7f}b",
+            "a..b",
+            "a@{b",
+            "a@b",
+            "@",
+            ".hidden",
+            "trail.",
+            "x.lock",
+            "x.lockx",
+            "a.b",
+            "-lead",
+            "ok_1",
+            "caf\u{e9}",
+        ];
+        for slug in slugs {
+            let branch = format!("self-evolve/{slug}");
+            let Ok(out) = Command::new("git")
+                .args(["check-ref-format", "--branch", &branch])
+                .output()
+            else {
+                return; // git unavailable
+            };
+            assert_eq!(
+                validate_self_evolve_branch(&branch).is_ok(),
+                out.status.success(),
+                "{slug:?}"
+            );
+        }
     }
 
     #[test]

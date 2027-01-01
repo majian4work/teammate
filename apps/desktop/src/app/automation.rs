@@ -182,10 +182,9 @@ impl TmateApp {
                                 "local".into(),
                                 Some(profile_id),
                             )
-                            .await
-                            .map_err(|e| e.to_string())?;
+                            .await?;
                         let snap = fetch_snapshot(client).await.ok();
-                        Ok::<_, String>((launched, snap))
+                        Ok::<_, tmate_client::ClientError>((launched, snap))
                     })
                 })
                 .await;
@@ -193,10 +192,10 @@ impl TmateApp {
                 this.self_evolve_launching = false;
                 match res {
                     Ok((launched, maybe_snap)) => {
-                        this.banner_message = Some(format!(
-                            "Self-Improve worktree ready ({}) — agent started!",
-                            launched.plan.branch
-                        ));
+                        this.banner_message = Some(
+                            t(this.locale, TextKey::SelfImproveWorktreeReady)
+                                .replace("{branch}", &launched.plan.branch),
+                        );
                         this.last_evolve_plan = Some(launched.plan);
                         let pane_id = launched.pane.id.clone();
                         let should_select = if let Some(mut snap) = maybe_snap {
@@ -217,7 +216,11 @@ impl TmateApp {
                         }
                     }
                     Err(e) => {
-                        this.banner_message = Some(format!("Self-Improve launch failed: {e}"));
+                        this.banner_message = Some(self_improve_error_text(
+                            this.locale,
+                            TextKey::SelfImproveLaunchFailed,
+                            &e,
+                        ));
                     }
                 }
                 cx.notify();
@@ -246,20 +249,18 @@ impl TmateApp {
             let res = bg
                 .spawn(async move {
                     rt.block_on(async move {
-                        let msg = client
-                            .delete_self_evolve_worktree(workspace_id)
-                            .await
-                            .map_err(|e| e.to_string())?;
+                        client.delete_self_evolve_worktree(workspace_id).await?;
                         let snap = fetch_snapshot(client).await.ok();
-                        Ok::<(String, Option<WorkbenchSnapshot>), String>((msg, snap))
+                        Ok::<Option<WorkbenchSnapshot>, tmate_client::ClientError>(snap)
                     })
                 })
                 .await;
             let _ = weak.update(cx, |this, cx| {
                 this.self_improve_deleting_ws_id = None;
                 match res {
-                    Ok((msg, maybe_snap)) => {
-                        this.banner_message = Some(msg);
+                    Ok(maybe_snap) => {
+                        this.banner_message =
+                            Some(t(this.locale, TextKey::SelfImproveWorktreeDeleted).to_string());
                         this.self_evolve_pane_id = None;
                         if let Some(mut snap) = maybe_snap {
                             this.sync_tabs_with_snapshot(&mut snap);
@@ -271,8 +272,11 @@ impl TmateApp {
                         }
                     }
                     Err(e) => {
-                        this.banner_message =
-                            Some(format!("Delete Self-Improve worktree failed: {e}"));
+                        this.banner_message = Some(self_improve_error_text(
+                            this.locale,
+                            TextKey::SelfImproveDeleteFailed,
+                            &e,
+                        ));
                     }
                 }
                 cx.notify();
@@ -305,13 +309,19 @@ impl TmateApp {
             let _ = weak.update(cx, |this, cx| {
                 match res {
                     Ok(plan) => {
-                        this.banner_message = Some(format!(
-                            "Self-Evolve planned: {} ({})",
-                            plan.branch, plan.trial_mode
-                        ));
+                        this.banner_message = Some(
+                            t(this.locale, TextKey::SelfImprovePlanned)
+                                .replace("{branch}", &plan.branch),
+                        );
                         this.last_evolve_plan = Some(plan);
                     }
-                    Err(e) => this.banner_message = Some(format!("Self-Evolve error: {e}")),
+                    Err(e) => {
+                        this.banner_message = Some(self_improve_error_text(
+                            this.locale,
+                            TextKey::SelfImproveLaunchFailed,
+                            &e,
+                        ))
+                    }
                 }
                 cx.notify();
             });
@@ -336,20 +346,19 @@ impl TmateApp {
                     rt.block_on(async move {
                         let launched = client
                             .launch_self_evolve(idea, RuntimeKind::CopilotCli, "local".into())
-                            .await
-                            .map_err(|e| e.to_string())?;
+                            .await?;
                         let snap = fetch_snapshot(client).await.ok();
-                        Ok::<_, String>((launched, snap))
+                        Ok::<_, tmate_client::ClientError>((launched, snap))
                     })
                 })
                 .await;
             let _ = weak.update(cx, |this, cx| {
                 match res {
                     Ok((launched, maybe_snap)) => {
-                        this.banner_message = Some(format!(
-                            "Self-Evolve worktree ready ({}) — workspace launched!",
-                            launched.plan.branch
-                        ));
+                        this.banner_message = Some(
+                            t(this.locale, TextKey::SelfImproveWorktreeReady)
+                                .replace("{branch}", &launched.plan.branch),
+                        );
                         this.last_evolve_plan = Some(launched.plan);
                         let pane_id = launched.pane.id.clone();
                         let should_select = if let Some(mut snap) = maybe_snap {
@@ -371,7 +380,11 @@ impl TmateApp {
                         this.active_modal = None;
                     }
                     Err(e) => {
-                        this.banner_message = Some(format!("Self-Evolve launch failed: {e}"));
+                        this.banner_message = Some(self_improve_error_text(
+                            this.locale,
+                            TextKey::SelfImproveLaunchFailed,
+                            &e,
+                        ));
                     }
                 }
                 cx.notify();
@@ -596,5 +609,59 @@ impl TmateApp {
             });
         })
         .detach();
+    }
+}
+
+/// Localized banner for a failed Self-Improve action: never shows a raw daemon code or English
+/// daemon text (the structured code picks the message).
+pub(crate) fn self_improve_error_text(
+    locale: Locale,
+    template: TextKey,
+    err: &tmate_client::ClientError,
+) -> String {
+    let code = match err {
+        tmate_client::ClientError::Remote { code, .. } => Some(code.as_str()),
+        tmate_client::ClientError::DaemonUnavailable { .. } => Some("daemon_unavailable"),
+        _ => None,
+    };
+    let reason = tmate_i18n::format_workspace_action_error(locale, code, &err.to_string());
+    t(locale, template).replace("{reason}", &reason)
+}
+
+#[cfg(test)]
+mod self_improve_error_tests {
+    use super::self_improve_error_text;
+    use tmate_i18n::{Locale, TextKey, t};
+
+    #[test]
+    fn self_improve_error_banners_hide_raw_daemon_codes_in_chinese() {
+        let remote = tmate_client::ClientError::Remote {
+            code: "invalid_workspace".into(),
+            message: "workspace 'self-evolve-x' has no recorded Self-Evolve worktree".into(),
+        };
+        let text = self_improve_error_text(Locale::ZhCn, TextKey::SelfImproveDeleteFailed, &remote);
+        assert_eq!(
+            text,
+            t(Locale::ZhCn, TextKey::SelfImproveDeleteFailed).replace(
+                "{reason}",
+                t(Locale::ZhCn, TextKey::ErrorWorkspaceNoRecordedWorktree)
+            )
+        );
+        assert!(!text.contains("invalid_workspace") && !text.contains("Self-Evolve"));
+
+        let offline = tmate_client::ClientError::DaemonUnavailable {
+            endpoint: r"\\.\pipe\tmate-ipc".into(),
+            reason: "refused".into(),
+        };
+        let text =
+            self_improve_error_text(Locale::ZhCn, TextKey::SelfImproveLaunchFailed, &offline);
+        assert!(
+            text.contains(t(Locale::ZhCn, TextKey::ErrorDaemonUnavailable)),
+            "{text}"
+        );
+        assert!(
+            !text.contains("tmated.sock") && !text.contains("{reason}"),
+            "{text}"
+        );
     }
 }
