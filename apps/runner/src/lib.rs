@@ -325,7 +325,87 @@ struct SharedPtyState {
     trailing_probe_due: Option<std::time::Instant>,
     running: bool,
     exit_code: Option<i32>,
-    last_reported_history: Option<(u64, u64, u64)>,
+    /// Latest complete agent scan (`Found` / `Absent`), shared so a reader that did not trigger
+    /// the (rate-limited) OS probe still receives its result once.
+    last_agent_probe: Option<Option<String>>,
+    /// Bumped on every complete agent scan; readers track the last one they reported.
+    agent_probe_seq: u64,
+    /// `(ring end offset, history metadata)` a reader that consumed output up to that offset is
+    /// known to hold (the metadata when the output reached it, or later metadata a response
+    /// ending there delivered), oldest first, so a reader's first request knows what it already
+    /// has from its `since_offset` alone. A change with no new output (resize reflow) is not
+    /// recorded until a response delivers it, so it reaches the next reader at that offset.
+    history_marks: std::collections::VecDeque<(u64, HistoryMeta)>,
+}
+
+/// `(total_history_lines, history_oldest_seq, history_generation)`.
+type HistoryMeta = (u64, u64, u64);
+
+const MAX_HISTORY_MARKS: usize = 512;
+
+impl SharedPtyState {
+    fn history_meta(&self) -> HistoryMeta {
+        (
+            self.vt.total_history_lines(),
+            self.vt.history_oldest_seq(),
+            self.vt.history_generation(),
+        )
+    }
+
+    /// Record the current history metadata as held by readers at the current ring end (after new
+    /// output, or after a response ending there delivered it).
+    fn mark_history(&mut self) {
+        let meta = self.history_meta();
+        let end = self.ring.end_offset();
+        match self.history_marks.back_mut() {
+            Some((_, last)) if *last == meta => {}
+            Some((off, last)) if *off == end => *last = meta,
+            _ => {
+                if self.history_marks.len() >= MAX_HISTORY_MARKS {
+                    self.history_marks.pop_front();
+                }
+                self.history_marks.push_back((end, meta));
+            }
+        }
+    }
+
+    /// Record that a response ending at `offset` with history `meta` reached its reader. Skipped
+    /// when output or history moved on since that response was built: a newer mark (from new
+    /// output or a newer delivered response) must never be replaced by an older response's.
+    fn commit_delivered_history(&mut self, offset: u64, meta: HistoryMeta) {
+        if self.ring.end_offset() == offset && self.history_meta() == meta {
+            self.mark_history();
+        }
+    }
+
+    /// History metadata a reader that consumed output up to `offset` already has (`None` when
+    /// `offset` predates the recorded marks).
+    fn history_at(&self, offset: u64) -> Option<HistoryMeta> {
+        self.history_marks
+            .iter()
+            .rev()
+            .find(|(off, _)| *off <= offset)
+            .map(|(_, meta)| *meta)
+    }
+}
+
+/// Per-reader (per L2 connection) report state for `ReadOutput`. Delta-encoded fields
+/// (history metadata) and one-shot observations (agent scans) are tracked per reader, so one
+/// reader's reads never swallow a change another reader still needs.
+///
+/// A fresh cursor (the first request of a connection; production `tmated` opens one connection
+/// per request) has no history of its own: history deltas are taken against the metadata at its
+/// `since_offset`, and agent scans completed before it connected are not replayed. Otherwise
+/// every short connection would re-report the same state and bypass `wait_ms`.
+#[derive(Debug, Default)]
+pub struct OutputReaderCursor {
+    last_reported_history: Option<HistoryMeta>,
+    /// `None` until the first request: then the latest scan this reader has accounted for.
+    reported_agent_probe_seq: Option<u64>,
+    /// `(ring end, history)` the last built response would hand over to later readers at that
+    /// offset. Shared only once the response frame is actually written
+    /// ([`PtyPaneHost::commit_delivered`]), so a failed write never consumes a change.
+    undelivered_history: Option<(u64, HistoryMeta)>,
 }
 
 /// Bound on how long the waiter lets the PTY reader drain bytes the child wrote before it
@@ -419,8 +499,11 @@ impl PtyPaneHost {
             trailing_probe_due: None,
             running: true,
             exit_code: None,
-            last_reported_history: None,
+            last_agent_probe: None,
+            agent_probe_seq: 0,
+            history_marks: std::collections::VecDeque::new(),
         }));
+        state.lock().expect("pty state lock").mark_history();
         Ok(Self {
             runner_id,
             pane_id,
@@ -524,6 +607,7 @@ impl PtyPaneHost {
                 st.vt.set_scrollback_lines(limit);
             }
             st.vt.resize(init_cols, init_rows);
+            st.mark_history();
         }
         *self.writer.lock().expect("pty writer lock") = Some(pty_writer);
         *self.master.lock().expect("pty master lock") = Some(pair.master);
@@ -550,6 +634,7 @@ impl PtyPaneHost {
                                 let mut st = reader_state.lock().expect("pty state lock");
                                 st.ring.push(&buf[..n]);
                                 st.vt.feed(&buf[..n]);
+                                st.mark_history();
                                 if let Some(cwd) = st.osc_cwd.feed(&buf[..n]) {
                                     st.working_dir = cwd;
                                 }
@@ -655,7 +740,32 @@ impl PtyPaneHost {
         }
     }
 
+    /// Read output for a one-off in-process reader with no history of its own (no transport, so
+    /// the response counts as delivered).
     pub fn read_output(&self, since_offset: u64) -> RunnerResponse {
+        let mut cursor = OutputReaderCursor::default();
+        let resp = self.read_output_for(since_offset, &mut cursor);
+        self.commit_delivered(&mut cursor);
+        resp
+    }
+
+    /// Call once the response last built for `cursor` was written to its reader: later readers
+    /// resuming at that offset then no longer get its history changes re-reported.
+    pub fn commit_delivered(&self, cursor: &mut OutputReaderCursor) {
+        if let Some((offset, meta)) = cursor.undelivered_history.take() {
+            self.state
+                .lock()
+                .expect("pty state lock")
+                .commit_delivered_history(offset, meta);
+        }
+    }
+
+    /// Read output for one reader; `cursor` must belong to that reader (one per L2 connection).
+    pub fn read_output_for(
+        &self,
+        since_offset: u64,
+        cursor: &mut OutputReaderCursor,
+    ) -> RunnerResponse {
         let mut st = self.state.lock().expect("pty state lock");
         let end = st.ring.end_offset();
         let is_snapshot = end > 0
@@ -669,33 +779,31 @@ impl PtyPaneHost {
         } else {
             st.ring.read_since(since_offset)
         };
-        let cur_total = st.vt.total_history_lines();
-        let cur_oldest = st.vt.history_oldest_seq();
-        let cur_gen = st.vt.history_generation();
-        let (total_history_lines, history_oldest_seq, history_generation) =
-            match st.last_reported_history {
-                _ if is_snapshot => {
-                    st.last_reported_history = Some((cur_total, cur_oldest, cur_gen));
-                    (Some(cur_total), Some(cur_oldest), Some(cur_gen))
-                }
-                None => {
-                    if cur_total > 0 || cur_oldest > 0 || !data.is_empty() {
-                        st.last_reported_history = Some((cur_total, cur_oldest, cur_gen));
-                        (Some(cur_total), Some(cur_oldest), Some(cur_gen))
-                    } else {
-                        (None, None, None)
-                    }
-                }
-                Some((prev_total, prev_oldest, prev_gen)) => {
-                    let total_opt = (cur_total != prev_total).then_some(cur_total);
-                    let oldest_opt = (cur_oldest != prev_oldest).then_some(cur_oldest);
-                    let gen_opt = (cur_gen != prev_gen).then_some(cur_gen);
-                    if total_opt.is_some() || oldest_opt.is_some() || gen_opt.is_some() {
-                        st.last_reported_history = Some((cur_total, cur_oldest, cur_gen));
-                    }
-                    (total_opt, oldest_opt, gen_opt)
-                }
-            };
+        let (cur_total, cur_oldest, cur_gen) = st.history_meta();
+        let baseline = if is_snapshot {
+            None
+        } else {
+            cursor
+                .last_reported_history
+                .or_else(|| st.history_at(since_offset))
+        };
+        cursor.last_reported_history = Some((cur_total, cur_oldest, cur_gen));
+        // Later short connections resuming here must not re-report what this response holds, but
+        // only once it is actually delivered (`commit_delivered`).
+        cursor.undelivered_history =
+            (next_offset == end).then_some((end, (cur_total, cur_oldest, cur_gen)));
+        let (total_history_lines, history_oldest_seq, history_generation) = match baseline {
+            None => (Some(cur_total), Some(cur_oldest), Some(cur_gen)),
+            Some((prev_total, prev_oldest, prev_gen)) => (
+                (cur_total != prev_total).then_some(cur_total),
+                (cur_oldest != prev_oldest).then_some(cur_oldest),
+                (cur_gen != prev_gen).then_some(cur_gen),
+            ),
+        };
+        let agent_probe_seq = st.agent_probe_seq;
+        let reported_probe = *cursor
+            .reported_agent_probe_seq
+            .get_or_insert(agent_probe_seq);
         let exited = !st.running;
         let now = std::time::Instant::now();
         let trailing_due_now = st.trailing_probe_due.is_some_and(|due| now >= due);
@@ -722,11 +830,20 @@ impl PtyPaneHost {
                         AgentScan::Absent
                     };
                     let cwd = (!st.working_dir.is_empty()).then(|| st.working_dir.clone());
-                    match scan {
-                        AgentScan::Found(agent) => (cwd, Some(agent), true),
-                        AgentScan::Absent => (cwd, None, true),
+                    let complete = match scan {
+                        AgentScan::Found(agent) => Some(Some(agent)),
+                        AgentScan::Absent => Some(None),
+                        AgentScan::Incomplete => None,
+                    };
+                    if let Some(agent) = complete.clone() {
+                        st.last_agent_probe = Some(agent);
+                        st.agent_probe_seq = st.agent_probe_seq.wrapping_add(1);
+                        cursor.reported_agent_probe_seq = Some(st.agent_probe_seq);
+                    }
+                    match complete {
+                        Some(agent) => (cwd, agent, true),
                         // An incomplete scan is "not checked", never "no agent".
-                        AgentScan::Incomplete => (cwd, None, false),
+                        None => (cwd, None, false),
                     }
                 } else {
                     if st.trailing_probe_due.is_none()
@@ -740,6 +857,16 @@ impl PtyPaneHost {
             } else {
                 (None, None, false)
             };
+        // Hand this reader a complete scan another reader triggered and it has not seen yet.
+        let (working_dir, detected_agent, detected_agent_checked) = match &st.last_agent_probe {
+            Some(agent) if !detected_agent_checked && reported_probe != st.agent_probe_seq => {
+                cursor.reported_agent_probe_seq = Some(st.agent_probe_seq);
+                let cwd = working_dir
+                    .or_else(|| (!st.working_dir.is_empty()).then(|| st.working_dir.clone()));
+                (cwd, agent.clone(), true)
+            }
+            _ => (working_dir, detected_agent, detected_agent_checked),
+        };
         let last_command_exit_code = st
             .last_command_done
             .filter(|(done_off, _)| {
@@ -871,9 +998,17 @@ impl PtyPaneHost {
                     })
                     .map_err(|e| RunnerError::Pty(e.to_string()))?;
             }
-            let mut st = self.state.lock().expect("pty state lock");
-            st.vt.resize(cols, rows);
+            let history_changed = {
+                let mut st = self.state.lock().expect("pty state lock");
+                let before = st.history_meta();
+                st.vt.resize(cols, rows);
+                st.history_meta() != before
+            };
             *last = (cols, rows);
+            if history_changed {
+                // Wake long-polling readers so a reflow-only history change is reported.
+                self.output_notify.notify_waiters();
+            }
         }
         Ok(())
     }
@@ -1387,26 +1522,34 @@ impl PtyPaneHost {
         &self,
         since_offset: u64,
         wait_ms: Option<u64>,
+        cursor: &mut OutputReaderCursor,
     ) -> RunnerResponse {
         let notified = self.output_notify.notified();
-        let resp = self.read_output(since_offset);
+        let resp = self.read_output_for(since_offset, cursor);
         let budget = wait_ms.unwrap_or(0).min(30_000);
         if budget == 0 {
             return resp;
         }
         // Long-poll only an empty frame that carries no observation; a frame from a trailing
-        // probe (even with an incomplete agent scan) returns now so its cwd is not dropped.
+        // probe (even with an incomplete agent scan) or with a history-metadata change returns
+        // now, since the reader's cursor already counts it as reported.
         if let RunnerResponse::Output {
             ref data,
             exited,
             detected_agent_checked,
             ref working_dir,
+            total_history_lines,
+            history_oldest_seq,
+            history_generation,
             ..
         } = resp
             && data.is_empty()
             && !exited
             && !detected_agent_checked
             && working_dir.is_none()
+            && total_history_lines.is_none()
+            && history_oldest_seq.is_none()
+            && history_generation.is_none()
         {
             let mut wait_dur = std::time::Duration::from_millis(budget);
             if let Some(due) = self
@@ -1419,7 +1562,7 @@ impl PtyPaneHost {
                 wait_dur = wait_dur.min(remaining);
             }
             let _ = tokio::time::timeout(wait_dur, notified).await;
-            return self.read_output(since_offset);
+            return self.read_output_for(since_offset, cursor);
         }
         resp
     }
@@ -1433,6 +1576,7 @@ pub async fn serve_runner_stream<S>(
 ) where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    let mut cursor = OutputReaderCursor::default();
     while let Ok(req) = read_frame::<_, RunnerRequest>(&mut stream).await {
         if matches!(req, RunnerRequest::AttachAgentBridge) {
             if write_frame(&mut stream, &RunnerResponse::Ok).await.is_ok() {
@@ -1444,12 +1588,17 @@ pub async fn serve_runner_stream<S>(
             RunnerRequest::ReadOutput {
                 since_offset,
                 wait_ms,
-            } => (host.read_output_async(since_offset, wait_ms).await, false),
+            } => (
+                host.read_output_async(since_offset, wait_ms, &mut cursor)
+                    .await,
+                false,
+            ),
             other => host.handle_request(other),
         };
         if write_frame(&mut stream, &resp).await.is_err() {
             break;
         }
+        host.commit_delivered(&mut cursor);
         if should_exit {
             let _ = shutdown_tx.send(true);
             break;
@@ -1940,6 +2089,521 @@ mod tests {
         );
     }
 
+    /// Regression: history-metadata deltas and agent-scan results were de-duplicated on the
+    /// shared runner state, so whichever L2 connection read first swallowed them for every other
+    /// connection (parallel readers, or a reconnect resuming at a live offset).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn every_l2_reader_receives_history_metadata_and_agent_scans() {
+        async fn connect(host: &Arc<PtyPaneHost>) -> tokio::io::DuplexStream {
+            let (client, server) = tokio::io::duplex(1 << 20);
+            let (tx, _rx) = tokio::sync::watch::channel(false);
+            tokio::spawn(serve_runner_stream(Arc::clone(host), server, tx));
+            client
+        }
+        async fn read(
+            conn: &mut tokio::io::DuplexStream,
+            since_offset: u64,
+        ) -> (u64, String, Option<u64>, bool) {
+            write_frame(
+                conn,
+                &RunnerRequest::ReadOutput {
+                    since_offset,
+                    wait_ms: None,
+                },
+            )
+            .await
+            .unwrap();
+            match read_frame::<_, RunnerResponse>(conn).await.unwrap() {
+                RunnerResponse::Output {
+                    next_offset,
+                    data,
+                    total_history_lines,
+                    detected_agent_checked,
+                    ..
+                } => (
+                    next_offset,
+                    String::from_utf8_lossy(&data).into_owned(),
+                    total_history_lines,
+                    detected_agent_checked,
+                ),
+                other => panic!("unexpected response: {other:?}"),
+            }
+        }
+        async fn read_until(
+            conn: &mut tokio::io::DuplexStream,
+            mut offset: u64,
+            needle: &str,
+        ) -> (u64, Option<u64>) {
+            let mut text = String::new();
+            let mut total = None;
+            for _ in 0..100 {
+                let (next, data, t, _) = read(conn, offset).await;
+                offset = next;
+                text.push_str(&data);
+                total = t.or(total);
+                if text.contains(needle) {
+                    return (offset, total);
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            panic!("never saw {needle:?} in {text:?}");
+        }
+
+        let dir = tempdir().unwrap();
+        let host = Arc::new(
+            PtyPaneHost::spawn(SpawnSpec {
+                runner_id: "run-readers".into(),
+                pane_id: "pane-readers".into(),
+                program: "/bin/sh".into(),
+                args: vec![
+                    "-c".into(),
+                    "i=0; while [ $i -lt 100 ]; do echo a$i; i=$((i+1)); done; echo first-done; \
+                     read x; while [ $i -lt 200 ]; do echo b$i; i=$((i+1)); done; \
+                     echo second-done; exec sleep 30"
+                        .into(),
+                ],
+                working_dir: dir.path().to_path_buf(),
+                env: BTreeMap::new(),
+                cols: 80,
+                rows: 24,
+                scrollback_lines: None,
+            })
+            .unwrap(),
+        );
+        let mut a = connect(&host).await;
+        let mut b = connect(&host).await;
+        let (a_off, a_total) = read_until(&mut a, 0, "first-done").await;
+        let (b_off, b_total) = read_until(&mut b, 0, "first-done").await;
+        let first_total = a_total.expect("reader A got the initial history size");
+        assert_eq!(
+            b_total,
+            Some(first_total),
+            "reader B got the initial history size"
+        );
+
+        host.write_input(b"go\n").unwrap();
+        let (a_off2, a_total2) = read_until(&mut a, a_off, "second-done").await;
+        let second_total = a_total2.expect("reader A saw the history grow");
+        assert!(second_total > first_total);
+        // Reader B reads after A already observed the change: it must still get it.
+        let (_, b_total2) = read_until(&mut b, b_off, "second-done").await;
+        assert_eq!(
+            b_total2,
+            Some(second_total),
+            "reader B missed the history change"
+        );
+        // A reconnecting reader gets the changes since the offset it resumes from.
+        let mut c = connect(&host).await;
+        let (_, _, c_total, _) = read(&mut c, b_off).await;
+        assert_eq!(
+            c_total,
+            Some(second_total),
+            "reconnected reader missed history size"
+        );
+        let mut d = connect(&host).await;
+        let (_, _, d_total, _) = read(&mut d, a_off2).await;
+        assert_eq!(d_total, None, "nothing changed since the live offset");
+
+        // A trailing probe consumed by reader A is still delivered once to reader B.
+        {
+            let mut st = host.state.lock().unwrap();
+            let now = std::time::Instant::now();
+            st.last_os_probe = Some(now - Duration::from_secs(1));
+            st.trailing_probe_due = Some(now - Duration::from_millis(1));
+        }
+        let (_, _, _, a_checked) = read(&mut a, a_off2).await;
+        assert!(a_checked, "reader A ran the trailing agent scan");
+        let (_, _, _, b_checked) = read(&mut b, a_off2).await;
+        assert!(
+            b_checked,
+            "reader B missed the agent scan reader A triggered"
+        );
+        let (_, _, _, b_again) = read(&mut b, a_off2).await;
+        assert!(!b_again, "an agent scan is delivered to a reader only once");
+        host.terminate();
+    }
+
+    async fn connect_l2(host: &Arc<PtyPaneHost>) -> tokio::io::DuplexStream {
+        let (client, server) = tokio::io::duplex(1 << 20);
+        let (tx, _rx) = tokio::sync::watch::channel(false);
+        tokio::spawn(serve_runner_stream(Arc::clone(host), server, tx));
+        client
+    }
+
+    /// One `ReadOutput` on `conn`: `(response, elapsed)`.
+    async fn timed_read(
+        conn: &mut tokio::io::DuplexStream,
+        since_offset: u64,
+        wait_ms: Option<u64>,
+    ) -> (RunnerResponse, Duration) {
+        let started = std::time::Instant::now();
+        write_frame(
+            conn,
+            &RunnerRequest::ReadOutput {
+                since_offset,
+                wait_ms,
+            },
+        )
+        .await
+        .unwrap();
+        let resp = read_frame::<_, RunnerResponse>(conn).await.unwrap();
+        (resp, started.elapsed())
+    }
+
+    /// Spawn a shell that prints `lines` lines then `ready` and idles; returns the live end.
+    async fn idle_host_with_history(name: &str, lines: u32) -> (Arc<PtyPaneHost>, u64) {
+        let dir = tempdir().unwrap();
+        let host = Arc::new(
+            PtyPaneHost::spawn(SpawnSpec {
+                runner_id: format!("run-{name}"),
+                pane_id: format!("pane-{name}"),
+                program: "/bin/sh".into(),
+                args: vec![
+                    "-c".into(),
+                    format!(
+                        "i=0; while [ $i -lt {lines} ]; do echo l$i; i=$((i+1)); done; \
+                         echo ready; exec sleep 30"
+                    ),
+                ],
+                working_dir: dir.path().to_path_buf(),
+                env: BTreeMap::new(),
+                cols: 80,
+                rows: 24,
+                scrollback_lines: None,
+            })
+            .unwrap(),
+        );
+        let mut text = String::new();
+        for _ in 0..100 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            if let RunnerResponse::Output {
+                data, next_offset, ..
+            } = host.read_output(0)
+            {
+                text = String::from_utf8_lossy(&data).into_owned();
+                if text.contains("ready") {
+                    // Let any trailing output settle.
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    let end = host.state.lock().unwrap().ring.end_offset();
+                    assert!(end >= next_offset);
+                    return (host, end);
+                }
+            }
+        }
+        panic!("never saw ready in {text:?}");
+    }
+
+    /// Review P1: production `tmated` opens one L2 connection per `ReadOutput`. A fresh
+    /// connection at the live offset must not re-report the last agent scan or unchanged
+    /// history metadata (which bypassed `wait_ms` and made every idle pump spin).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn short_lived_connections_long_poll_at_the_live_offset() {
+        let (host, end) = idle_host_with_history("short", 80).await;
+        // A complete agent scan exists before the short connections arrive.
+        {
+            let mut st = host.state.lock().unwrap();
+            let now = std::time::Instant::now();
+            st.last_os_probe = Some(now - Duration::from_secs(1));
+            st.trailing_probe_due = Some(now - Duration::from_millis(1));
+        }
+        let mut first = connect_l2(&host).await;
+        match timed_read(&mut first, end, None).await.0 {
+            RunnerResponse::Output {
+                detected_agent_checked,
+                ..
+            } => assert!(detected_agent_checked, "trailing probe ran a complete scan"),
+            other => panic!("unexpected response: {other:?}"),
+        }
+        assert!(host.state.lock().unwrap().last_agent_probe.is_some());
+        for i in 0..3 {
+            let mut conn = connect_l2(&host).await;
+            let (resp, elapsed) = timed_read(&mut conn, end, Some(300)).await;
+            match resp {
+                RunnerResponse::Output {
+                    data,
+                    next_offset,
+                    detected_agent_checked,
+                    total_history_lines,
+                    history_oldest_seq,
+                    history_generation,
+                    ..
+                } => {
+                    assert!(data.is_empty());
+                    assert_eq!(next_offset, end);
+                    assert!(
+                        !detected_agent_checked,
+                        "conn {i} replayed an old agent scan"
+                    );
+                    assert_eq!(
+                        (total_history_lines, history_oldest_seq, history_generation),
+                        (None, None, None),
+                        "conn {i} re-reported unchanged history metadata"
+                    );
+                }
+                other => panic!("unexpected response: {other:?}"),
+            }
+            assert!(
+                elapsed >= Duration::from_millis(250),
+                "conn {i} bypassed wait_ms: returned after {elapsed:?}"
+            );
+        }
+        host.terminate();
+    }
+
+    /// Review P2: a long-poll whose first read carries only a history-metadata change returns
+    /// it instead of waiting and then de-duplicating it away; a reflow while a long-poll is
+    /// waiting wakes it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn long_poll_reports_history_only_changes() {
+        fn history(resp: &RunnerResponse) -> Option<u64> {
+            match resp {
+                RunnerResponse::Output {
+                    data,
+                    total_history_lines,
+                    ..
+                } => {
+                    assert!(data.is_empty());
+                    *total_history_lines
+                }
+                other => panic!("unexpected response: {other:?}"),
+            }
+        }
+        let (host, end) = idle_host_with_history("reflow", 80).await;
+        let mut conn = connect_l2(&host).await;
+        let (resp, _) = timed_read(&mut conn, end, None).await;
+        assert_eq!(history(&resp), None, "cursor now at the live offset");
+        let before = host.state.lock().unwrap().vt.total_history_lines();
+
+        host.resize(80, 10).unwrap();
+        let shrunk = host.state.lock().unwrap().vt.total_history_lines();
+        assert_ne!(shrunk, before, "shrinking rows moves lines into history");
+        let (resp, elapsed) = timed_read(&mut conn, end, Some(3_000)).await;
+        assert_eq!(
+            history(&resp),
+            Some(shrunk),
+            "history-only change was swallowed"
+        );
+        assert!(elapsed < Duration::from_secs(1), "waited {elapsed:?}");
+
+        let host2 = Arc::clone(&host);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            host2.resize(80, 24).unwrap();
+        });
+        let (resp, elapsed) = timed_read(&mut conn, end, Some(5_000)).await;
+        let grown = host.state.lock().unwrap().vt.total_history_lines();
+        assert_ne!(grown, shrunk);
+        assert_eq!(
+            history(&resp),
+            Some(grown),
+            "reflow during a long-poll was missed"
+        );
+        assert!(elapsed < Duration::from_secs(2), "waited {elapsed:?}");
+        host.terminate();
+    }
+
+    /// Review (ba1b74d, P2): a reflow that lands between two short connections (production
+    /// `tmated` opens one per `ReadOutput`, re-reading the same offset) reaches the next one at
+    /// once; after it was delivered, later idle short connections long-poll again instead of
+    /// re-reporting it, and a reader with its own connection still gets it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reflow_between_short_connections_reaches_the_next_one_once() {
+        fn history(resp: &RunnerResponse) -> Option<u64> {
+            match resp {
+                RunnerResponse::Output {
+                    data,
+                    total_history_lines,
+                    ..
+                } => {
+                    assert!(data.is_empty());
+                    *total_history_lines
+                }
+                other => panic!("unexpected response: {other:?}"),
+            }
+        }
+        async fn short_read(
+            host: &Arc<PtyPaneHost>,
+            end: u64,
+            wait: u64,
+        ) -> (Option<u64>, Duration) {
+            let mut conn = connect_l2(host).await;
+            let (resp, elapsed) = timed_read(&mut conn, end, Some(wait)).await;
+            (history(&resp), elapsed)
+        }
+        let (host, end) = idle_host_with_history("between", 80).await;
+        let mut persistent = connect_l2(&host).await;
+        assert_eq!(
+            history(&timed_read(&mut persistent, end, None).await.0),
+            None
+        );
+        let (h, elapsed) = short_read(&host, end, 300).await;
+        assert_eq!(h, None);
+        assert!(
+            elapsed >= Duration::from_millis(250),
+            "idle read returned after {elapsed:?}"
+        );
+
+        // No read is in flight while the reflow happens.
+        host.resize(80, 10).unwrap();
+        let shrunk = host.state.lock().unwrap().vt.total_history_lines();
+        let (h, elapsed) = short_read(&host, end, 3_000).await;
+        assert_eq!(h, Some(shrunk), "reflow between short connections was lost");
+        assert!(elapsed < Duration::from_secs(1), "waited {elapsed:?}");
+        for i in 0..2 {
+            let (h, elapsed) = short_read(&host, end, 300).await;
+            assert_eq!(
+                h, None,
+                "short connection {i} re-reported a delivered reflow"
+            );
+            assert!(
+                elapsed >= Duration::from_millis(250),
+                "short connection {i} bypassed wait_ms: {elapsed:?}"
+            );
+        }
+        assert_eq!(
+            history(&timed_read(&mut persistent, end, Some(3_000)).await.0),
+            Some(shrunk),
+            "a reader with its own connection missed the reflow"
+        );
+
+        // A reflow during a short long-poll wakes it, and is not re-reported afterwards.
+        let host2 = Arc::clone(&host);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            host2.resize(80, 24).unwrap();
+        });
+        let (h, elapsed) = short_read(&host, end, 5_000).await;
+        let grown = host.state.lock().unwrap().vt.total_history_lines();
+        assert_ne!(grown, shrunk);
+        assert_eq!(h, Some(grown), "reflow during a short long-poll was missed");
+        assert!(elapsed < Duration::from_secs(2), "waited {elapsed:?}");
+        let (h, elapsed) = short_read(&host, end, 300).await;
+        assert_eq!(h, None, "a delivered reflow was re-reported");
+        assert!(
+            elapsed >= Duration::from_millis(250),
+            "bypassed wait_ms: {elapsed:?}"
+        );
+        host.terminate();
+    }
+
+    /// A reflow whose response frame could not be written (the short connection dropped while
+    /// long-polling) is not consumed: the next healthy short connection at the same offset
+    /// still gets it, once, and idle connections after it wait out `wait_ms` again.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reflow_whose_response_write_failed_reaches_the_next_short_connection() {
+        let (host, end) = idle_host_with_history("write-fail", 80).await;
+        let read = |host: &Arc<PtyPaneHost>, wait: u64| {
+            let host = Arc::clone(host);
+            async move {
+                let mut conn = connect_l2(&host).await;
+                let (resp, elapsed) = timed_read(&mut conn, end, Some(wait)).await;
+                let RunnerResponse::Output {
+                    data,
+                    total_history_lines,
+                    ..
+                } = resp
+                else {
+                    panic!("unexpected response: {resp:?}");
+                };
+                assert!(data.is_empty());
+                (total_history_lines, elapsed)
+            }
+        };
+        assert_eq!(read(&host, 300).await.0, None);
+
+        // A real socket whose client goes away mid long-poll: the reflow response hits EPIPE.
+        let (mut client, server) = tokio::net::UnixStream::pair().unwrap();
+        let (tx, _rx) = tokio::sync::watch::channel(false);
+        let serving = tokio::spawn(serve_runner_stream(Arc::clone(&host), server, tx));
+        write_frame(
+            &mut client,
+            &RunnerRequest::ReadOutput {
+                since_offset: end,
+                wait_ms: Some(10_000),
+            },
+        )
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        drop(client);
+        host.resize(80, 10).unwrap();
+        let shrunk = host.state.lock().unwrap().vt.total_history_lines();
+        tokio::time::timeout(Duration::from_secs(5), serving)
+            .await
+            .expect("the failed write ends the connection")
+            .unwrap();
+
+        let (h, elapsed) = read(&host, 3_000).await;
+        assert_eq!(
+            h,
+            Some(shrunk),
+            "a reflow whose delivery failed was consumed"
+        );
+        assert!(elapsed < Duration::from_secs(1), "waited {elapsed:?}");
+        let (h, elapsed) = read(&host, 300).await;
+        assert_eq!(h, None, "a delivered reflow was re-reported");
+        assert!(
+            elapsed >= Duration::from_millis(250),
+            "bypassed wait_ms: {elapsed:?}"
+        );
+        host.terminate();
+    }
+
+    /// Responses can be delivered out of order: delivering an older response (built before a
+    /// reflow) must neither mark the newer, still undelivered reflow as held nor roll back a
+    /// newer mark.
+    #[tokio::test]
+    async fn out_of_order_delivery_never_swallows_a_newer_reflow() {
+        let (host, end) = idle_host_with_history("late-commit", 80).await;
+        let reported = |host: &PtyPaneHost| match host
+            .read_output_for(end, &mut OutputReaderCursor::default())
+        {
+            RunnerResponse::Output {
+                total_history_lines,
+                ..
+            } => total_history_lines,
+            other => panic!("unexpected response: {other:?}"),
+        };
+        host.resize(80, 10).unwrap();
+        let mut older = OutputReaderCursor::default();
+        let _ = host.read_output_for(end, &mut older);
+        host.resize(80, 16).unwrap();
+        let grown = host.state.lock().unwrap().vt.total_history_lines();
+        let mut newer = OutputReaderCursor::default();
+        let _ = host.read_output_for(end, &mut newer);
+
+        host.commit_delivered(&mut older);
+        assert_eq!(
+            reported(&host),
+            Some(grown),
+            "delivering an older response swallowed the newer reflow"
+        );
+        host.commit_delivered(&mut newer);
+        host.commit_delivered(&mut older);
+        assert_eq!(reported(&host), None, "a delivered reflow was re-reported");
+
+        let mut conn = connect_l2(&host).await;
+        let (resp, elapsed) = timed_read(&mut conn, end, Some(300)).await;
+        let RunnerResponse::Output {
+            total_history_lines,
+            ..
+        } = resp
+        else {
+            panic!("unexpected response: {resp:?}");
+        };
+        assert_eq!(total_history_lines, None);
+        assert!(
+            elapsed >= Duration::from_millis(250),
+            "bypassed wait_ms: {elapsed:?}"
+        );
+        host.terminate();
+    }
+
     /// Review round 3 (P3): a trailing probe whose agent scan is incomplete still reports the
     /// live cwd instead of long-polling it away.
     #[cfg(target_os = "linux")]
@@ -1986,7 +2650,10 @@ mod tests {
             st.last_os_probe = Some(now - Duration::from_secs(1));
             st.trailing_probe_due = Some(now - Duration::from_millis(1));
         }
-        match host.read_output_async(offset, Some(300)).await {
+        match host
+            .read_output_async(offset, Some(300), &mut OutputReaderCursor::default())
+            .await
+        {
             RunnerResponse::Output {
                 data,
                 working_dir,
