@@ -787,7 +787,7 @@ impl TmatedEngine {
             .await;
 
         let session = match sess_resp {
-            ClientResponse::Pane(s) => s,
+            ClientResponse::Pane(s) => *s,
             other => {
                 if let Some(ws_id) = &precreated_ws {
                     // Never leave an empty marked workspace behind a failed launch.

@@ -961,7 +961,7 @@ impl TmatedEngine {
             serde_json::json!({ "detached_runner": true, "addr": tmate_addr }),
         );
         self.ensure_pane_output_pumps();
-        ClientResponse::Pane(session)
+        ClientResponse::Pane(Box::new(session))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1356,7 +1356,7 @@ impl TmatedEngine {
             format!("Stopped pane {pane_id} ({display_addr})"),
             serde_json::json!({ "addr": display_addr }),
         );
-        ClientResponse::Pane(sess)
+        ClientResponse::Pane(Box::new(sess))
     }
 
     pub(crate) async fn handle_read_terminal(

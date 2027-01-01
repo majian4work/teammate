@@ -9,7 +9,7 @@ use tmate_domain::{
     PaneStatus, RuntimeKind, TeamMessage, TeamMessageAuthor, TeamPostIntent, TeamReportDelivery,
     WorkspaceRecord,
 };
-use tmate_protocol::{ClientRequest, MeshFrame, PaneSpawnRequest};
+use tmate_protocol::{ClientRequest, ClientResponse, MeshFrame, PaneSpawnRequest};
 
 fn snapshots_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -495,6 +495,54 @@ fn l3_ssh_agent_relay_golden_snapshots_match() {
     }
 }
 
+fn spawned_pane_record() -> PaneRecord {
+    PaneRecord {
+        id: "pane-child".into(),
+        server_id: "node-owner".into(),
+        workspace_id: "ws-alpha".into(),
+        workspace_num: 1,
+        tab_num: 2,
+        pane_num: 1,
+        title: "Fix the flaky test".into(),
+        runtime: RuntimeKind::CopilotCli,
+        status: PaneStatus::Running,
+        created_at: chrono::DateTime::<chrono::Utc>::UNIX_EPOCH,
+        updated_at: chrono::DateTime::<chrono::Utc>::UNIX_EPOCH,
+        spawn: Some(Box::new(PaneSpawn {
+            parent_pane_id: "pane-parent".into(),
+            parent_node_id: "node-parent".into(),
+            launch_dispatch_id: Some("dsp-launch".into()),
+            task_title: "Fix the flaky test".into(),
+            close_when_done: true,
+            depth: 1,
+            extra: Default::default(),
+        })),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn l1_pane_response_keeps_its_wire_shape() {
+    // `ClientResponse::Pane` carries its record boxed; the box must stay invisible on the wire.
+    let pane = spawned_pane_record();
+    let response = ClientResponse::Pane(Box::new(pane.clone()));
+    assert_golden("l1_response_pane", &response);
+    let json = serde_json::to_value(&response).expect("serialize response");
+    assert_eq!(json["kind"], "pane");
+    assert_eq!(
+        json["data"],
+        serde_json::to_value(&pane).expect("serialize pane")
+    );
+    let parsed: ClientResponse = serde_json::from_value(json).expect("parse response");
+    let ClientResponse::Pane(parsed) = parsed else {
+        panic!("expected a pane response");
+    };
+    assert_eq!(
+        serde_json::to_value(&*parsed).unwrap(),
+        serde_json::to_value(&pane).unwrap()
+    );
+}
+
 #[test]
 fn l1_and_l3_delegation_golden_snapshots_and_n_minus_1_compat() {
     assert_golden(
@@ -521,32 +569,7 @@ fn l1_and_l3_delegation_golden_snapshots_and_n_minus_1_compat() {
             }),
         },
     );
-    assert_golden(
-        "l3_pane_record_spawn",
-        &PaneRecord {
-            id: "pane-child".into(),
-            server_id: "node-owner".into(),
-            workspace_id: "ws-alpha".into(),
-            workspace_num: 1,
-            tab_num: 2,
-            pane_num: 1,
-            title: "Fix the flaky test".into(),
-            runtime: RuntimeKind::CopilotCli,
-            status: PaneStatus::Running,
-            created_at: chrono::DateTime::<chrono::Utc>::UNIX_EPOCH,
-            updated_at: chrono::DateTime::<chrono::Utc>::UNIX_EPOCH,
-            spawn: Some(Box::new(PaneSpawn {
-                parent_pane_id: "pane-parent".into(),
-                parent_node_id: "node-parent".into(),
-                launch_dispatch_id: Some("dsp-launch".into()),
-                task_title: "Fix the flaky test".into(),
-                close_when_done: true,
-                depth: 1,
-                extra: Default::default(),
-            })),
-            ..Default::default()
-        },
-    );
+    assert_golden("l3_pane_record_spawn", &spawned_pane_record());
     assert_golden(
         "l3_mesh_dispatch_updated_blocked",
         &MeshFrame::DispatchUpdated {

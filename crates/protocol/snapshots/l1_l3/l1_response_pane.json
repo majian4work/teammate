@@ -1,0 +1,43 @@
+{
+  "kind": "pane",
+  "data": {
+    "id": "pane-child",
+    "title": "Fix the flaky test",
+    "workspace_id": "ws-alpha",
+    "workspace_name": "",
+    "workspace_num": 1,
+    "tab_num": 2,
+    "pane_num": 1,
+    "server_id": "node-owner",
+    "working_dir": "",
+    "task_folder_path": null,
+    "runtime": "copilot_cli",
+    "agent_label": "Login Shell",
+    "use_devcontainer": false,
+    "status": "running",
+    "runner_id": null,
+    "runner_socket": null,
+    "attached_aliases": [],
+    "selected_venv": null,
+    "created_at": "1970-01-01T00:00:00Z",
+    "updated_at": "1970-01-01T00:00:00Z",
+    "version": 1,
+    "detected_agent": null,
+    "runner_version": null,
+    "runner_pid": null,
+    "runner_vt_snapshot": null,
+    "runner_started_at": null,
+    "runner_build_mtime": null,
+    "active_tool": null,
+    "unread_completed": false,
+    "agent_turn_active": false,
+    "spawn": {
+      "parent_pane_id": "pane-parent",
+      "parent_node_id": "node-parent",
+      "launch_dispatch_id": "dsp-launch",
+      "task_title": "Fix the flaky test",
+      "close_when_done": true,
+      "depth": 1
+    }
+  }
+}

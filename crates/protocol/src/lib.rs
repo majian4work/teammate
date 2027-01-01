@@ -1244,7 +1244,7 @@ pub enum ClientResponse {
     WorkspaceDiff(Vec<RepoDiffFile>),
     DevContainerInfo(DevContainerInfoView),
     Panes(Vec<PaneRecord>),
-    Pane(PaneRecord),
+    Pane(Box<PaneRecord>),
     Terminal(TerminalChunk),
     TerminalHistoryPage {
         lines: Vec<TerminalHistoryLine>,

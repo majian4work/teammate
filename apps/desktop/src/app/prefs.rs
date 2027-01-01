@@ -1,11 +1,14 @@
 use crate::*;
 
+/// The newest submitted `(generation, value)` awaiting the writer thread, and its wakeup.
+type PendingSlot<T> = std::sync::Arc<(std::sync::Mutex<Option<(u64, T)>>, std::sync::Condvar)>;
+
 /// Writes values on one background thread in submission order, always only the newest: the
 /// submitter just swaps its value into a slot and never waits on the write itself (the slot
 /// lock is never held during a write), and a value superseded before its turn is skipped.
 /// Only [`LatestWriter::flush`] (at exit) waits, and only for a bounded time.
 pub(crate) struct LatestWriter<T> {
-    slot: std::sync::Arc<(std::sync::Mutex<Option<(u64, T)>>, std::sync::Condvar)>,
+    slot: PendingSlot<T>,
     /// Generation of the newest completed write, signalled after each write.
     written: std::sync::Arc<(std::sync::Mutex<u64>, std::sync::Condvar)>,
     generation: std::sync::atomic::AtomicU64,

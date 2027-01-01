@@ -1154,7 +1154,7 @@ impl TmateClient {
         }
         self.ensure_connected().await?;
         match self.send(request).await? {
-            ClientResponse::Pane(s) => Ok(s),
+            ClientResponse::Pane(s) => Ok(*s),
             _ => Err(ClientError::UnexpectedResponse),
         }
     }
@@ -1162,7 +1162,7 @@ impl TmateClient {
     pub async fn stop_pane(&self, pane_id: PaneId) -> Result<PaneRecord, ClientError> {
         self.ensure_connected().await?;
         match self.send(ClientRequest::StopPane { pane_id }).await? {
-            ClientResponse::Pane(s) => Ok(s),
+            ClientResponse::Pane(s) => Ok(*s),
             _ => Err(ClientError::UnexpectedResponse),
         }
     }
@@ -1594,7 +1594,7 @@ impl TmateClient {
             })
             .await?
         {
-            ClientResponse::Pane(pane) => Ok(pane),
+            ClientResponse::Pane(pane) => Ok(*pane),
             _ => Err(ClientError::UnexpectedResponse),
         }
     }
