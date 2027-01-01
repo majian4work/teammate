@@ -725,21 +725,21 @@ async fn outbound_sends_are_pinned_to_the_chosen_node_after_address_rebinding() 
     assert!(
         pair.engine_b
             .mesh
-            .send_frame_to_node(&addr_c, &node_a, &ping)
+            .send_frame_to_node(&addr_c, Some(&node_a), &ping)
             .await
             .is_err()
     );
     assert!(
         pair.engine_b
             .mesh
-            .send_frame_to_node(&addr_c, "", &ping)
+            .send_frame_to_node(&addr_c, Some(""), &ping)
             .await
             .is_err()
     );
     assert!(
         pair.engine_b
             .mesh
-            .send_frame_to_node(&addr_c, &node_c, &ping)
+            .send_frame_to_node(&addr_c, Some(&node_c), &ping)
             .await
             .is_ok()
     );
