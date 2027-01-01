@@ -158,9 +158,13 @@ live usability and reliability check:
   e.g. IM-style chat layout, live activity indicators, ergonomic side rails — plus terminal rendering/focus/scroll polish,
   always grounded in `docs/DESIGN.md` and `ui-craft`), and **subtraction opportunities**
   (redundant steps, noisy output, unnecessary chrome). Stay grounded in real usage; never invent speculative bloat.
-- **Periodic synthesis**: At natural batch boundaries or once 3–5 concrete observations accumulate, the lead summarizes
-  them for the user as concise proposals (**observed symptom → concrete impact → proposed fix or removal**) for approval
-  before scheduling into the backlog. Any proposal changing component ownership or protocol still obeys **§0 Design Change Gate**.
+- **Strict adoption gate (reliability vs. product/UX)**: Self-reflection findings MUST be gated strictly by category:
+  - **Stability & reliability fixes** (confirmed bugs, dropped deliveries, stalls, reconnect glitches, resource leaks/spikes
+    within existing design boundaries): may be scheduled and implemented directly with normal review and regression guards.
+  - **All other proposals** (usability, UI/UX aesthetics/interaction changes, workflow tweaks, subtraction/removals):
+    **record first and NEVER implement autonomously**. Present them periodically to the user (**observed symptom → concrete
+    impact → proposed fix or removal**) for explicit human review and approval before scheduling. Any proposal changing
+    component ownership or protocol still obeys **§0 Design Change Gate**.
 
 ### Multi-Agent Roles
 

@@ -60,6 +60,10 @@ CLI ergonomics, resource use, visual aesthetics, and mainstream interaction patt
 - Record **observed, real-usage pain points and UI/UX upgrades** (include what you were doing and what felt slow, fragile,
   confusing, visually dated, awkward vs. mainstream interaction conventions, or redundant — grounded in `docs/DESIGN.md`
   and `ui-craft`, no speculative bloat).
-- The lead collects these notes in the shared backlog and periodically presents a short, prioritized improvement/subtraction
-  digest to the user (**symptom → impact → proposed fix or cut**) for approval before scheduling.
+- **Strict adoption gate**:
+  - Confirmed **stability / reliability** fixes (within existing design) may be scheduled and fixed directly with standard
+    review and regression guards.
+  - All other self-reflection suggestions (**usability, UI/UX aesthetics/interaction, workflow, subtraction**) MUST be
+    **recorded only** in the backlog and held for **explicit human review** (**symptom → impact → proposed fix or cut**)
+    before any implementation starts.
 
