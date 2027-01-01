@@ -157,6 +157,10 @@ async fn l0_pinned_fixtures_hello_list_incompatible_and_dry_run_upgrade() {
             .expect("parse control_upgrade fixture as raw JSON");
     upgrade_json["request"]["server_id"] = serde_json::Value::Null;
     upgrade_json["request"]["dry_run"] = serde_json::json!(true);
+    // The frozen fixture pins an older target; dry-run the current version so it never reads
+    // as a refused downgrade once the workspace version moves past it.
+    upgrade_json["request"]["target_version"] =
+        serde_json::json!(format!("v{}", env!("CARGO_PKG_VERSION")));
     // An explicit artifact URL keeps the dry-run offline: otherwise it probes GitHub for this
     // platform's release asset and the result depends on what the release happens to ship.
     upgrade_json["request"]["artifact_url"] =
