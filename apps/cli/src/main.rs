@@ -60,6 +60,12 @@ impl From<RuntimeArg> for RuntimeKind {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum ChildrenWaitArg {
+    Any,
+    All,
+}
+
 #[derive(Debug, Subcommand)]
 enum Commands {
     /// Show local `tmated` and Mesh status (auto-spawns local `tmated` if stopped).
@@ -128,6 +134,44 @@ enum Commands {
         venv: Option<String>,
         #[arg(last = true)]
         extra_args: Vec<String>,
+    },
+    /// Open a child pane of the current pane (`TMATE_PANE_ID`) and hand it a task.
+    Open {
+        #[arg(default_value = "local")]
+        server: String,
+        #[arg(long)]
+        cwd: Option<String>,
+        /// Open inside an existing workspace (`wN` or `ws-*`).
+        #[arg(long)]
+        workspace: Option<String>,
+        #[arg(long, value_enum, default_value_t = RuntimeArg::Shell)]
+        runtime: RuntimeArg,
+        #[arg(long)]
+        title: Option<String>,
+        /// Task sent to the child once it is ready (its first line becomes the task title).
+        #[arg(long)]
+        task: Option<String>,
+        /// Parent pane (pane id or address); defaults to the current pane (`TMATE_PANE_ID`).
+        #[arg(long, conflicts_with = "no_parent")]
+        parent: Option<String>,
+        /// Open an independent pane with no parent.
+        #[arg(long, conflicts_with_all = ["task", "close_when_done"])]
+        no_parent: bool,
+        /// Close the child once its task finished and the parent received the result.
+        #[arg(long)]
+        close_when_done: bool,
+    },
+    /// Wait for child panes of the current pane to finish or get blocked.
+    Wait {
+        /// `any`: return when a child finishes, fails, exits, or gets blocked; `all`: when every child is done.
+        #[arg(long, value_enum)]
+        children: ChildrenWaitArg,
+        /// Parent pane (pane id or address); defaults to the current pane (`TMATE_PANE_ID`).
+        #[arg(long)]
+        parent: Option<String>,
+        /// Maximum wait in seconds (default 60, max 600).
+        #[arg(long)]
+        timeout: Option<u32>,
     },
     /// List, inspect, send input to, or stop panes.
     Panes {
@@ -1290,6 +1334,101 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 .await?;
             println!("{}", serde_json::to_string_pretty(&sess)?);
         }
+        Commands::Open {
+            server,
+            cwd,
+            workspace,
+            runtime,
+            title,
+            task,
+            parent,
+            no_parent,
+            close_when_done,
+        } => {
+            let spawn = if no_parent {
+                None
+            } else {
+                let parent = match parent.or_else(current_pane_id) {
+                    Some(p) => Some(resolve_target_pane(&client, &p).await?),
+                    None => None,
+                };
+                match parent {
+                    Some(parent_pane_id) => Some(tmate_protocol::PaneSpawnRequest {
+                        parent_pane_id,
+                        task: task.unwrap_or_default(),
+                        close_when_done,
+                    }),
+                    None if task.is_some() || close_when_done => anyhow::bail!(
+                        "--task/--close-when-done need a parent pane: run inside a Teammate pane or pass --parent"
+                    ),
+                    None => None,
+                }
+            };
+            let runtime: RuntimeKind = runtime.into();
+            let sess = client
+                .create_pane_request(tmate_protocol::ClientRequest::CreatePane {
+                    server_id: server,
+                    working_dir: cwd.unwrap_or_else(|| "~".into()),
+                    workspace_name: None,
+                    title,
+                    runtime,
+                    use_devcontainer: runtime == RuntimeKind::DevContainer,
+                    aliases: Vec::new(),
+                    venv: None,
+                    extra_args: Vec::new(),
+                    workspace_id: workspace,
+                    tab_num: None,
+                    cols: None,
+                    rows: None,
+                    new_workspace: false,
+                    spawn,
+                })
+                .await?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&sess)?);
+            } else {
+                let dispatch = sess
+                    .spawn
+                    .as_ref()
+                    .and_then(|s| s.launch_dispatch_id.as_deref())
+                    .unwrap_or("-");
+                println!("{} {} dispatch={dispatch}", sess.id, sess.addr());
+            }
+        }
+        Commands::Wait {
+            children,
+            parent,
+            timeout,
+        } => {
+            let parent = match parent.or_else(current_pane_id) {
+                Some(p) => resolve_target_pane(&client, &p).await?,
+                None => {
+                    anyhow::bail!("no parent pane: run inside a Teammate pane or pass --parent")
+                }
+            };
+            let (timed_out, rows) =
+                wait_for_children(&client, &parent, children == ChildrenWaitArg::All, timeout)
+                    .await?;
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "timed_out": timed_out,
+                        "children": rows.iter().map(ChildWaitRow::to_json).collect::<Vec<_>>(),
+                    }))?
+                );
+            } else {
+                print!("{}", format_child_wait_text(timed_out, &rows));
+            }
+            // close_when_done: the result has been delivered (printed) now.
+            if !timed_out {
+                for pane_id in children_to_close_after_delivery(&rows) {
+                    if let Err(e) = client.stop_pane(pane_id.clone()).await {
+                        eprintln!("warning: failed to close child {pane_id}: {e}");
+                    }
+                }
+            }
+        }
         Commands::Panes { action } => match action {
             PaneCmd::Ls => {
                 let list = client.list_panes().await?;
@@ -2225,6 +2364,229 @@ fn resolve_target_from_list(
     }
 }
 
+fn current_pane_id() -> Option<String> {
+    std::env::var("TMATE_PANE_ID")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+#[derive(Debug, Clone, Default)]
+struct ChildWaitRow {
+    pane_id: String,
+    task_title: String,
+    dispatch_id: Option<String>,
+    status: String,
+    output_excerpt: String,
+    blocked: Option<String>,
+    done: bool,
+    /// The child's launch task reached a terminal state (not just an exited pane).
+    task_finished: bool,
+    /// Live child opened with `close_when_done`.
+    close_when_done: bool,
+}
+
+impl ChildWaitRow {
+    fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "pane_id": self.pane_id,
+            "task_title": self.task_title,
+            "dispatch_id": self.dispatch_id,
+            "status": self.status,
+            "output_excerpt": self.output_excerpt,
+            "blocked": self.blocked,
+            "done": self.done,
+        })
+    }
+}
+
+fn child_wait_rows(
+    parent: &str,
+    panes: &[tmate_domain::PaneRecord],
+    dispatches: &[tmate_domain::Dispatch],
+) -> Vec<ChildWaitRow> {
+    use tmate_domain::PaneStatus;
+    panes
+        .iter()
+        .filter_map(|p| {
+            let s = p.spawn.as_ref().filter(|s| s.parent_pane_id == parent)?;
+            let d = s
+                .launch_dispatch_id
+                .as_deref()
+                .and_then(|id| dispatches.iter().find(|d| d.id == id));
+            let exited = !p.status.is_live() && p.status != PaneStatus::UnknownOffline;
+            let terminal = d.is_some_and(|d| d.status.is_terminal());
+            let done = terminal || exited;
+            let status = match d {
+                Some(d) if terminal || !exited => serde_json::to_value(d.status)
+                    .ok()
+                    .and_then(|v| v.as_str().map(str::to_string))
+                    .unwrap_or_default(),
+                _ if exited => "exited".into(),
+                _ if p.status == PaneStatus::UnknownOffline => "offline".into(),
+                _ => "running".into(),
+            };
+            // Same rule as `tmate_await_children`: the task's blocked reason, else the pane's.
+            let pane_blocked = match p.status {
+                PaneStatus::NeedsApproval => Some(
+                    p.active_tool
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|t| !t.is_empty())
+                        .map_or_else(
+                            || "needs_approval".to_string(),
+                            |t| format!("needs_approval: {t}"),
+                        ),
+                ),
+                PaneStatus::WaitingCredential => Some("waiting_credential".to_string()),
+                _ => None,
+            };
+            Some(ChildWaitRow {
+                pane_id: p.id.clone(),
+                task_title: s.task_title.clone(),
+                dispatch_id: s.launch_dispatch_id.clone(),
+                status,
+                output_excerpt: d.map(|d| d.output_excerpt.clone()).unwrap_or_default(),
+                blocked: if done {
+                    None
+                } else {
+                    d.and_then(|d| d.blocked_reason.clone()).or(pane_blocked)
+                },
+                done,
+                task_finished: terminal,
+                close_when_done: s.close_when_done && p.status.is_live(),
+            })
+        })
+        .collect()
+}
+
+/// Launch dispatch ids of `parent`'s children, for a point lookup that is not subject to the
+/// daemon's recent-dispatch list cap.
+fn child_launch_dispatch_ids(parent: &str, panes: &[tmate_domain::PaneRecord]) -> Vec<String> {
+    panes
+        .iter()
+        .filter_map(|p| p.spawn.as_ref().filter(|s| s.parent_pane_id == parent))
+        .filter_map(|s| s.launch_dispatch_id.clone())
+        .collect()
+}
+
+/// `tmate wait --children` decision for one snapshot (same semantics as a first
+/// `tmate_await_children` call): `all` returns once every child is done — a live child without
+/// a task is done only when it exits; `any` returns every child that is done or blocked, including
+/// those already done or blocked when the call started. `None` keeps waiting.
+fn children_wait_ready(all: bool, rows: &[ChildWaitRow]) -> Option<Vec<ChildWaitRow>> {
+    if rows.is_empty() {
+        return Some(Vec::new());
+    }
+    if all {
+        return rows.iter().all(|r| r.done).then(|| rows.to_vec());
+    }
+    let notable: Vec<ChildWaitRow> = rows
+        .iter()
+        .filter(|r| r.done || r.blocked.is_some())
+        .cloned()
+        .collect();
+    (!notable.is_empty()).then_some(notable)
+}
+
+/// Text output of `tmate wait --children`: one row per child followed by its result excerpt, so
+/// the result is delivered before any `close_when_done` child is closed.
+fn format_child_wait_text(timed_out: bool, rows: &[ChildWaitRow]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    if timed_out {
+        out.push_str("(timed out)\n");
+    }
+    for r in rows {
+        let _ = writeln!(
+            out,
+            "{:<20} {:<12} {:<28} {}",
+            r.pane_id,
+            r.status,
+            r.blocked.as_deref().unwrap_or(""),
+            r.task_title
+        );
+        for line in r.output_excerpt.lines() {
+            let _ = writeln!(out, "    {line}");
+        }
+    }
+    out
+}
+
+/// Children to close after their result was printed: `close_when_done` and their own launch
+/// task finished (an exited child is already closed).
+fn children_to_close_after_delivery(rows: &[ChildWaitRow]) -> Vec<String> {
+    rows.iter()
+        .filter(|r| r.close_when_done && r.task_finished && r.dispatch_id.is_some())
+        .map(|r| r.pane_id.clone())
+        .collect()
+}
+
+/// `tmate wait --children`: re-evaluates the children on every daemon pane/dispatch event (the
+/// existing L1 subscription stream, so a child without a task that exits wakes the wait too; no
+/// polling). `any` returns every child that is done or blocked.
+async fn wait_for_children(
+    client: &tmate_client::TmateClient,
+    parent: &str,
+    all: bool,
+    timeout: Option<u32>,
+) -> anyhow::Result<(bool, Vec<ChildWaitRow>)> {
+    use tmate_client::SubscriptionMessage;
+    let secs = timeout.unwrap_or(60).clamp(1, 600);
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(u64::from(secs));
+    let snapshot = || async {
+        let panes = client.list_panes().await?;
+        let dispatches = client
+            .get_dispatches(child_launch_dispatch_ids(parent, &panes))
+            .await?;
+        anyhow::Ok(child_wait_rows(parent, &panes, &dispatches))
+    };
+    // Subscribe BEFORE the first snapshot so no change in between is missed.
+    let status = client.status().await?;
+    let mut sub = client
+        .subscribe(
+            status.current_revision,
+            Some(status.instance_id.clone()),
+            Vec::new(),
+        )
+        .await?;
+    let mut rows = snapshot().await?;
+    loop {
+        if let Some(ready) = children_wait_ready(all, &rows) {
+            return Ok((false, ready));
+        }
+        let ids: Vec<&str> = rows
+            .iter()
+            .flat_map(|r| std::iter::once(r.pane_id.as_str()).chain(r.dispatch_id.as_deref()))
+            .collect();
+        // A child's launch dispatch may be created after this snapshot.
+        let awaiting_launch = rows.iter().any(|r| r.dispatch_id.is_none() && !r.done);
+        loop {
+            let msg = tokio::select! {
+                m = sub.next() => m,
+                _ = tokio::time::sleep_until(deadline) => return Ok((true, snapshot().await?)),
+            };
+            match msg {
+                Some(SubscriptionMessage::Event(ev))
+                    if ids.contains(&ev.entity_id.as_str())
+                        || ev.event_type.starts_with("pane.created")
+                        || (awaiting_launch && ev.event_type.starts_with("dispatch.")) =>
+                {
+                    break;
+                }
+                Some(SubscriptionMessage::Resync { .. }) => break,
+                Some(SubscriptionMessage::ProtocolMismatch { message, .. })
+                | Some(SubscriptionMessage::Error { message, .. }) => {
+                    anyhow::bail!("event stream failed: {message}")
+                }
+                None => anyhow::bail!("event stream closed"),
+                Some(_) => {}
+            }
+        }
+        rows = snapshot().await?;
+    }
+}
+
 /// Resolve either a hierarchical address (`server_id/wX/tY[/pZ]`) or a raw `PaneId`
 /// to the concrete `PaneId` for terminal read/write/stop operations.
 async fn resolve_target_pane(
@@ -2375,6 +2737,152 @@ async fn run_evolve_sandbox_trial(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn child_wait_rows_report_task_state_per_child() {
+        use tmate_domain::{Dispatch, DispatchStatus, PaneRecord, PaneSpawn, PaneStatus};
+        let child = |id: &str, parent: &str, status: PaneStatus, launch: Option<&str>| PaneRecord {
+            id: id.into(),
+            status,
+            spawn: Some(Box::new(PaneSpawn {
+                parent_pane_id: parent.into(),
+                launch_dispatch_id: launch.map(str::to_string),
+                task_title: format!("task {id}"),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        let panes = vec![
+            child("pane-a", "pane-p", PaneStatus::Running, Some("dsp-a")),
+            child("pane-b", "pane-p", PaneStatus::Completed, Some("dsp-b")),
+            child("pane-c", "pane-other", PaneStatus::Running, None),
+            PaneRecord {
+                id: "pane-p".into(),
+                ..Default::default()
+            },
+        ];
+        let dispatches = vec![
+            Dispatch {
+                id: "dsp-a".into(),
+                status: DispatchStatus::Running,
+                blocked_reason: Some("waiting_credential".into()),
+                ..Default::default()
+            },
+            Dispatch {
+                id: "dsp-b".into(),
+                status: DispatchStatus::Running,
+                blocked_reason: Some("needs_approval".into()),
+                ..Default::default()
+            },
+        ];
+        let rows = child_wait_rows("pane-p", &panes, &dispatches);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].status, "running");
+        assert!(!rows[0].done);
+        assert_eq!(rows[0].blocked.as_deref(), Some("waiting_credential"));
+        assert_eq!(
+            rows[1].status, "exited",
+            "exited child with unfinished task"
+        );
+        assert!(rows[1].done);
+        assert_eq!(rows[1].blocked, None);
+    }
+
+    fn wait_row(pane: &str, done: bool, dispatch: Option<&str>) -> ChildWaitRow {
+        ChildWaitRow {
+            pane_id: pane.into(),
+            dispatch_id: dispatch.map(Into::into),
+            done,
+            task_finished: done && dispatch.is_some(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn children_wait_matches_mcp_semantics() {
+        // `all`: a live child without a task keeps the wait open until it exits.
+        let idle = wait_row("pane-a", false, None);
+        let finished = wait_row("pane-b", true, Some("dsp-b"));
+        let initial = vec![idle.clone(), finished.clone()];
+        assert!(children_wait_ready(true, &initial).is_none());
+        let exited = vec![wait_row("pane-a", true, None), finished.clone()];
+        assert_eq!(children_wait_ready(true, &exited).unwrap().len(), 2);
+        // `any`: a child already finished when the call starts is returned at once, not
+        // swallowed as a baseline (like MCP's first call).
+        let ready = children_wait_ready(false, &initial).unwrap();
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].pane_id, "pane-b");
+        assert!(children_wait_ready(false, std::slice::from_ref(&idle)).is_none());
+        let blocked = vec![ChildWaitRow {
+            blocked: Some("needs_approval: bash".into()),
+            ..idle.clone()
+        }];
+        assert_eq!(children_wait_ready(false, &blocked).unwrap().len(), 1);
+        assert_eq!(children_wait_ready(false, &exited).unwrap().len(), 2);
+        assert!(children_wait_ready(true, &[]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn child_wait_text_prints_each_result_excerpt() {
+        let rows = vec![
+            ChildWaitRow {
+                status: "done".into(),
+                task_title: "build".into(),
+                output_excerpt: "RESULT line 1\nline 2".into(),
+                ..wait_row("pane-a", true, Some("dsp-a"))
+            },
+            wait_row("pane-b", false, None),
+        ];
+        let text = format_child_wait_text(false, &rows);
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(lines[0].starts_with("pane-a") && lines[0].ends_with("build"));
+        assert_eq!(lines[1], "    RESULT line 1");
+        assert_eq!(lines[2], "    line 2");
+        assert!(lines[3].starts_with("pane-b"));
+        assert_eq!(lines.len(), 4);
+        assert!(format_child_wait_text(true, &[]).starts_with("(timed out)"));
+    }
+
+    #[test]
+    fn child_wait_looks_up_launch_dispatches_by_id() {
+        use tmate_domain::{PaneRecord, PaneSpawn};
+        let child = |id: &str, parent: &str, launch: Option<&str>| PaneRecord {
+            id: id.into(),
+            spawn: Some(Box::new(PaneSpawn {
+                parent_pane_id: parent.into(),
+                launch_dispatch_id: launch.map(str::to_string),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        let panes = vec![
+            child("pane-a", "pane-p", Some("dsp-a")),
+            child("pane-b", "pane-p", None),
+            child("pane-c", "pane-other", Some("dsp-c")),
+        ];
+        assert_eq!(child_launch_dispatch_ids("pane-p", &panes), vec!["dsp-a"]);
+    }
+
+    #[test]
+    fn close_when_done_only_closes_children_whose_launch_task_finished() {
+        let rows = vec![
+            ChildWaitRow {
+                close_when_done: true,
+                ..wait_row("pane-a", true, Some("dsp-a"))
+            },
+            // Exited without a task: nothing to close.
+            ChildWaitRow {
+                close_when_done: true,
+                ..wait_row("pane-b", true, None)
+            },
+            ChildWaitRow {
+                close_when_done: true,
+                ..wait_row("pane-c", false, Some("dsp-c"))
+            },
+            wait_row("pane-d", true, Some("dsp-d")),
+        ];
+        assert_eq!(children_to_close_after_delivery(&rows), vec!["pane-a"]);
+    }
 
     #[test]
     fn panes_command_parses_and_legacy_sessions_alias_is_removed() {

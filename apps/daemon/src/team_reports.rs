@@ -132,6 +132,9 @@ enum EventOutcome {
 pub(crate) struct TeamReportLease {
     engine: std::sync::Weak<TmatedEngine>,
     reports: Vec<TeamReportDelivery>,
+    /// `await_children` effects (seen dedup, `close_when_done`) of the results this response
+    /// carries: applied only on confirmation, never when the response is lost.
+    children: Vec<crate::delegation::ChildrenDelivery>,
     settled: bool,
 }
 
@@ -139,6 +142,7 @@ impl std::fmt::Debug for TeamReportLease {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TeamReportLease")
             .field("reports", &self.reports.len())
+            .field("children", &self.children.len())
             .field("settled", &self.settled)
             .finish()
     }
@@ -149,10 +153,24 @@ impl TeamReportLease {
         &self.reports
     }
 
+    /// A lease carrying no reports, only `await_children` effects to apply on confirmation.
+    pub(crate) fn children_delivered(
+        engine: std::sync::Weak<TmatedEngine>,
+        delivery: crate::delegation::ChildrenDelivery,
+    ) -> Self {
+        Self {
+            engine,
+            reports: Vec::new(),
+            children: vec![delivery],
+            settled: false,
+        }
+    }
+
     /// Merge another hand-off of the same response into this lease (one confirmation).
     pub(crate) fn absorb(&mut self, mut other: TeamReportLease) {
         other.settled = true;
         self.reports.append(&mut other.reports);
+        self.children.append(&mut other.children);
     }
 
     /// Durably record the reserved reports as delivered (one transaction each: a failed
@@ -170,6 +188,9 @@ impl TeamReportLease {
             }
         }
         engine.release_team_reports(&self.reports);
+        for delivery in std::mem::take(&mut self.children) {
+            engine.on_children_delivered(delivery);
+        }
         stored
     }
 }
@@ -985,6 +1006,7 @@ impl TmatedEngine {
         Some(TeamReportLease {
             engine,
             reports,
+            children: Vec::new(),
             settled: false,
         })
     }

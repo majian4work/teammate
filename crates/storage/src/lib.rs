@@ -2,7 +2,7 @@
 //! causal event log replication, and online-upgrade WAL checkpoint + snapshot backup.
 
 use chrono::Utc;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use thiserror::Error;
@@ -2462,6 +2462,13 @@ impl Store {
 
     pub fn upsert_team_message(&self, msg: &tmate_domain::TeamMessage) -> Result<(), StorageError> {
         let conn = self.conn.lock().expect("store mutex poisoned");
+        Self::upsert_team_message_locked(&conn, msg)
+    }
+
+    fn upsert_team_message_locked(
+        conn: &Connection,
+        msg: &tmate_domain::TeamMessage,
+    ) -> Result<(), StorageError> {
         let json = serde_json::to_string(msg)?;
         conn.execute(
             "INSERT OR REPLACE INTO team_messages (id, team_id, created_at, payload_json)
@@ -2469,6 +2476,34 @@ impl Store {
             params![msg.id, msg.team_id, msg.created_at_ms, json],
         )?;
         Ok(())
+    }
+
+    fn get_team_message_locked(
+        conn: &Connection,
+        message_id: &str,
+    ) -> Result<Option<tmate_domain::TeamMessage>, StorageError> {
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT payload_json FROM team_messages WHERE id = ?1",
+                params![message_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        raw.map(|j| serde_json::from_str(&j).map_err(StorageError::from))
+            .transpose()
+    }
+
+    /// Team Chat message that embeds `dispatch` (its `TeamMessage.dispatches` projection).
+    fn dispatch_projection_message_id(dispatch: &tmate_domain::Dispatch) -> Option<&str> {
+        match &dispatch.origin {
+            tmate_domain::DispatchOrigin::TeamMessage { message_id, .. }
+                if !message_id.is_empty() =>
+            {
+                Some(message_id.as_str())
+            }
+            _ if !dispatch.message_id.is_empty() => Some(dispatch.message_id.as_str()),
+            _ => None,
+        }
     }
 
     /// Merge a Team report delivery into the durable inbox (`meta` rows prefixed
@@ -2760,15 +2795,7 @@ impl Store {
         message_id: &str,
     ) -> Result<Option<tmate_domain::TeamMessage>, StorageError> {
         let conn = self.conn.lock().expect("store mutex poisoned");
-        let raw: Option<String> = conn
-            .query_row(
-                "SELECT payload_json FROM team_messages WHERE id = ?1",
-                params![message_id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        raw.map(|j| serde_json::from_str(&j).map_err(StorageError::from))
-            .transpose()
+        Self::get_team_message_locked(&conn, message_id)
     }
 
     pub fn list_team_messages(
@@ -2814,6 +2841,52 @@ impl Store {
         dispatch: &tmate_domain::Dispatch,
         full_payload: Option<&str>,
     ) -> Result<(), StorageError> {
+        // Main row and its Team Chat projection change in one IMMEDIATE transaction, so no
+        // other writer (this process or another handle on the same DB) can interleave.
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        Self::write_dispatch_locked(&tx, dispatch, full_payload)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Read-modify-write an unfinished dispatch in one IMMEDIATE transaction: the current
+    /// record is re-read, `update` merges into it (returning `false` to skip), and the main row
+    /// plus its Team Chat projection are written together. A dispatch that is missing or
+    /// already terminal is never touched, so a stale writer can never roll a result back.
+    /// Returns the written record.
+    pub fn update_unfinished_dispatch(
+        &self,
+        dispatch_id: &str,
+        update: impl FnOnce(&mut tmate_domain::Dispatch) -> bool,
+    ) -> Result<Option<tmate_domain::Dispatch>, StorageError> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let raw: Option<String> = tx
+            .query_row(
+                "SELECT payload_json FROM dispatches
+                 WHERE id = ?1 AND status NOT IN ('done', 'failed', 'cancelled')",
+                params![dispatch_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(raw) = raw else {
+            return Ok(None);
+        };
+        let mut d: tmate_domain::Dispatch = serde_json::from_str(&raw)?;
+        if d.status.is_terminal() || !update(&mut d) {
+            return Ok(None);
+        }
+        Self::write_dispatch_locked(&tx, &d, None)?;
+        tx.commit()?;
+        Ok(Some(d))
+    }
+
+    fn write_dispatch_locked(
+        tx: &rusqlite::Transaction<'_>,
+        dispatch: &tmate_domain::Dispatch,
+        full_payload: Option<&str>,
+    ) -> Result<(), StorageError> {
         let sanitized = dispatch.wire_sanitized();
         let json = serde_json::to_string(&sanitized)?;
         let (origin_kind, origin_pane_id) = match &sanitized.origin {
@@ -2829,9 +2902,8 @@ impl Store {
             .to_string();
         let now_ms = chrono::Utc::now().timestamp_millis();
         {
-            let conn = self.conn.lock().expect("store mutex poisoned");
             if let Some(full) = full_payload {
-                conn.execute(
+                tx.execute(
                     "INSERT INTO dispatches (
                         id, origin_kind, origin_pane_id, resolved_pane_id, resolved_server_id,
                         status, payload_full, started_at_ms, updated_at_ms, payload_json
@@ -2860,7 +2932,7 @@ impl Store {
                     ],
                 )?;
             } else {
-                conn.execute(
+                tx.execute(
                     "INSERT INTO dispatches (
                         id, origin_kind, origin_pane_id, resolved_pane_id, resolved_server_id,
                         status, payload_full, started_at_ms, updated_at_ms, payload_json
@@ -2889,31 +2961,78 @@ impl Store {
             }
         }
         // Keep embedded `TeamMessage.dispatches` synchronized for Team Chat rendering.
-        let msg_id = match &sanitized.origin {
-            tmate_domain::DispatchOrigin::TeamMessage { message_id, .. }
-                if !message_id.is_empty() =>
-            {
-                Some(message_id.as_str())
-            }
-            _ if !sanitized.message_id.is_empty() => Some(sanitized.message_id.as_str()),
-            _ => None,
-        };
-        if let Some(mid) = msg_id
-            && let Some(mut msg) = self.get_team_message(mid)?
+        if let Some(mid) = Self::dispatch_projection_message_id(&sanitized)
+            && let Some(mut msg) = Self::get_team_message_locked(tx, mid)?
+            && let Some(existing) = msg.dispatches.iter_mut().find(|e| e.id == sanitized.id)
         {
-            let mut replaced = false;
-            for existing in &mut msg.dispatches {
-                if existing.id == sanitized.id {
-                    *existing = sanitized.clone();
-                    replaced = true;
-                    break;
-                }
-            }
-            if replaced {
-                self.upsert_team_message(&msg)?;
-            }
+            *existing = sanitized.clone();
+            Self::upsert_team_message_locked(tx, &msg)?;
         }
         Ok(())
+    }
+
+    /// Set only `blocked_reason` on a dispatch that is still unfinished and still targets
+    /// `pane_id`, atomically (read and conditional write under the store lock, and the write
+    /// itself guarded by the `status` column). Never touches any other field, so a concurrent
+    /// terminal write (status, `output_excerpt`, …) is never overwritten. Returns the updated
+    /// record, or `None` when nothing changed.
+    pub fn set_dispatch_blocked_reason(
+        &self,
+        dispatch_id: &str,
+        pane_id: &str,
+        reason: Option<&str>,
+    ) -> Result<Option<tmate_domain::Dispatch>, StorageError> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        // One IMMEDIATE transaction for the main row and the Team Chat projection: a late
+        // blocked write can never land a stale snapshot over a concurrent terminal result.
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let raw: Option<String> = tx
+            .query_row(
+                "SELECT payload_json FROM dispatches
+                 WHERE id = ?1 AND status NOT IN ('done', 'failed', 'cancelled')",
+                params![dispatch_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(raw) = raw else {
+            return Ok(None);
+        };
+        let mut d: tmate_domain::Dispatch = serde_json::from_str(&raw)?;
+        if d.status.is_terminal()
+            || d.resolved_pane_id != pane_id
+            || d.blocked_reason.as_deref() == reason
+        {
+            return Ok(None);
+        }
+        d.blocked_reason = reason.map(str::to_string);
+        let changed = tx.execute(
+            "UPDATE dispatches SET payload_json = ?2, updated_at_ms = ?3
+             WHERE id = ?1 AND status NOT IN ('done', 'failed', 'cancelled')",
+            params![
+                dispatch_id,
+                serde_json::to_string(&d)?,
+                chrono::Utc::now().timestamp_millis()
+            ],
+        )?;
+        if changed == 0 {
+            return Ok(None);
+        }
+        if let Some(mid) = Self::dispatch_projection_message_id(&d)
+            && let Some(mut msg) = Self::get_team_message_locked(&tx, mid)?
+        {
+            #[cfg(test)]
+            tests::run_before_projection_write(&msg.id);
+            if let Some(existing) = msg
+                .dispatches
+                .iter_mut()
+                .find(|e| e.id == d.id && !e.status.is_terminal())
+            {
+                existing.blocked_reason = d.blocked_reason.clone();
+                Self::upsert_team_message_locked(&tx, &msg)?;
+            }
+        }
+        tx.commit()?;
+        Ok(Some(d))
     }
 
     pub fn get_dispatch(
@@ -3495,6 +3614,135 @@ mod tests {
         assert_eq!(
             store.get_team("team-x").unwrap().unwrap().members[0].server_id,
             "dvt02"
+        );
+    }
+
+    type ProjectionHook = (String, Box<dyn FnOnce() + Send>);
+    static BEFORE_PROJECTION_WRITE: Mutex<Option<ProjectionHook>> = Mutex::new(None);
+
+    pub(super) fn run_before_projection_write(message_id: &str) {
+        let hook = {
+            let mut slot = BEFORE_PROJECTION_WRITE.lock().unwrap();
+            if slot.as_ref().is_some_and(|(m, _)| m == message_id) {
+                slot.take()
+            } else {
+                None
+            }
+        };
+        if let Some((_, f)) = hook {
+            f();
+        }
+    }
+
+    #[test]
+    fn late_blocked_write_never_overwrites_a_terminal_team_chat_projection() {
+        use tmate_domain::{Dispatch, DispatchOrigin, DispatchStatus, TeamMessage};
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("tmated.db");
+        let a = Store::open(&path).unwrap();
+        // A second, independent SQLite connection (like another writer on the same DB).
+        let b = Store::open(&path).unwrap();
+        let running = Dispatch {
+            id: "dsp-proj".into(),
+            resolved_pane_id: "pane-c".into(),
+            status: DispatchStatus::Running,
+            origin: DispatchOrigin::TeamMessage {
+                team_id: "team-1".into(),
+                message_id: "tmsg-proj".into(),
+            },
+            ..Default::default()
+        };
+        a.upsert_team_message(&TeamMessage {
+            id: "tmsg-proj".into(),
+            team_id: "team-1".into(),
+            dispatches: vec![running.clone()],
+            created_at_ms: 1,
+            ..Default::default()
+        })
+        .unwrap();
+        a.upsert_dispatch(&running, Some("task")).unwrap();
+
+        // The terminal result is written from the other connection right while the blocked
+        // update holds the projection it read.
+        let done = Dispatch {
+            status: DispatchStatus::Done,
+            output_excerpt: "RESULT".into(),
+            ..running
+        };
+        let writer: Arc<Mutex<Option<std::thread::JoinHandle<()>>>> = Arc::default();
+        let slot = Arc::clone(&writer);
+        *BEFORE_PROJECTION_WRITE.lock().unwrap() = Some((
+            "tmsg-proj".into(),
+            Box::new(move || {
+                let h = std::thread::spawn(move || b.upsert_dispatch(&done, None).unwrap());
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                *slot.lock().unwrap() = Some(h);
+            }),
+        ));
+        let _ = a
+            .set_dispatch_blocked_reason("dsp-proj", "pane-c", Some("needs_approval"))
+            .unwrap();
+        writer
+            .lock()
+            .unwrap()
+            .take()
+            .expect("hook ran")
+            .join()
+            .unwrap();
+
+        let main = a.get_dispatch("dsp-proj").unwrap().unwrap();
+        assert_eq!(main.status, DispatchStatus::Done);
+        assert_eq!(main.output_excerpt, "RESULT");
+        let msg = a.get_team_message("tmsg-proj").unwrap().unwrap();
+        assert_eq!(msg.dispatches[0].status, DispatchStatus::Done);
+        assert_eq!(msg.dispatches[0].output_excerpt, "RESULT");
+    }
+
+    #[test]
+    fn blocked_reason_update_never_overwrites_a_terminal_dispatch() {
+        use tmate_domain::{Dispatch, DispatchStatus};
+        let store = Store::open_in_memory().unwrap();
+        let running = Dispatch {
+            id: "dsp-1".into(),
+            resolved_pane_id: "pane-c".into(),
+            status: DispatchStatus::Running,
+            ..Default::default()
+        };
+        store.upsert_dispatch(&running, Some("task")).unwrap();
+        let got = store
+            .set_dispatch_blocked_reason("dsp-1", "pane-c", Some("needs_approval"))
+            .unwrap()
+            .expect("unfinished dispatch is updated");
+        assert_eq!(got.blocked_reason.as_deref(), Some("needs_approval"));
+        assert!(
+            store
+                .set_dispatch_blocked_reason("dsp-1", "pane-other", None)
+                .unwrap()
+                .is_none(),
+            "a dispatch retargeted elsewhere is left alone"
+        );
+
+        // The task finishes; a late blocked update (read before the terminal write) arrives.
+        let done = Dispatch {
+            status: DispatchStatus::Done,
+            output_excerpt: "RESULT".into(),
+            blocked_reason: None,
+            ..running
+        };
+        store.upsert_dispatch(&done, None).unwrap();
+        assert!(
+            store
+                .set_dispatch_blocked_reason("dsp-1", "pane-c", Some("waiting_credential"))
+                .unwrap()
+                .is_none()
+        );
+        let after = store.get_dispatch("dsp-1").unwrap().unwrap();
+        assert_eq!(after.status, DispatchStatus::Done);
+        assert_eq!(after.output_excerpt, "RESULT");
+        assert_eq!(after.blocked_reason, None);
+        assert_eq!(
+            store.get_dispatch_full_payload("dsp-1").unwrap().as_deref(),
+            Some("task")
         );
     }
 

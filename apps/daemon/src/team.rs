@@ -621,6 +621,7 @@ impl TmatedEngine {
                 exit_code: None,
                 no_completion_signal: false,
                 extra: Default::default(),
+                blocked_reason: None,
             };
             to_enqueue.push((dispatch.clone(), prompt_to_send.clone()));
             dispatches.push(dispatch);

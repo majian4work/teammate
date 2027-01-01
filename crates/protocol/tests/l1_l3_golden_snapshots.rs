@@ -5,10 +5,11 @@ use std::path::PathBuf;
 
 use serde::{Serialize, de::DeserializeOwned};
 use tmate_domain::{
-    Dispatch, DispatchMode, DispatchOrigin, DispatchStatus, MentionTarget, RuntimeKind,
-    TeamMessage, TeamMessageAuthor, TeamPostIntent, TeamReportDelivery, WorkspaceRecord,
+    Dispatch, DispatchMode, DispatchOrigin, DispatchStatus, MentionTarget, PaneRecord, PaneSpawn,
+    PaneStatus, RuntimeKind, TeamMessage, TeamMessageAuthor, TeamPostIntent, TeamReportDelivery,
+    WorkspaceRecord,
 };
-use tmate_protocol::{ClientRequest, MeshFrame};
+use tmate_protocol::{ClientRequest, MeshFrame, PaneSpawnRequest};
 
 fn snapshots_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -145,6 +146,7 @@ fn l1_and_l3_dispatch_golden_snapshots_match() {
         &ClientRequest::ListDispatches {
             origin_pane_id: Some("pane-caller".into()),
             status: Some(DispatchStatus::Running),
+            dispatch_ids: Vec::new(),
         },
     );
 
@@ -190,6 +192,7 @@ fn l1_and_l3_dispatch_golden_snapshots_match() {
                 exit_code: None,
                 no_completion_signal: false,
                 extra: Default::default(),
+                blocked_reason: None,
             }),
         },
     );
@@ -238,8 +241,9 @@ fn l1_and_l3_dispatch_minimal_defaults_deserialize() {
         list_req,
         ClientRequest::ListDispatches {
             origin_pane_id: None,
-            status: None
-        }
+            status: None,
+            dispatch_ids,
+        } if dispatch_ids.is_empty()
     ));
 
     let cancel_req: ClientRequest =
@@ -277,6 +281,7 @@ fn l1_and_l3_workspace_container_golden_snapshots_and_n_minus_1_compat() {
             cols: None,
             rows: None,
             new_workspace: true,
+            spawn: None,
         },
     );
 
@@ -488,4 +493,107 @@ fn l3_ssh_agent_relay_golden_snapshots_match() {
             .unwrap_or_else(|e| panic!("minimal {ty} must deserialize: {e}"));
         assert!(format!("{frame:?}").contains("conn_id: \"\""));
     }
+}
+
+#[test]
+fn l1_and_l3_delegation_golden_snapshots_and_n_minus_1_compat() {
+    assert_golden(
+        "l1_create_pane_spawn",
+        &ClientRequest::CreatePane {
+            server_id: "local".into(),
+            working_dir: "~/repo".into(),
+            workspace_name: None,
+            title: None,
+            runtime: RuntimeKind::CopilotCli,
+            use_devcontainer: false,
+            aliases: Vec::new(),
+            venv: None,
+            extra_args: Vec::new(),
+            workspace_id: Some("ws-alpha".into()),
+            tab_num: None,
+            cols: None,
+            rows: None,
+            new_workspace: false,
+            spawn: Some(PaneSpawnRequest {
+                parent_pane_id: "pane-parent".into(),
+                task: "Fix the flaky test\nDetails follow".into(),
+                close_when_done: true,
+            }),
+        },
+    );
+    assert_golden(
+        "l3_pane_record_spawn",
+        &PaneRecord {
+            id: "pane-child".into(),
+            server_id: "node-owner".into(),
+            workspace_id: "ws-alpha".into(),
+            workspace_num: 1,
+            tab_num: 2,
+            pane_num: 1,
+            title: "Fix the flaky test".into(),
+            runtime: RuntimeKind::CopilotCli,
+            status: PaneStatus::Running,
+            created_at: chrono::DateTime::<chrono::Utc>::UNIX_EPOCH,
+            updated_at: chrono::DateTime::<chrono::Utc>::UNIX_EPOCH,
+            spawn: Some(Box::new(PaneSpawn {
+                parent_pane_id: "pane-parent".into(),
+                parent_node_id: "node-parent".into(),
+                launch_dispatch_id: Some("dsp-launch".into()),
+                task_title: "Fix the flaky test".into(),
+                close_when_done: true,
+                depth: 1,
+                extra: Default::default(),
+            })),
+            ..Default::default()
+        },
+    );
+    assert_golden(
+        "l3_mesh_dispatch_updated_blocked",
+        &MeshFrame::DispatchUpdated {
+            dispatch: Box::new(Dispatch {
+                id: "dsp-launch".into(),
+                origin: DispatchOrigin::Mcp {
+                    caller_pane_id: "pane-parent".into(),
+                },
+                mode: DispatchMode::Pty,
+                resolved_pane_id: "pane-child".into(),
+                resolved_server_id: "node-owner".into(),
+                status: DispatchStatus::Running,
+                started_at_ms: 1_700_000_000_000,
+                blocked_reason: Some("needs_approval: bash".into()),
+                ..Default::default()
+            }),
+        },
+    );
+
+    // N-1 records without the new fields default cleanly.
+    let legacy_pane: PaneRecord =
+        serde_json::from_str(r#"{"id":"pane-1","server_id":"local"}"#).expect("legacy PaneRecord");
+    assert!(legacy_pane.spawn.is_none());
+    assert!(
+        !serde_json::to_string(&legacy_pane)
+            .unwrap()
+            .contains("spawn"),
+        "absent spawn is not emitted for N-1 peers"
+    );
+    let legacy_dispatch: Dispatch =
+        serde_json::from_str(r#"{"id":"dsp-1","status":"running"}"#).expect("legacy Dispatch");
+    assert_eq!(legacy_dispatch.blocked_reason, None);
+    assert!(
+        !serde_json::to_string(&legacy_dispatch)
+            .unwrap()
+            .contains("blocked_reason")
+    );
+
+    // Unknown future fields inside `spawn` survive an N-1 relay.
+    let future: PaneRecord = serde_json::from_str(
+        r#"{"id":"pane-c","server_id":"node-1","spawn":{"parent_pane_id":"pane-p","parent_node_id":"node-p","task_title":"t","depth":2,"future_spawn_field":"keep-me"},"future_pane_field":1}"#,
+    )
+    .expect("PaneRecord with future spawn field");
+    let spawn = future.spawn.as_deref().expect("spawn parsed");
+    assert_eq!(spawn.depth, 2);
+    assert!(!spawn.close_when_done);
+    let reserialized = serde_json::to_string(&future).unwrap();
+    assert!(reserialized.contains("\"future_spawn_field\":\"keep-me\""));
+    assert!(reserialized.contains("\"future_pane_field\":1"));
 }

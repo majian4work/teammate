@@ -706,6 +706,7 @@ impl TmatedEngine {
                 Ok((reply, applied)) => {
                     if applied > 0 {
                         self.reconcile_team_report_events();
+                        self.spawn_delegation_reconcile(Vec::new());
                         let peer_id = authenticated_peer_node_id.unwrap_or("mesh");
                         self.emit_event(
                             "mesh.synced",
@@ -749,6 +750,9 @@ impl TmatedEngine {
         // causal log (authoritative peer snapshots), so retry them on every sync cycle.
         if report.events_pulled > 0 || self.has_deferred_team_reports() {
             self.reconcile_team_report_events();
+        }
+        if report.events_pulled > 0 {
+            self.spawn_delegation_reconcile(Vec::new());
         }
         if report.events_pulled > 0
             || report.events_pushed > 0
@@ -980,6 +984,10 @@ impl TmatedEngine {
                 }
             }
         }
+        let peer_node = peer_node_id
+            .map(str::to_string)
+            .unwrap_or_else(|| self.resolve_owner_node_id(peer_server_id));
+        self.spawn_delegation_reconcile(vec![peer_node]);
         (upserted, deleted)
     }
 
@@ -1182,7 +1190,11 @@ impl TmatedEngine {
 
     pub fn drain_agent_contexts(&self, pane_id: &str) -> Vec<String> {
         self.agent_control
-            .drain_context(pane_id)
+            .drain_context_with_sources(pane_id)
+            .map(|(text, sources)| {
+                self.on_context_delivered(&sources);
+                text
+            })
             .into_iter()
             .collect()
     }

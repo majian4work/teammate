@@ -10,6 +10,7 @@ pub mod agent_control;
 mod agent_osc;
 mod artifacts;
 pub mod boot_guard;
+pub(crate) mod delegation;
 pub(crate) mod dispatch;
 pub(crate) mod file_watcher;
 mod handlers;
@@ -472,6 +473,8 @@ pub struct TmatedEngine {
     live_approvals: Mutex<std::collections::HashSet<String>>,
     /// Per-pane FIFO Team Chat dispatch runtime.
     pub(crate) dispatch_runtime: Arc<Mutex<dispatch::DispatchRuntime>>,
+    /// Delegation tree runtime (child-limit reservations, `await_children` dedup, wakeups).
+    pub(crate) delegation: delegation::DelegationRuntime,
     /// Layer 1/2 Agent Control runtime (pending `additionalContext` queue & turn completion bus).
     pub(crate) agent_control: agent_control::AgentControlRuntime,
     /// Active L2 Agent Bridge tasks keyed by `runner_id` (MCP HTTP forwarding + hook queue drain).
@@ -614,6 +617,7 @@ impl TmatedEngine {
             pending_approval_waiters: Arc::new(Mutex::new(BTreeMap::new())),
             live_approvals: Mutex::new(std::collections::HashSet::new()),
             dispatch_runtime: Arc::new(Mutex::new(dispatch::DispatchRuntime::default())),
+            delegation: delegation::DelegationRuntime::default(),
             agent_control: agent_control::AgentControlRuntime::default(),
             runner_agent_bridges: Arc::new(Mutex::new(std::collections::HashMap::new())),
             runner_control_caps: Arc::new(Mutex::new(std::collections::HashMap::new())),
@@ -653,6 +657,7 @@ impl TmatedEngine {
             tracing::info!(corrected, "replayed journaled approval events");
         }
         engine.recover_owned_approvals();
+        engine.spawn_delegation_reconcile(Vec::new());
         if let Ok(initial_servers) = engine.store.list_servers()
             && initial_servers.iter().any(|s| {
                 !engine.is_local_server_id(&s.id)
@@ -3005,8 +3010,9 @@ impl TmatedEngine {
                     cols,
                     rows,
                     new_workspace,
+                    spawn,
                 } => {
-                    self.handle_create_pane(
+                    let args = crate::delegation::CreatePaneArgs {
                         server_id,
                         working_dir,
                         workspace_name,
@@ -3021,9 +3027,14 @@ impl TmatedEngine {
                         cols,
                         rows,
                         new_workspace,
-                        is_forwarded,
-                    )
-                    .await
+                    };
+                    match spawn {
+                        Some(spawn) => {
+                            self.handle_delegated_create_pane(args, spawn, forwarded_peer_node_id)
+                                .await
+                        }
+                        None => self.handle_create_pane_args(args, is_forwarded).await,
+                    }
                 }
                 ClientRequest::StopPane { pane_id } => {
                     self.handle_stop_pane(pane_id, is_forwarded).await
@@ -3344,7 +3355,8 @@ impl TmatedEngine {
                 ClientRequest::ListDispatches {
                     origin_pane_id,
                     status,
-                } => self.handle_list_dispatches(origin_pane_id, status),
+                    dispatch_ids,
+                } => self.handle_list_dispatches(origin_pane_id, status, dispatch_ids),
                 ClientRequest::CancelDispatch {
                     dispatch_id,
                     interrupt_and_send,

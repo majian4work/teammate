@@ -228,6 +228,9 @@ impl TmatedEngine {
                         .append_local_causal_event(&self.node_id, "pane", &sess.id, &payload);
             }
         }
+        if is_owner {
+            self.on_local_pane_persisted(prev.as_ref(), sess);
+        }
         Ok(())
     }
 
@@ -515,6 +518,7 @@ impl TmatedEngine {
             new_workspace,
             is_forwarded,
             None,
+            None,
         )
         .await
     }
@@ -538,6 +542,7 @@ impl TmatedEngine {
         new_workspace: bool,
         is_forwarded: bool,
         split_placement: Option<crate::handlers::layout::SplitPlacement>,
+        spawn: Option<crate::delegation::SpawnPlan>,
     ) -> ClientResponse {
         let req_ws_id = workspace_id
             .as_deref()
@@ -595,6 +600,7 @@ impl TmatedEngine {
                         cols,
                         rows,
                         new_workspace,
+                        spawn: spawn.as_ref().map(|plan| plan.request.clone()),
                     },
                 )
                 .await;
@@ -805,6 +811,7 @@ impl TmatedEngine {
             active_tool: None,
             unread_completed: false,
             agent_turn_active: false,
+            spawn: spawn.map(|plan| Box::new(plan.record)),
             extra: Default::default(),
         };
 

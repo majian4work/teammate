@@ -1185,8 +1185,62 @@ pub struct PaneRecord {
     /// N-1 owners never set it, so clients show no working indicator for their panes.
     #[serde(default)]
     pub agent_turn_active: bool,
+    /// Delegation provenance: set by the owner when this pane was spawned by a parent pane
+    /// (`docs/design/todo/DELEGATION_TREE.md` §4.1). Children are found by reverse lookup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spawn: Option<Box<PaneSpawn>>,
     #[serde(flatten, default, skip_serializing_if = "serde_json::Map::is_empty")]
     pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// Maximum delegation depth: a root pane's child has depth 1, its grandchild depth 2, ...
+pub const MAX_DELEGATION_DEPTH: u8 = 3;
+/// Maximum number of live children a single parent pane may have at the same time.
+pub const MAX_LIVE_CHILDREN_PER_PARENT: usize = 8;
+/// Maximum characters kept in [`PaneSpawn::task_title`].
+pub const MAX_DELEGATION_TASK_TITLE_CHARS: usize = 60;
+
+/// Parent → child spawn provenance of a pane. All references are stable IDs.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PaneSpawn {
+    pub parent_pane_id: PaneId,
+    /// Mesh node that owns the parent pane.
+    pub parent_node_id: String,
+    /// Launch task Dispatch (`dsp-*`); `None` when the child was opened without a task.
+    pub launch_dispatch_id: Option<String>,
+    /// Display title, derived from the task's first line (truncated).
+    pub task_title: String,
+    /// Close the child once its launch task is terminal and the parent has received the result.
+    pub close_when_done: bool,
+    /// Depth in the delegation tree (a root pane's child is 1).
+    pub depth: u8,
+    #[serde(flatten, default, skip_serializing_if = "serde_json::Map::is_empty")]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// Derive a delegation task title: the first non-empty line of `task`, truncated to
+/// [`MAX_DELEGATION_TASK_TITLE_CHARS`] characters (with a trailing `…` when cut).
+pub fn delegation_task_title(task: &str) -> String {
+    let line = task
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or_default();
+    let mut chars = line.chars();
+    let head: String = chars
+        .by_ref()
+        .take(MAX_DELEGATION_TASK_TITLE_CHARS)
+        .collect();
+    if chars.next().is_none() {
+        return head;
+    }
+    let mut out: String = head
+        .chars()
+        .take(MAX_DELEGATION_TASK_TITLE_CHARS - 1)
+        .collect();
+    out.push('…');
+    out
 }
 
 /// Match an executable name (e.g. `copilot.exe`, `claude`, `opencode`) against known coding agents.
@@ -1236,8 +1290,10 @@ pub fn detect_agent_from_title(title: &str) -> Option<&'static str> {
 }
 
 impl PaneRecord {
-    /// Returns true when this pane is currently running a coding agent (either launched
-    /// with an agent runtime or detected dynamically via process tree / OSC title).
+    /// Returns true when this pane is currently running a coding agent: launched with an agent
+    /// runtime, or detected from its live process tree / agent hooks (`detected_agent`). The
+    /// pane `title` is never consulted: it can be any user or task text (a delegated child is
+    /// titled after its task), so it says nothing about the process.
     pub fn is_agent_pane(&self) -> bool {
         self.detected_agent
             .as_deref()
@@ -1250,7 +1306,6 @@ impl PaneRecord {
                     | RuntimeKind::CodexCli
                     | RuntimeKind::GeminiCli
             )
-            || detect_agent_from_title(&self.title).is_some()
     }
 
     /// Clear `agent_turn_active` and `active_tool` when they can no longer be true: the pane is
@@ -1391,6 +1446,7 @@ impl Default for PaneRecord {
             unread_completed: false,
             agent_turn_active: false,
             extra: serde_json::Map::new(),
+            spawn: None,
         }
     }
 }
@@ -2163,6 +2219,10 @@ pub struct Dispatch {
     pub error_message: Option<String>,
     pub exit_code: Option<i32>,
     pub no_completion_signal: bool,
+    /// Why the target is stuck (e.g. `needs_approval: <tool>`, `waiting_credential`). Set by the
+    /// owner while the target pane waits for approval/credentials and cleared once it resumes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked_reason: Option<String>,
     #[serde(flatten, default, skip_serializing_if = "serde_json::Map::is_empty")]
     pub extra: serde_json::Map<String, serde_json::Value>,
 }
@@ -2192,6 +2252,7 @@ impl Default for Dispatch {
             error_message: None,
             exit_code: None,
             no_completion_signal: false,
+            blocked_reason: None,
             extra: serde_json::Map::new(),
         }
     }
@@ -2307,6 +2368,40 @@ pub fn team_report_key(message_id: &str, recipient_pane_id: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agent_pane_ignores_title_text() {
+        let shell = PaneRecord {
+            title: "Ask Copilot to fix the Claude tests".into(),
+            runtime: RuntimeKind::LoginShell,
+            ..Default::default()
+        };
+        assert!(!shell.is_agent_pane());
+        assert_eq!(shell.team_kind(), TeamKind::Shell);
+        let detected = PaneRecord {
+            detected_agent: Some("Copilot".into()),
+            ..shell.clone()
+        };
+        assert!(detected.is_agent_pane());
+        let runtime = PaneRecord {
+            runtime: RuntimeKind::ClaudeCode,
+            title: "bash".into(),
+            ..Default::default()
+        };
+        assert!(runtime.is_agent_pane());
+    }
+
+    #[test]
+    fn delegation_task_title_uses_first_line_and_truncates() {
+        assert_eq!(delegation_task_title("\n  Fix tests  \nmore"), "Fix tests");
+        assert_eq!(delegation_task_title("   "), "");
+        let long = "修".repeat(MAX_DELEGATION_TASK_TITLE_CHARS + 5);
+        let title = delegation_task_title(&long);
+        assert_eq!(title.chars().count(), MAX_DELEGATION_TASK_TITLE_CHARS);
+        assert!(title.ends_with('…'));
+        let exact = "a".repeat(MAX_DELEGATION_TASK_TITLE_CHARS);
+        assert_eq!(delegation_task_title(&exact), exact);
+    }
 
     #[test]
     fn agent_turn_active_defaults_false_and_round_trips_with_unknown_fields() {
@@ -3068,6 +3163,7 @@ EMPTY=
         has_extra_map(&RepoMember::default().extra);
         has_extra_map(&TabLayout::default().extra);
         has_extra_map(&TeamMember::default().extra);
+        has_extra_map(&PaneSpawn::default().extra);
         let ev = CausalEvent {
             origin_node_id: String::new(),
             origin_seq: 0,

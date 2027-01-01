@@ -1114,26 +1114,36 @@ impl TmateClient {
         rows: Option<u16>,
         new_workspace: bool,
     ) -> Result<PaneRecord, ClientError> {
+        self.create_pane_request(ClientRequest::CreatePane {
+            server_id,
+            working_dir,
+            workspace_name,
+            title,
+            runtime,
+            use_devcontainer,
+            aliases,
+            venv,
+            extra_args,
+            workspace_id,
+            tab_num,
+            cols,
+            rows,
+            new_workspace,
+            spawn: None,
+        })
+        .await
+    }
+
+    /// Send a fully built `ClientRequest::CreatePane` (e.g. with a delegation `spawn`).
+    pub async fn create_pane_request(
+        &self,
+        request: ClientRequest,
+    ) -> Result<PaneRecord, ClientError> {
+        if !matches!(request, ClientRequest::CreatePane { .. }) {
+            return Err(ClientError::UnexpectedResponse);
+        }
         self.ensure_connected().await?;
-        match self
-            .send(ClientRequest::CreatePane {
-                server_id,
-                working_dir,
-                workspace_name,
-                title,
-                runtime,
-                use_devcontainer,
-                aliases,
-                venv,
-                extra_args,
-                workspace_id,
-                tab_num,
-                cols,
-                rows,
-                new_workspace,
-            })
-            .await?
-        {
+        match self.send(request).await? {
             ClientResponse::Pane(s) => Ok(s),
             _ => Err(ClientError::UnexpectedResponse),
         }
@@ -1988,6 +1998,31 @@ impl TmateClient {
             .send(ClientRequest::ListDispatches {
                 origin_pane_id,
                 status,
+                dispatch_ids: Vec::new(),
+            })
+            .await?
+        {
+            ClientResponse::Dispatches(ds) => Ok(ds),
+            _ => Err(ClientError::UnexpectedResponse),
+        }
+    }
+
+    /// Exactly the given dispatches (missing ids are omitted), without the recent-list cap.
+    /// An N-1 daemon ignores the ids and returns its recent list, so callers must still match
+    /// by id.
+    pub async fn get_dispatches(
+        &self,
+        dispatch_ids: Vec<String>,
+    ) -> Result<Vec<Dispatch>, ClientError> {
+        if dispatch_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.ensure_connected().await?;
+        match self
+            .send(ClientRequest::ListDispatches {
+                origin_pane_id: None,
+                status: None,
+                dispatch_ids,
             })
             .await?
         {

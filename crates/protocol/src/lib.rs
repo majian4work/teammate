@@ -237,6 +237,17 @@ pub struct ClientEnvelope {
     pub request: ClientRequest,
 }
 
+/// Delegation request carried by `ClientRequest::CreatePane` (L1, forwarded over L3).
+/// The owner validates `parent_pane_id` against the authenticated requesting node.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PaneSpawnRequest {
+    pub parent_pane_id: PaneId,
+    /// Launch task; when non-empty a launch Dispatch is created and bound to the child.
+    pub task: String,
+    pub close_when_done: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ClientRequest {
@@ -398,6 +409,10 @@ pub enum ClientRequest {
         /// even if another Workspace on `server_id` currently has the same `root_path`.
         #[serde(default)]
         new_workspace: bool,
+        /// Delegation: open this pane as a child of `spawn.parent_pane_id`
+        /// (`docs/design/todo/DELEGATION_TREE.md` §5). `None` keeps the legacy behavior.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        spawn: Option<PaneSpawnRequest>,
     },
     StopPane {
         pane_id: PaneId,
@@ -674,6 +689,10 @@ pub enum ClientRequest {
         origin_pane_id: Option<PaneId>,
         #[serde(default)]
         status: Option<DispatchStatus>,
+        /// Point lookup: return exactly these dispatches (no recency cap) instead of the most
+        /// recent ones. N-1 daemons ignore it and return the recent list.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        dispatch_ids: Vec<String>,
     },
     CancelDispatch {
         dispatch_id: String,

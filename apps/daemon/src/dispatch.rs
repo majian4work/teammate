@@ -1,7 +1,7 @@
 //! Owner-authoritative Dispatch state machine, per-pane FIFO queue, live pre-send checks,
 //! event-driven `AwaitDispatch`, Mesh mirror replication, and MCP result feedback injection.
 
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -48,6 +48,8 @@ pub(crate) struct QueuedDispatch {
 }
 
 const MAX_DISPATCH_ID_LEN: usize = 64;
+/// Upper bound on ids in one `ListDispatches { dispatch_ids }` point lookup.
+const MAX_LIST_DISPATCH_IDS: usize = 500;
 
 fn is_valid_dispatch_id(id: &str) -> bool {
     !id.is_empty()
@@ -83,6 +85,7 @@ fn merge_owner_dispatch_status(local: &mut Dispatch, incoming: &Dispatch) {
         local.exit_code = sanitized.exit_code;
     }
     local.no_completion_signal = sanitized.no_completion_signal;
+    local.blocked_reason = sanitized.blocked_reason;
 }
 
 /// Minimum age (in ms) before an unacknowledged `Queued` remote dispatch placeholder may be
@@ -171,6 +174,11 @@ impl DispatchRuntime {
         self.updated_tx.subscribe()
     }
 
+    /// The dispatch currently being delivered to / tracked on `pane_id`, if any.
+    pub(crate) fn active_dispatch_for(&self, pane_id: &str) -> Option<String> {
+        self.active.get(pane_id).map(|(id, _)| id.clone())
+    }
+
     pub(crate) fn notify_updated(&self, dispatch_id: &str) {
         let _ = self.updated_tx.send(dispatch_id.to_string());
     }
@@ -208,6 +216,14 @@ pub(crate) struct CreateDispatchParams {
     pub deadline_s: Option<u32>,
     pub parent_dispatch_id: Option<String>,
     pub dispatch_id: Option<String>,
+}
+
+/// `origin_pane_id` column value for `dispatch` (same rule as `Store::upsert_dispatch`).
+fn origin_pane_of(dispatch: &Dispatch) -> &str {
+    match &dispatch.origin {
+        tmate_domain::DispatchOrigin::Mcp { caller_pane_id } => caller_pane_id,
+        _ => "",
+    }
 }
 
 impl TmatedEngine {
@@ -327,6 +343,7 @@ impl TmatedEngine {
                 exit_code: None,
                 no_completion_signal: false,
                 extra: Default::default(),
+                blocked_reason: None,
             };
             let _in_flight_guard = InFlightRemoteCreateGuard::new(
                 Arc::clone(&self.dispatch_runtime),
@@ -415,9 +432,21 @@ impl TmatedEngine {
         // Pre-flight target kind classification.
         let (require_agent, is_shell_target) = self.classify_dispatch_target(&pane, mode, &origin);
 
-        // Live pre-send check before accepting the dispatch if the pane is already dead or
-        // clearly not running an agent when an agent is required.
-        if let Err((code, message)) = self.verify_live_target(&pane, require_agent, mode).await {
+        // A delegation launch task targets a child that may still be starting its agent: only
+        // require a live pane here; `run_owner_dispatch` waits (bounded) for readiness instead.
+        let launch_candidate = crate::delegation::is_launch_dispatch_candidate(&pane, &origin);
+        if launch_candidate {
+            if !pane.status.is_live() {
+                return ClientResponse::Error {
+                    code: "pane_not_running".into(),
+                    message: format!("Target pane '{}' is not running", pane.id),
+                };
+            }
+        } else if let Err((code, message)) =
+            self.verify_live_target(&pane, require_agent, mode).await
+        {
+            // Live pre-send check before accepting the dispatch if the pane is already dead or
+            // clearly not running an agent when an agent is required.
             return ClientResponse::Error { code, message };
         }
 
@@ -455,6 +484,7 @@ impl TmatedEngine {
             exit_code: None,
             no_completion_signal: false,
             extra: Default::default(),
+            blocked_reason: None,
         };
 
         if let Err(e) = self
@@ -462,6 +492,9 @@ impl TmatedEngine {
             .upsert_dispatch(&dispatch, Some(&payload_trimmed))
         {
             return err_resp("create_dispatch", e);
+        }
+        if launch_candidate {
+            self.bind_launch_dispatch(&pane.id, &dispatch);
         }
         self.broadcast_owner_dispatch_update(&dispatch);
 
@@ -672,6 +705,19 @@ impl TmatedEngine {
                 timed_out: false,
             };
         }
+        // A dispatch that becomes blocked (approval / credential) while waiting also wakes the
+        // waiter; an already-blocked dispatch wakes only when its reason changes.
+        let initial_blocked: HashMap<String, Option<String>> = initial
+            .iter()
+            .map(|d| (d.id.clone(), d.blocked_reason.clone()))
+            .collect();
+        let should_wake = |cur: &[Dispatch]| {
+            cur.iter().any(|d| {
+                d.status.is_terminal()
+                    || (d.blocked_reason.is_some()
+                        && initial_blocked.get(&d.id) != Some(&d.blocked_reason))
+            })
+        };
 
         loop {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -692,7 +738,7 @@ impl TmatedEngine {
                     match recv {
                         Ok(updated_id) if dispatch_ids.iter().any(|id| id == &updated_id) => {
                             let cur = snapshot(&dispatch_ids);
-                            if cur.iter().any(|d| d.status.is_terminal()) {
+                            if should_wake(&cur) {
                                 return ClientResponse::AwaitDispatchResult {
                                     dispatches: cur,
                                     timed_out: false,
@@ -701,7 +747,7 @@ impl TmatedEngine {
                         }
                         Err(broadcast::error::RecvError::Lagged(_)) => {
                             let cur = snapshot(&dispatch_ids);
-                            if cur.iter().any(|d| d.status.is_terminal()) {
+                            if should_wake(&cur) {
                                 return ClientResponse::AwaitDispatchResult {
                                     dispatches: cur,
                                     timed_out: false,
@@ -725,7 +771,30 @@ impl TmatedEngine {
         &self,
         origin_pane_id: Option<PaneId>,
         status: Option<DispatchStatus>,
+        dispatch_ids: Vec<String>,
     ) -> ClientResponse {
+        if !dispatch_ids.is_empty() {
+            let mut seen = std::collections::HashSet::new();
+            let mut out = Vec::new();
+            for id in dispatch_ids.iter().take(MAX_LIST_DISPATCH_IDS) {
+                if !seen.insert(id.as_str()) {
+                    continue;
+                }
+                match self.store.get_dispatch(id) {
+                    Ok(Some(d))
+                        if status.is_none_or(|st| d.status == st)
+                            && origin_pane_id
+                                .as_deref()
+                                .is_none_or(|pid| pid.is_empty() || origin_pane_of(&d) == pid) =>
+                    {
+                        out.push(d.wire_sanitized());
+                    }
+                    Ok(_) => {}
+                    Err(e) => return err_resp("list_dispatches", e),
+                }
+            }
+            return ClientResponse::Dispatches(out);
+        }
         match self
             .store
             .list_dispatches(origin_pane_id.as_deref(), status, 200)
@@ -890,7 +959,7 @@ impl TmatedEngine {
             );
             return;
         };
-        let Some(mut local) = self.store.get_dispatch(&dispatch.id).ok().flatten() else {
+        let Some(local) = self.store.get_dispatch(&dispatch.id).ok().flatten() else {
             tracing::warn!(
                 dispatch_id = %dispatch.id,
                 sender = %sender_node_id,
@@ -912,11 +981,29 @@ impl TmatedEngine {
             // Preserve terminal monotonicity against out-of-order frames.
             return;
         }
-        merge_owner_dispatch_status(&mut local, &dispatch);
-        if let Err(e) = self.store.upsert_dispatch(&local, None) {
-            tracing::warn!(error = %e, dispatch_id = %local.id, "failed to mirror dispatch");
-            return;
-        }
+        #[cfg(test)]
+        tests::run_before_mirror_write(&local.id);
+        // Re-read, re-check owner + terminal monotonicity, merge, and write main row and Team
+        // Chat projection in one storage transaction: another inbound connection may have
+        // landed the owner's terminal result since the read above.
+        let owner_server_id = local.resolved_server_id;
+        let written = self
+            .store
+            .update_unfinished_dispatch(&dispatch.id, |current| {
+                if current.resolved_server_id != owner_server_id {
+                    return false;
+                }
+                merge_owner_dispatch_status(current, &dispatch);
+                true
+            });
+        let local = match written {
+            Ok(Some(d)) => d,
+            Ok(None) => return,
+            Err(e) => {
+                tracing::warn!(error = %e, dispatch_id = %dispatch.id, "failed to mirror dispatch");
+                return;
+            }
+        };
         self.emit_dispatch_updated(&local);
         if local.status.is_terminal() {
             self.maybe_inject_mcp_feedback(&local);
@@ -1383,6 +1470,38 @@ impl TmatedEngine {
             }
             existing_status
         } else {
+            // 0. A delegation launch task waits (bounded) until the freshly opened child is
+            //    ready to take input before the normal turn/verify/send steps.
+            match self
+                .wait_launch_target_ready(&pane_id, &dispatch_id, &mut cancel_rx, deadline_instant)
+                .await
+            {
+                crate::delegation::LaunchReadiness::Ready => {}
+                crate::delegation::LaunchReadiness::Cancelled => {
+                    self.mark_dispatch_terminal(
+                        &dispatch_id,
+                        DispatchStatus::Cancelled,
+                        None,
+                        None,
+                        None,
+                        None,
+                        Utc::now().timestamp_millis(),
+                    );
+                    return;
+                }
+                crate::delegation::LaunchReadiness::Failed(code, message) => {
+                    self.mark_dispatch_terminal(
+                        &dispatch_id,
+                        DispatchStatus::Failed,
+                        None,
+                        Some(code),
+                        Some(message),
+                        None,
+                        Utc::now().timestamp_millis(),
+                    );
+                    return;
+                }
+            }
             // 1. If the target agent pane is currently mid-turn (received TurnStarted without
             //    TurnCompleted), wait in the per-pane queue until that turn finishes for BOTH
             //    Pty and Context modes so we neither inject keystrokes mid-turn nor confuse a
@@ -1856,6 +1975,7 @@ impl TmatedEngine {
         }
         d.status = status;
         d.finished_at_ms = Some(finished_at_ms);
+        d.blocked_reason = None;
         if let Some(ex) = output_excerpt {
             d.output_excerpt = ex;
         }
@@ -1905,7 +2025,7 @@ impl TmatedEngine {
         rt.notify_updated(&sanitized.id);
     }
 
-    fn broadcast_owner_dispatch_update(&self, dispatch: &Dispatch) {
+    pub(crate) fn broadcast_owner_dispatch_update(&self, dispatch: &Dispatch) {
         let sanitized = dispatch.wire_sanitized();
         self.emit_dispatch_updated(&sanitized);
 
@@ -2032,6 +2152,119 @@ mod tests {
     use super::*;
     use crate::{DaemonConfig, default_ipc_endpoint};
     use std::sync::Mutex;
+
+    type MirrorWriteHook = (String, Box<dyn FnOnce() + Send>);
+    static BEFORE_MIRROR_WRITE: Mutex<Option<MirrorWriteHook>> = Mutex::new(None);
+
+    pub(super) fn run_before_mirror_write(dispatch_id: &str) {
+        let hook = {
+            let mut slot = BEFORE_MIRROR_WRITE.lock().unwrap();
+            if slot.as_ref().is_some_and(|(d, _)| d == dispatch_id) {
+                slot.take()
+            } else {
+                None
+            }
+        };
+        if let Some((_, f)) = hook {
+            f();
+        }
+    }
+
+    /// Two inbound `DispatchUpdated` frames for the same mirror interleave: a stale `Running`
+    /// read its snapshot before the owner's `Done` landed. The stale one must never roll the
+    /// mirror (main row or Team Chat projection) back or drop the result.
+    #[tokio::test]
+    async fn interleaved_mirror_updates_never_roll_back_a_terminal_result() {
+        let (_dir, engine, _state, _mock) =
+            setup_engine_with_mock_pane("pane-local-x", RuntimeKind::CopilotCli, Some("copilot"))
+                .await;
+        engine
+            .store
+            .upsert_server(&tmate_domain::ServerRecord {
+                id: "owner-node".into(),
+                server_slug: Some("owner-node".into()),
+                node_id: Some("node-owner".into()),
+                status: tmate_domain::ServerStatus::Online,
+                ..Default::default()
+            })
+            .unwrap();
+        let mirrored = Dispatch {
+            id: "dsp-mirror-race".into(),
+            origin: DispatchOrigin::TeamMessage {
+                team_id: "team-1".into(),
+                message_id: "tmsg-mirror-race".into(),
+            },
+            mode: DispatchMode::Pty,
+            resolved_pane_id: "pane-remote".into(),
+            resolved_server_id: "owner-node".into(),
+            status: DispatchStatus::Sent,
+            started_at_ms: Utc::now().timestamp_millis(),
+            ..Default::default()
+        };
+        engine
+            .store
+            .upsert_team_message(&tmate_domain::TeamMessage {
+                id: "tmsg-mirror-race".into(),
+                team_id: "team-1".into(),
+                dispatches: vec![mirrored.clone()],
+                created_at_ms: 1,
+                ..Default::default()
+            })
+            .unwrap();
+        engine.store.upsert_dispatch(&mirrored, None).unwrap();
+
+        let done = Dispatch {
+            status: DispatchStatus::Done,
+            output_excerpt: "RESULT".into(),
+            finished_at_ms: Some(Utc::now().timestamp_millis()),
+            ..mirrored.clone()
+        };
+        let stale_running = Dispatch {
+            status: DispatchStatus::Running,
+            blocked_reason: Some("needs_approval".into()),
+            ..mirrored.clone()
+        };
+        let other: Arc<Mutex<Option<std::thread::JoinHandle<()>>>> = Arc::default();
+        let (eng, slot) = (Arc::clone(&engine), Arc::clone(&other));
+        *BEFORE_MIRROR_WRITE.lock().unwrap() = Some((
+            "dsp-mirror-race".into(),
+            Box::new(move || {
+                // The owner's terminal frame arrives on another inbound connection.
+                let h = std::thread::spawn(move || {
+                    eng.handle_incoming_dispatch_updated(done, Some("node-owner"))
+                });
+                std::thread::sleep(Duration::from_millis(300));
+                *slot.lock().unwrap() = Some(h);
+            }),
+        ));
+        engine.handle_incoming_dispatch_updated(stale_running, Some("node-owner"));
+        other
+            .lock()
+            .unwrap()
+            .take()
+            .expect("hook ran")
+            .join()
+            .unwrap();
+
+        let main = engine
+            .store
+            .get_dispatch("dsp-mirror-race")
+            .unwrap()
+            .unwrap();
+        assert_eq!(main.status, DispatchStatus::Done, "main row rolled back");
+        assert_eq!(main.output_excerpt, "RESULT");
+        let msg = engine
+            .store
+            .get_team_message("tmsg-mirror-race")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            msg.dispatches[0].status,
+            DispatchStatus::Done,
+            "projection rolled back"
+        );
+        assert_eq!(msg.dispatches[0].output_excerpt, "RESULT");
+    }
     use std::sync::atomic::{AtomicBool, Ordering};
     use tmate_domain::RuntimeKind;
     use tmate_protocol::{RunnerInfo, read_frame, write_frame};
@@ -3133,6 +3366,64 @@ mod tests {
             drained.iter().any(|c| c.contains("OLD INFLIGHT PAYLOAD")),
             "expected old inflight dispatch beyond 200 rows to be recovered, got {drained:?}"
         );
+
+        state.stop.store(true, Ordering::Relaxed);
+        mock_task.abort();
+    }
+
+    #[tokio::test]
+    async fn list_dispatches_by_id_finds_dispatches_beyond_the_recent_list_cap() {
+        let (_dir, engine, state, mock_task) =
+            setup_engine_with_mock_pane("pane-by-id", RuntimeKind::CopilotCli, Some("copilot"))
+                .await;
+        let base_ms = Utc::now().timestamp_millis() - 500_000;
+        for i in 0..=250 {
+            let d = Dispatch {
+                id: format!("dsp-{i:03}"),
+                origin: DispatchOrigin::Mcp {
+                    caller_pane_id: "pane-parent".into(),
+                },
+                resolved_pane_id: "pane-by-id".into(),
+                resolved_server_id: "local".into(),
+                payload: "task".into(),
+                status: DispatchStatus::Done,
+                output_excerpt: format!("RESULT {i}"),
+                started_at_ms: base_ms + i * 1000,
+                ..Default::default()
+            };
+            engine.store.upsert_dispatch(&d, None).unwrap();
+        }
+        let ClientResponse::Dispatches(recent) =
+            engine.handle_list_dispatches(None, None, Vec::new())
+        else {
+            panic!("expected dispatches");
+        };
+        assert!(
+            !recent.iter().any(|d| d.id == "dsp-000"),
+            "oldest is past the cap"
+        );
+
+        let ids = vec![
+            "dsp-000".to_string(),
+            "dsp-missing".to_string(),
+            "dsp-000".to_string(),
+            "dsp-250".to_string(),
+        ];
+        let ClientResponse::Dispatches(found) =
+            engine.handle_list_dispatches(None, None, ids.clone())
+        else {
+            panic!("expected dispatches");
+        };
+        let got: Vec<&str> = found.iter().map(|d| d.id.as_str()).collect();
+        assert_eq!(got, vec!["dsp-000", "dsp-250"]);
+        assert_eq!(found[0].output_excerpt, "RESULT 0");
+
+        let ClientResponse::Dispatches(other_origin) =
+            engine.handle_list_dispatches(Some("pane-other".into()), None, ids)
+        else {
+            panic!("expected dispatches");
+        };
+        assert!(other_origin.is_empty());
 
         state.stop.store(true, Ordering::Relaxed);
         mock_task.abort();

@@ -231,6 +231,7 @@ impl TmatedEngine {
                 target_pane_id,
                 direction,
             }),
+            None,
         )
         .await
     }

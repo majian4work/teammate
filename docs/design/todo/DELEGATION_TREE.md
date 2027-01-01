@@ -88,16 +88,16 @@ pub struct PaneSpawn {
   - `parent`：默认调用方 pane；`no_parent: true` 则不建立关系。
   - `close_when_done`：默认 false。
   - 返回：`pane_id`、`addr`、`server_id`、`dispatch_id`。
-- 新增 `tmate_await_children`：`mode = any | all`，`timeout_s`（上限 600，与现有一致）。返回每个子的 `pane_id / task_title / status / output_excerpt / blocked`。`any` 只返回调用方**尚未看过**的变化（避免同一完成反复唤醒）。
+- 新增 `tmate_await_children`：`mode = any | all`，`timeout_s`（上限 600，与现有一致）。返回每个子的 `pane_id / task_title / status / output_excerpt / blocked`。`any` 只返回调用方**尚未看过**的变化（避免同一完成反复唤醒）；"已看过"仅在该响应确认送达父 agent 后记录，响应丢失则下次调用仍返回同一结果。
 - 新增 `tmate_list_children`：列出调用方的子（可选 `recursive`）。
 - 现有 `tmate_cancel_dispatch` 用于取消子任务；不注入 Ctrl-C（沿用）。
-- CLI：`tmate open --task "..." [--parent <pane>]`，`tmate wait --children any|all`。
+- CLI：`tmate open --task "..." [--parent <pane>]`，`tmate wait --children any|all`（语义同 MCP；用现有 L1 订阅流唤醒，不轮询、不新增请求）。
 
 ## 7. 生命周期与防失控
 
 - 父 pane 退出：递归取消其所有子孙的未完成 Dispatch 并关闭子孙 pane。跨机时由父 owner 发起、子 owner 执行（走现有 owner 转发 + authz，子 owner 校验请求确实来自父 owner）。
 - 父 owner 失联（网络抖动、机器离线）时子 pane **继续运行**；重新连上后，子 owner 若发现父 pane 已不存在，再执行上述收尾。不因断网误杀。
-- `close_when_done=true`：开工 Dispatch 进入终态**且**父已通过 `await_children`/自动注入拿到结果后，自动关闭子 pane。
+- `close_when_done=true`：开工 Dispatch 进入终态**且**父已通过 `await_children`/自动注入拿到**这条开工 Dispatch** 的结果后，自动关闭子 pane（其它 Dispatch 的终态、超时返回、响应尚未生成时都不关）。
 - 深度上限 3、每个父同时存活的子上限 8（daemon 常量，超出返回结构化错误 `delegation_limit`）。
 
 ## 8. 界面（遵循 DESIGN.md：单一呈现、减法、不新开面板）

@@ -132,7 +132,7 @@ When handling `CreatePane` locally on the owning `tmated`:
 | **CLI (`tmate shell`, `tmate run`)** | `--workspace <wN\|ws-*>` (resolved on target server) | `--new-workspace` (mutually exclusive with `--workspace`) | Join matching-`root_path` workspace (most recently active Lead if >1), else create new |
 | **MCP `tmate_open_pane`** | `workspace_id: "ws-*" \| "wN"` | `new_workspace: true` (errors if `workspace_id` also set) | If `cwd` is **omitted**, open in the **caller pane's workspace**; if `cwd` is **provided**, follow §4.2 step 3 (match `root_path`, most recently active Lead if >1, else create new) |
 
-> **CLI subcommands**: Do **not** add a new `tmate open` subcommand; add `--workspace <wN|ws-*>` and `--new-workspace` directly to existing `tmate shell` and `tmate run`.
+> **CLI subcommands**: Do **not** add a new `tmate open` subcommand; add `--workspace <wN|ws-*>` and `--new-workspace` directly to existing `tmate shell` and `tmate run`. (Superseded for delegated child panes: the approved Delegation Tree design adds `tmate open --task` / `tmate wait --children`; see `docs/design/DECISIONS.md` 2026-12-30.)
 
 ---
 

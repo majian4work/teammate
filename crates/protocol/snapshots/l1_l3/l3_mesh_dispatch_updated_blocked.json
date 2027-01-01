@@ -1,0 +1,33 @@
+{
+  "type": "dispatch_updated",
+  "dispatch": {
+    "id": "dsp-launch",
+    "message_id": "",
+    "origin": {
+      "kind": "mcp",
+      "caller_pane_id": "pane-parent"
+    },
+    "mode": "pty",
+    "target": {
+      "kind": "all"
+    },
+    "resolved_pane_id": "pane-child",
+    "resolved_server_id": "node-owner",
+    "resolved_addr": "",
+    "payload": "",
+    "status": "running",
+    "output_excerpt": "",
+    "started_at_ms": 1700000000000,
+    "sent_at_ms": null,
+    "acked_at_ms": null,
+    "last_activity_ms": null,
+    "finished_at_ms": null,
+    "deadline_s": null,
+    "parent_dispatch_id": null,
+    "error_code": null,
+    "error_message": null,
+    "exit_code": null,
+    "no_completion_signal": false,
+    "blocked_reason": "needs_approval: bash"
+  }
+}

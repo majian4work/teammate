@@ -160,6 +160,12 @@ impl AgentControlRuntime {
     }
 
     pub fn drain_context(&self, pane_id: &str) -> Option<String> {
+        self.drain_context_with_sources(pane_id)
+            .map(|(text, _)| text)
+    }
+
+    /// Like [`Self::drain_context`], also returning the delivered items' sources.
+    pub fn drain_context_with_sources(&self, pane_id: &str) -> Option<(String, Vec<String>)> {
         let items = {
             let mut map = self
                 .pending_context
@@ -171,14 +177,16 @@ impl AgentControlRuntime {
             return None;
         }
         let mut lines = vec!["[Teammate Context]".to_string()];
+        let mut sources = Vec::new();
         for item in items {
             if let Some(src) = item.source {
                 lines.push(format!("- ({src}) {}", item.text));
+                sources.push(src);
             } else {
                 lines.push(format!("- {}", item.text));
             }
         }
-        Some(lines.join("\n"))
+        Some((lines.join("\n"), sources))
     }
 
     pub fn notify_turn_started(&self, pane_id: &str) {
@@ -887,6 +895,25 @@ tokio::task_local! {
     static MCP_CALL_CTX: McpCallCtx;
 }
 
+/// Park `lease` on the current forwarded MCP call until its response is confirmed delivered
+/// (runner `HttpDelivery`, or written for legacy runners); a lost or cancelled response drops
+/// it. Several hand-offs in one MCP request share the response, so one lease. Without a
+/// forwarded call there is no later delivery report: confirm now.
+fn park_until_response_delivered(lease: TeamReportLease) {
+    let mut slot = Some(lease);
+    let _ = MCP_CALL_CTX.try_with(|c| {
+        let mut parked = c.lease.borrow_mut();
+        match (parked.as_mut(), slot.take()) {
+            (Some(cur), Some(next)) => cur.absorb(next),
+            (None, next) => *parked = next,
+            (Some(_), None) => {}
+        }
+    });
+    if let Some(lease) = slot {
+        lease.confirm();
+    }
+}
+
 /// Process a Layer 1 Hook event forwarded from a runner over L2.
 /// Pane identity is strictly bound to `bound_pane_id` (never from `?pane=` or headers).
 pub fn handle_runner_hook_event(
@@ -1323,7 +1350,13 @@ impl TmatedEngine {
             self.enqueue_dynamic_scenario_context(event);
             // A replayed hook (agent already got `{}`) keeps queued context for the next one.
             if reply.awaits_response() {
-                let queued = self.agent_control.drain_context(&event.pane_id);
+                let queued = self
+                    .agent_control
+                    .drain_context_with_sources(&event.pane_id)
+                    .map(|(text, sources)| {
+                        self.on_context_delivered(&sources);
+                        text
+                    });
                 let reports = if reply.may_inject_reports() {
                     self.reserve_team_reports_as_context(&event.pane_id)
                         .map(|(text, l)| {
@@ -1733,6 +1766,53 @@ fn mcp_tool_definitions() -> Value {
                     "initial_command": {
                         "type": "string",
                         "description": "Optional command to write + submit (CR) to the newly opened pane PTY."
+                    },
+                    "task": {
+                        "type": "string",
+                        "description": "Optional task for the new child pane. Teammate sends it as a launch Dispatch once the pane is ready and returns its dispatch_id; its first line (truncated) becomes the task title and default tab title."
+                    },
+                    "parent": {
+                        "type": "string",
+                        "description": "Parent pane (pane_id or address) of the new pane; defaults to the calling pane. The parent must be on the same server as the caller. When the parent exits, its children are closed."
+                    },
+                    "no_parent": {
+                        "type": "boolean",
+                        "description": "When true, open an independent pane with no parent (it keeps running after the caller exits)."
+                    },
+                    "close_when_done": {
+                        "type": "boolean",
+                        "description": "Close the child pane automatically once its task finished and the parent received the result."
+                    }
+                }
+            }
+        },
+        {
+            "name": "tmate_await_children",
+            "description": "Block (event-driven, never polls) until child panes of the calling pane change. mode 'any' returns children that finished, failed, exited, or are blocked (needs approval / waiting for a credential) that you have not seen yet; mode 'all' returns once every child is done. Each child has pane_id, task_title, status, output_excerpt, blocked.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "mode": {
+                        "type": "string",
+                        "enum": ["any", "all"],
+                        "description": "'any' (default) or 'all'."
+                    },
+                    "timeout_s": {
+                        "type": "integer",
+                        "description": "Maximum wait duration in seconds (default 60, max 600)."
+                    }
+                }
+            }
+        },
+        {
+            "name": "tmate_list_children",
+            "description": "List child panes of the calling pane with their task title, status, and blocked reason.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "recursive": {
+                        "type": "boolean",
+                        "description": "When true, include all descendants (each item carries its depth and parent_pane_id)."
                     }
                 }
             }
@@ -1944,20 +2024,7 @@ async fn execute_mcp_tool(
                 None => take.await,
             };
             if let Some(lease) = lease {
-                // Park the lease until the response is written; confirm now without a bridge.
-                // Several inbox calls in one MCP request share the response, so one lease.
-                let mut slot = Some(lease);
-                let _ = MCP_CALL_CTX.try_with(|c| {
-                    let mut parked = c.lease.borrow_mut();
-                    match (parked.as_mut(), slot.take()) {
-                        (Some(cur), Some(next)) => cur.absorb(next),
-                        (None, next) => *parked = next,
-                        (Some(_), None) => {}
-                    }
-                });
-                if let Some(lease) = slot {
-                    lease.confirm();
-                }
+                park_until_response_delivered(lease);
             }
             match resp {
                 ClientResponse::TeamReports(reports) => (
@@ -2132,7 +2199,7 @@ async fn execute_mcp_tool(
                 .map(|v| (v as usize).clamp(1, 200))
                 .unwrap_or(50);
 
-            match engine.handle_list_dispatches(None, None) {
+            match engine.handle_list_dispatches(None, None, Vec::new()) {
                 ClientResponse::Dispatches(list) => {
                     let now_ms = chrono::Utc::now().timestamp_millis();
                     let filtered: Vec<Value> = list
@@ -2326,6 +2393,10 @@ async fn execute_mcp_tool(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(ToString::to_string);
+            let spawn = match mcp_spawn_request(engine, args, caller_pane) {
+                Ok(spawn) => spawn,
+                Err(message) => return (message, true),
+            };
 
             match engine
                 .handle_request(wrap_envelope(ClientRequest::CreatePane {
@@ -2343,6 +2414,7 @@ async fn execute_mcp_tool(
                     cols: None,
                     rows: None,
                     new_workspace,
+                    spawn,
                 }))
                 .await
             {
@@ -2376,17 +2448,140 @@ async fn execute_mcp_tool(
                             "status": sess.status,
                             "initial_command_sent": cmd_sent,
                             "initial_command_error": cmd_error,
+                            "parent_pane_id": sess.spawn.as_ref().map(|s| s.parent_pane_id.clone()),
+                            "task_title": sess.spawn.as_ref().map(|s| s.task_title.clone()).filter(|t| !t.is_empty()),
+                            "dispatch_id": sess.spawn.as_ref().and_then(|s| s.launch_dispatch_id.clone()),
                         }))
                         .unwrap_or_else(|_| "ok".to_string()),
                         false,
                     )
                 }
+                ClientResponse::Error { code, message }
+                    if code.contains("delegation") || code.contains("parent") =>
+                {
+                    (format!("{code}: {message}"), true)
+                }
                 ClientResponse::Error { message, .. } => (message, true),
                 _ => ("unexpected response creating pane".to_string(), true),
             }
         }
+        "tmate_await_children" => {
+            let Some(parent) = caller_pane.filter(|p| !p.trim().is_empty()) else {
+                return (
+                    "caller pane unknown: run from a Teammate pane".to_string(),
+                    true,
+                );
+            };
+            let all = match args.get("mode").and_then(Value::as_str).map(str::trim) {
+                None | Some("") | Some("any") => false,
+                Some("all") => true,
+                Some(other) => return (format!("invalid mode '{other}' (expected any|all)"), true),
+            };
+            let timeout_s = args
+                .get("timeout_s")
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok());
+            let res = engine.await_children(parent, all, timeout_s).await;
+            match serde_json::to_string_pretty(&json!({
+                "mode": if all { "all" } else { "any" },
+                "timed_out": res.timed_out,
+                "children": res.children,
+            })) {
+                Ok(text) => {
+                    // Seen dedup and `close_when_done` apply only once this response reached
+                    // the parent.
+                    if !res.delivery.is_empty() {
+                        park_until_response_delivered(TeamReportLease::children_delivered(
+                            Arc::downgrade(engine),
+                            res.delivery,
+                        ));
+                    }
+                    (text, false)
+                }
+                Err(e) => (format!("failed to encode children: {e}"), true),
+            }
+        }
+        "tmate_list_children" => {
+            let Some(parent) = caller_pane.filter(|p| !p.trim().is_empty()) else {
+                return (
+                    "caller pane unknown: run from a Teammate pane".to_string(),
+                    true,
+                );
+            };
+            let recursive = args
+                .get("recursive")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let children = engine.list_delegated_children(parent, recursive);
+            (
+                serde_json::to_string_pretty(&json!({ "children": children }))
+                    .unwrap_or_else(|_| "{}".to_string()),
+                false,
+            )
+        }
         _ => (format!("unknown tool '{tool_name}'"), true),
     }
+}
+
+/// `tmate_open_pane` delegation: parent defaults to the calling pane unless `no_parent`.
+fn mcp_spawn_request(
+    engine: &TmatedEngine,
+    args: &Value,
+    caller_pane: Option<&str>,
+) -> Result<Option<tmate_protocol::PaneSpawnRequest>, String> {
+    let task = args
+        .get("task")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+    let no_parent = args
+        .get("no_parent")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let close_when_done = args
+        .get("close_when_done")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let explicit_parent = args
+        .get("parent")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if no_parent {
+        if explicit_parent.is_some() {
+            return Err("invalid_request: cannot specify both parent and no_parent".into());
+        }
+        if !task.is_empty() || close_when_done {
+            return Err("invalid_request: task and close_when_done need a parent pane".into());
+        }
+        return Ok(None);
+    }
+    let parent_pane_id = match explicit_parent {
+        Some(target) => match resolve_pane_target(engine, target) {
+            Some(p) => p.id,
+            None => {
+                return Err(format!(
+                    "unauthorized_parent_pane: parent '{target}' not found"
+                ));
+            }
+        },
+        None => match caller_pane.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(id) => id.to_string(),
+            None if task.is_empty() && !close_when_done => return Ok(None),
+            None => {
+                return Err(
+                    "invalid_request: task needs a parent pane (run from a Teammate pane or pass parent)"
+                        .into(),
+                );
+            }
+        },
+    };
+    Ok(Some(tmate_protocol::PaneSpawnRequest {
+        parent_pane_id,
+        task,
+        close_when_done,
+    }))
 }
 
 fn parse_mcp_runtime(raw: &str) -> Option<RuntimeKind> {
@@ -3077,6 +3272,8 @@ mod tests {
         assert!(names.contains(&"tmate_await_dispatch"));
         assert!(names.contains(&"tmate_list_dispatches"));
         assert!(names.contains(&"tmate_cancel_dispatch"));
+        assert!(names.contains(&"tmate_await_children"));
+        assert!(names.contains(&"tmate_list_children"));
     }
 
     #[test]

@@ -647,6 +647,7 @@ async fn layer1_dynamic_scenario_bootstrap_and_lazy_mesh_topology() {
             unread_completed: false,
             agent_turn_active: false,
             extra: Default::default(),
+            spawn: None,
         })
         .unwrap();
 
@@ -736,6 +737,7 @@ async fn layer1_dynamic_scenario_bootstrap_and_lazy_mesh_topology() {
             unread_completed: false,
             agent_turn_active: false,
             extra: Default::default(),
+            spawn: None,
         })
         .unwrap();
 
@@ -1903,5 +1905,146 @@ async fn abandoned_agent_connections_never_consume_team_reports() {
     };
     assert_eq!(taken, 1, "a dead bridge's wait must not hold the report");
     drop(agent);
+    runner.shutdown();
+}
+
+/// Real loopback TCP: `close_when_done` closes a child only after the `tmate_await_children`
+/// response carrying its result reached the parent agent. A parent that resets the connection
+/// before the answer leaves the child open and the result unseen, so the next `any` returns it
+/// again; that delivered answer closes the child and marks the result seen.
+#[tokio::test]
+async fn await_children_closes_close_when_done_child_only_after_response_delivery() {
+    let tmp = tempdir().unwrap();
+    let data_dir = tmp.path().join("data");
+    let engine = TmatedEngine::initialize(DaemonConfig {
+        data_dir: data_dir.clone(),
+        config_dir: tmp.path().join("cfg"),
+        ipc_endpoint: tmp.path().join("tmated.sock").to_string_lossy().to_string(),
+        mesh_listen_addr: "127.0.0.1:0".to_string(),
+        sandbox_mode: true,
+        node_name: Some("close-node".to_string()),
+        runner_binary: None,
+        repo_root_hint: None,
+    })
+    .await
+    .unwrap();
+    seed_session(&engine, "pane-parent", RuntimeKind::CopilotCli);
+    let child = PaneRecord {
+        spawn: Some(Box::new(tmate_domain::PaneSpawn {
+            parent_pane_id: "pane-parent".into(),
+            parent_node_id: engine.node_id.clone(),
+            launch_dispatch_id: Some("dsp-launch".into()),
+            task_title: "task".into(),
+            close_when_done: true,
+            depth: 1,
+            ..Default::default()
+        })),
+        pane_num: 2,
+        ..seed_session(&engine, "pane-child", RuntimeKind::CopilotCli)
+    };
+    engine.store.upsert_pane(&child).unwrap();
+    let mut launch = tmate_domain::Dispatch {
+        id: "dsp-launch".into(),
+        origin: tmate_domain::DispatchOrigin::Mcp {
+            caller_pane_id: "pane-parent".into(),
+        },
+        resolved_pane_id: "pane-child".into(),
+        resolved_server_id: "local".into(),
+        payload: "task".into(),
+        status: tmate_domain::DispatchStatus::Running,
+        ..Default::default()
+    };
+    engine.store.upsert_dispatch(&launch, Some("task")).unwrap();
+    let child_live = || {
+        engine
+            .store
+            .get_pane("pane-child")
+            .unwrap()
+            .unwrap()
+            .status
+            .is_live()
+    };
+
+    let runner = TestRunner::start(&data_dir, "pane-parent").await;
+    runner.attach_to(&engine).await;
+    let await_call = |mode: &str, timeout_s: u64| {
+        json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "tools/call",
+            "params": {
+                "name": "tmate_await_children",
+                "arguments": { "mode": mode, "timeout_s": timeout_s }
+            }
+        })
+    };
+
+    // 1. The parent resets its connection while waiting; the child then finishes. The answer
+    //    is built but never reaches the parent, so the child must stay open.
+    let agent =
+        open_agent_request(runner.addr, "/mcp", &runner.token, &await_call("any", 20)).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    agent.set_zero_linger().unwrap();
+    drop(agent);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    launch.status = tmate_domain::DispatchStatus::Done;
+    launch.output_excerpt = "RESULT".into();
+    engine.store.upsert_dispatch(&launch, None).unwrap();
+    // Any child status change wakes the waiter.
+    engine.process_agent_hook_event(&tmate_protocol::AgentHookEvent {
+        pane_id: "pane-child".into(),
+        agent_kind: "copilot".into(),
+        kind: Some(tmate_protocol::AgentHookEventKind::TurnStarted),
+        ..Default::default()
+    });
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert!(
+        child_live(),
+        "an undelivered await_children answer must not close the child"
+    );
+
+    // 2. The lost answer was not marked seen: `any` again returns the same result, and that
+    //    delivered answer closes the child.
+    let (status, body) = http_post_json(
+        runner.addr,
+        "/mcp",
+        Some(&runner.token),
+        None,
+        &await_call("any", 3),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let text = body.to_string();
+    assert!(
+        text.contains("RESULT") && text.contains(r#"\"timed_out\": false"#),
+        "the undelivered result is returned again: {body}"
+    );
+    let mut closed = false;
+    for _ in 0..60 {
+        if !child_live() {
+            closed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        closed,
+        "a delivered answer closes the close_when_done child"
+    );
+
+    // 3. Once delivered, the same completion is not returned again.
+    let (status, body) = http_post_json(
+        runner.addr,
+        "/mcp",
+        Some(&runner.token),
+        None,
+        &await_call("any", 1),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert!(
+        body.to_string().contains(r#"\"timed_out\": true"#),
+        "a delivered result is seen: {body}"
+    );
     runner.shutdown();
 }
