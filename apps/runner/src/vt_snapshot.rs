@@ -315,7 +315,7 @@ impl RunnerVtScreen {
             let line = Line(-((total - idx) as i32));
             let mut ansi = String::new();
             let mut cur_style = CellStyle::default();
-            write_row(&mut ansi, &mut cur_style, grid, line, cols);
+            write_row(&mut ansi, &mut cur_style, grid, line, cols, false);
             if cur_style != CellStyle::default() {
                 ansi.push_str("\x1b[0m");
             }
@@ -493,37 +493,96 @@ impl RunnerVtScreen {
             let mut cur_style = CellStyle::default();
             for row_idx in 0..rows {
                 let _ = write!(out, "\x1b[{};1H", row_idx + 1);
-                write_row(&mut out, &mut cur_style, grid, Line(row_idx as i32), cols);
+                let _ = write_row(
+                    &mut out,
+                    &mut cur_style,
+                    grid,
+                    Line(row_idx as i32),
+                    cols,
+                    false,
+                );
             }
         } else {
-            out.push_str("\x1b[2J\x1b[H");
+            // `ED 0` from home, not `ED 2`: alacritty's `ED 2` pushes a blank line into the
+            // receiver's scrollback, which would show up as a stray empty history line.
+            out.push_str("\x1b[H\x1b[J");
             let history = grid.history_size().min(MAX_SNAPSHOT_HISTORY_LINES);
             let mut cur_style = CellStyle::default();
 
-            if history > 0 {
-                for line_i in (-(history as i32))..0 {
-                    write_row(&mut out, &mut cur_style, grid, Line(line_i), cols);
+            // Stream history + screen as one flow. Soft-wrapped rows continue without a line
+            // break so the receiver re-wraps them at its own width and keeps `WRAPLINE` for
+            // reflow; a hard `CRLF` here would strand the overflow as short lines (CJK rows
+            // replayed into a narrower grid) that can never be rejoined.
+            let first = -(history as i32);
+            let last = rows as i32 - 1;
+            // Blanks needed to fire the receiver's wrap if the next row writes nothing.
+            let mut pending_wrap_blanks = 0;
+            for line_i in first..=last {
+                let wrapped = row_is_soft_wrapped(grid, Line(line_i), cols);
+                let wrote = if pending_wrap_blanks == 2
+                    && !grid[Line(line_i)][Column(0)]
+                        .flags
+                        .contains(Flags::WIDE_CHAR)
+                {
+                    // The previous row skipped its leading wide-char spacer, so the receiver
+                    // sits on the last column without a pending wrap and a narrow first cell
+                    // would land there. A wide placeholder recreates the spacer + wrap exactly
+                    // (or simply fits on a wider receiver); the cursor then returns to its first
+                    // cell and `EL` drops it without clearing the spacer, as overwriting it would.
+                    let mut row_out = String::new();
+                    let mut row_style = CellStyle::default();
+                    let wrote = write_row(
+                        &mut row_out,
+                        &mut row_style,
+                        grid,
+                        Line(line_i),
+                        cols,
+                        wrapped,
+                    );
+                    if wrote {
+                        if cur_style != CellStyle::default() {
+                            out.push_str("\x1b[0m");
+                        }
+                        push_wide_placeholder(&mut out);
+                        out.push_str(&row_out);
+                        cur_style = row_style;
+                    }
+                    wrote
+                } else {
+                    write_row(&mut out, &mut cur_style, grid, Line(line_i), cols, wrapped)
+                };
+                if pending_wrap_blanks > 0 && !wrote {
+                    // A blank continuation writes nothing, so the receiver's pending wrap from
+                    // the previous row would never fire and every later row would land one line
+                    // up. Default blanks fire it, keeping row alignment and `WRAPLINE`.
                     if cur_style != CellStyle::default() {
                         out.push_str("\x1b[0m");
                         cur_style = CellStyle::default();
                     }
-                    out.push_str("\r\n");
-                }
-                for row_idx in 0..rows {
-                    write_row(&mut out, &mut cur_style, grid, Line(row_idx as i32), cols);
-                    if cur_style != CellStyle::default() {
-                        out.push_str("\x1b[0m");
-                        cur_style = CellStyle::default();
-                    }
-                    if row_idx + 1 < rows {
-                        out.push_str("\r\n");
+                    for _ in 0..pending_wrap_blanks {
+                        out.push(' ');
                     }
                 }
-            } else {
-                for row_idx in 0..rows {
-                    let _ = write!(out, "\x1b[{};1H", row_idx + 1);
-                    write_row(&mut out, &mut cur_style, grid, Line(row_idx as i32), cols);
+                pending_wrap_blanks = match wrapped {
+                    false => 0,
+                    // A skipped leading wide-char spacer leaves the receiver one column short
+                    // of the edge: fill it, then fire the wrap.
+                    true if grid[Line(line_i)][Column(cols - 1)]
+                        .flags
+                        .contains(Flags::LEADING_WIDE_CHAR_SPACER) =>
+                    {
+                        2
+                    }
+                    true => 1,
+                };
+                if wrapped || line_i == last {
+                    continue;
                 }
+                if cur_style != CellStyle::default() {
+                    out.push_str("\x1b[0m");
+                    cur_style = CellStyle::default();
+                }
+                out.push_str("\r\n");
             }
         }
 
@@ -572,13 +631,49 @@ impl RunnerVtScreen {
     }
 }
 
+/// Tab-stop restore covers receivers up to this many columns.
+const TAB_RESTORE_MAX_COLS: usize = 1024;
+
+/// Write a wide placeholder at the cursor and erase it again, leaving the cursor on its first
+/// cell whatever the receiver's width. It may wrap (spacer + next row), fit with room to spare,
+/// or end exactly on the right edge with a pending wrap, where a plain `BS BS` would land one
+/// column early and `EL` would erase the previous character. So the start column is marked as
+/// the only tab stop besides column 0: `BS CUF` leaves the cursor just right of the placeholder
+/// in every case without a pending wrap, and `CBT` returns to the placeholder's first cell (or to
+/// column 0 after a wrap). The receiver's default tab stops (every 8 columns) are then restored.
+fn push_wide_placeholder(out: &mut String) {
+    // TBC all; DECSC, CR, HTS at column 0, DECRC (keeps a pending wrap); HTS at the start.
+    out.push_str("\x1b[3g\x1b7\r\x1bH\x1b8\x1bH");
+    out.push_str("\u{4e2d}\x08\x1b[C\x1b[Z\x1b[K");
+    // DECSC; TBC all; stops at 0, 8, 16, ... (CUF clamps at the right edge, whose stray stop is
+    // cleared again); DECRC.
+    out.push_str("\x1b7\x1b[3g\r");
+    for _ in 0..TAB_RESTORE_MAX_COLS / 8 {
+        out.push_str("\x1bH\x1b[8C");
+    }
+    out.push_str("\x1b[0g\x1b8");
+}
+
+fn row_is_soft_wrapped(
+    grid: &alacritty_terminal::grid::Grid<alacritty_terminal::term::cell::Cell>,
+    line: Line,
+    cols: usize,
+) -> bool {
+    cols > 0 && grid[line][Column(cols - 1)].flags.contains(Flags::WRAPLINE)
+}
+
+/// `wrapped`: the row soft-wraps into the next one, so every cell up to the edge is written
+/// (trailing blanks included) and the receiver's own auto-wrap continues the line.
+///
+/// Returns whether any cell was written.
 fn write_row(
     out: &mut String,
     cur_style: &mut CellStyle,
     grid: &alacritty_terminal::grid::Grid<alacritty_terminal::term::cell::Cell>,
     line: Line,
     cols: usize,
-) {
+    wrapped: bool,
+) -> bool {
     let row = &grid[line];
     // Find the last cell that carries visible content or non-default background/attributes
     // so we avoid emitting thousands of trailing default-colored spaces.
@@ -600,6 +695,9 @@ fn write_row(
         if !is_default_blank {
             last_non_empty = col_idx + 1;
         }
+    }
+    if wrapped {
+        last_non_empty = cols;
     }
 
     for col_idx in 0..last_non_empty {
@@ -633,6 +731,7 @@ fn write_row(
             }
         }
     }
+    last_non_empty > 0
 }
 
 fn write_sgr(out: &mut String, s: CellStyle) {
@@ -1372,5 +1471,222 @@ mod tests {
             new_runner.history_generation(),
             old_final_gen
         );
+    }
+    /// Visible text of every history + screen row, with a trailing `⏎` on soft-wrapped rows.
+    fn rows_with_wrap(scr: &RunnerVtScreen) -> Vec<String> {
+        let grid = scr.term.grid();
+        let cols = grid.columns();
+        let mut out: Vec<String> = (-(grid.history_size() as i32)..grid.screen_lines() as i32)
+            .map(|l| {
+                let row = &grid[Line(l)];
+                let text: String = (0..cols)
+                    .map(|c| &row[Column(c)])
+                    .filter(|cell| {
+                        !cell
+                            .flags
+                            .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+                    })
+                    .map(|cell| cell.c)
+                    .collect();
+                let wrap = if row_is_soft_wrapped(grid, Line(l), cols) {
+                    "⏎"
+                } else {
+                    ""
+                };
+                format!("{}{wrap}", text.trim_end())
+            })
+            .collect();
+        while out.last().is_some_and(|l| l.is_empty()) {
+            out.pop();
+        }
+        out
+    }
+
+    #[test]
+    fn primary_snapshot_replays_wide_wrapped_history_at_any_width() {
+        let para = "这是一段很长的中文段落用于测试宽字符在终端历史回放时的换行行为".repeat(3);
+        let mut text = String::new();
+        for i in 0..3 {
+            text.push_str(&format!("{i}:{para}\r\n"));
+        }
+        // A wide char that cannot fit in the last column, a wrapped row ending in spaces,
+        // and a colored wrapped row.
+        text.push_str(&format!("{}中文\r\n", "x".repeat(79)));
+        text.push_str(&format!("{}{}tail\r\n", "y".repeat(70), " ".repeat(10)));
+        text.push_str(&format!("\x1b[31m{}\x1b[0m\r\n$ ", "红".repeat(50)));
+
+        for width in [78u16, 80, 120] {
+            let mut src = RunnerVtScreen::new(80, 10);
+            src.feed(text.as_bytes());
+            let snap = src.serialize_ansi_snapshot();
+
+            let mut replay = RunnerVtScreen::new(width, 10);
+            replay.feed(&snap);
+            src.resize(width, 10);
+
+            let want = rows_with_wrap(&src);
+            let got = rows_with_wrap(&replay);
+            assert_eq!(
+                got, want,
+                "replay at {width} cols diverges from source reflow"
+            );
+            if width == 80 {
+                assert_eq!(
+                    replay.term.grid().history_size(),
+                    src.term.grid().history_size(),
+                    "snapshot must not push a stray blank line into scrollback"
+                );
+            }
+        }
+
+        // Replayed at the source width, wrapped rows must stay rejoinable on a later widen.
+        let mut src = RunnerVtScreen::new(80, 10);
+        src.feed(text.as_bytes());
+        let mut replay = RunnerVtScreen::new(80, 10);
+        replay.feed(&src.serialize_ansi_snapshot());
+        src.resize(160, 10);
+        replay.resize(160, 10);
+        assert_eq!(rows_with_wrap(&replay), rows_with_wrap(&src));
+    }
+
+    /// Regression: a soft wrap whose continuation row was erased used to drop that blank row on
+    /// replay, pulling every later row (`tail`) up one line while the final CUP kept the source
+    /// row, so text and cursor disagreed. A CJK char that did not fit in the last column leaves a
+    /// leading wide-char spacer, which the replay must recreate before a narrow continuation
+    /// (`ok`) so it does not slide into that last column.
+    #[test]
+    fn primary_snapshot_keeps_rows_after_soft_wrap_continuation() {
+        // 14 columns: above the 10-column floor, so narrower receivers really reflow.
+        for (text, want) in [
+            (
+                "0123456789abcdXY\x1b[2K\r\ntail\x1b[3;3H",
+                ["0123456789abcd⏎", "", "tail"],
+            ),
+            (
+                "0123456789abc中\x1b[2K\r\ntail\x1b[3;3H",
+                ["0123456789abc⏎", "", "tail"],
+            ),
+            (
+                "0123456789abc中\r\x1b[2Kok\r\ntail\x1b[2;2H",
+                ["0123456789abc⏎", "ok", "tail"],
+            ),
+            (
+                "0123456789abc中\r\x1b[2K文k\r\ntail\x1b[2;4H",
+                ["0123456789abc⏎", "文k", "tail"],
+            ),
+        ] {
+            assert_soft_wrap_continuation_replay(text, &want);
+        }
+    }
+
+    /// Review P2: replayed directly into a receiver exactly one column wider (14->15, 80->81),
+    /// the wide placeholder ends on the right edge with a pending wrap; returning to it with
+    /// `BS BS` landed on the prefix's last char (`c`) and `EL` erased it. Every nearby width must
+    /// keep the full logical line, and the receiver's default tab stops must survive.
+    #[test]
+    fn wide_placeholder_replay_keeps_text_at_every_receiver_width() {
+        for src_cols in [14u16, 80] {
+            let prefix = format!("{}c", "x".repeat(usize::from(src_cols) - 2));
+            let text = format!("{prefix}\u{4e2d}\r\x1b[2Kok\r\ntail");
+            for width in src_cols - 3..=src_cols + 3 {
+                let mut src = RunnerVtScreen::new(src_cols, 6);
+                src.feed(text.as_bytes());
+                let snap = src.serialize_ansi_snapshot();
+                let mut replay = RunnerVtScreen::new(width, 6);
+                replay.feed(&snap);
+                src.resize(width, 6);
+                let got = rows_with_wrap(&replay);
+                assert_eq!(
+                    got,
+                    rows_with_wrap(&src),
+                    "{src_cols} -> {width} cols diverges from source reflow"
+                );
+                assert!(
+                    got.concat()
+                        .replace('⏎', "")
+                        .contains(&format!("{prefix}ok")),
+                    "{src_cols} -> {width} cols lost text: {got:?}"
+                );
+                for tabs in 1..=usize::from(width) / 8 + 1 {
+                    let seq = format!("\r{}", "\t".repeat(tabs));
+                    src.feed(seq.as_bytes());
+                    replay.feed(seq.as_bytes());
+                    assert_eq!(
+                        replay.term.grid().cursor.point.column,
+                        src.term.grid().cursor.point.column,
+                        "{src_cols} -> {width} cols: tab stop {tabs} not restored"
+                    );
+                }
+            }
+        }
+    }
+
+    fn assert_soft_wrap_continuation_replay(text: &str, want: &[&str]) {
+        const SRC_COLS: u16 = 14;
+        let source = || {
+            let mut src = RunnerVtScreen::new(SRC_COLS, 4);
+            src.feed(text.as_bytes());
+            src
+        };
+        let src = source();
+        assert_eq!(rows_with_wrap(&src), want, "{text:?}");
+
+        // Same width: identical rows, cursor, scrollback, and the next live byte lands on the
+        // same cell (`ok` + `!` at 2;2 must read `o!`, not `k!`).
+        let mut src = source();
+        let mut replay = RunnerVtScreen::new(SRC_COLS, 4);
+        replay.feed(&src.serialize_ansi_snapshot());
+        assert_eq!(rows_with_wrap(&replay), rows_with_wrap(&src), "{text:?}");
+        assert_eq!(
+            replay.term.grid().cursor.point,
+            src.term.grid().cursor.point
+        );
+        assert_eq!(
+            replay.term.grid().history_size(),
+            src.term.grid().history_size()
+        );
+        src.feed(b"!");
+        replay.feed(b"!");
+        assert_eq!(rows_with_wrap(&replay), rows_with_wrap(&src), "{text:?}");
+
+        // Replayed at the source width, then really narrowed / widened, then live output: the
+        // replay must reflow (incl. `WRAPLINE` and the leading spacer) exactly like the source.
+        for width in [10u16, 12, 20, 28] {
+            let mut src = source();
+            let mut replay = RunnerVtScreen::new(SRC_COLS, 4);
+            replay.feed(&src.serialize_ansi_snapshot());
+            src.resize(width, 4);
+            replay.resize(width, 4);
+            assert_eq!(
+                rows_with_wrap(&replay),
+                rows_with_wrap(&src),
+                "{text:?} resized to {width} cols"
+            );
+            assert_eq!(
+                replay.term.grid().cursor.point,
+                src.term.grid().cursor.point
+            );
+            src.feed(b"!");
+            replay.feed(b"!");
+            assert_eq!(
+                rows_with_wrap(&replay),
+                rows_with_wrap(&src),
+                "{text:?} resized to {width} cols, then live output"
+            );
+        }
+
+        // Replayed directly into a narrower / wider receiver (incl. exactly one column wider,
+        // where the wide placeholder ends on the right edge): rows reflow like the source.
+        for width in [10u16, 12, 13, 15, 16, 17, 20, 28] {
+            let mut src = source();
+            let mut replay = RunnerVtScreen::new(width, 4);
+            replay.feed(&src.serialize_ansi_snapshot());
+            src.resize(width, 4);
+            assert_eq!(
+                rows_with_wrap(&replay),
+                rows_with_wrap(&src),
+                "{text:?} replayed at {width} cols diverges from source reflow"
+            );
+        }
     }
 }
