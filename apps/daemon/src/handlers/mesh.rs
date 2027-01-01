@@ -338,14 +338,28 @@ impl TmatedEngine {
                     .unwrap_or("latest")
                     .to_string();
                 if dry_run {
-                    return MeshFrame::ControlUpgradeAck {
-                        accepted: true,
-                        strategy: L0_STRATEGY_DRY_RUN.to_string(),
-                        message: format!(
-                            "dry-run ControlUpgrade validated for {}/{} -> {ver}",
-                            std::env::consts::OS,
-                            std::env::consts::ARCH
+                    // Same tag resolution, downgrade refusal and asset check as the real run.
+                    let has_artifact_url = artifact_url
+                        .as_deref()
+                        .is_some_and(|u| !u.trim().is_empty());
+                    let (accepted, message) = match self
+                        .dry_run_local_release(Some(ver), has_artifact_url)
+                        .await
+                    {
+                        Ok(message) => (
+                            true,
+                            format!(
+                                "{message} ({}/{})",
+                                std::env::consts::OS,
+                                std::env::consts::ARCH
+                            ),
                         ),
+                        Err((code, message)) => (false, format!("{code}: {message}")),
+                    };
+                    return MeshFrame::ControlUpgradeAck {
+                        accepted,
+                        strategy: L0_STRATEGY_DRY_RUN.to_string(),
+                        message,
                     };
                 }
                 let outcome = self

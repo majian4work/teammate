@@ -157,6 +157,10 @@ async fn l0_pinned_fixtures_hello_list_incompatible_and_dry_run_upgrade() {
             .expect("parse control_upgrade fixture as raw JSON");
     upgrade_json["request"]["server_id"] = serde_json::Value::Null;
     upgrade_json["request"]["dry_run"] = serde_json::json!(true);
+    // An explicit artifact URL keeps the dry-run offline: otherwise it probes GitHub for this
+    // platform's release asset and the result depends on what the release happens to ship.
+    upgrade_json["request"]["artifact_url"] =
+        serde_json::json!("https://example.invalid/tmate-server.zip");
     let raw_upgrade_resp =
         send_raw_ipc_frame(&ipc, &serde_json::to_vec(&upgrade_json).unwrap()).await;
     let upgrade_resp: L0Response =

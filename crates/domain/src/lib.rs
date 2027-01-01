@@ -156,11 +156,16 @@ pub const MESH_CAP_WORKSPACE_RENAME: &str = "workspace_rename";
 /// (`SshAgentRelay` / `SshAgentRelayResult` / `SshAgentClose`).
 pub const MESH_CAP_SSH_AGENT_RELAY: &str = "ssh_agent_relay";
 
+/// L3 Mesh data-plane capability indicating that a daemon enforces
+/// `ClientRequest::ExecuteRemoteBootstrap.expected_node_id` on delegated bootstraps.
+pub const MESH_CAP_PINNED_BOOTSTRAP: &str = "pinned_bootstrap";
+
 /// Default L3 Mesh data-plane capabilities advertised by this build in `ServerCapabilities`.
 pub fn default_mesh_capabilities() -> Vec<String> {
     vec![
         MESH_CAP_WORKSPACE_RENAME.to_string(),
         MESH_CAP_SSH_AGENT_RELAY.to_string(),
+        MESH_CAP_PINNED_BOOTSTRAP.to_string(),
     ]
 }
 

@@ -97,6 +97,81 @@ impl DelegateBootstrapError {
     }
 }
 
+/// Mesh capability a delegate must advertise for this bootstrap: pinned requests require an
+/// executor that enforces `expected_node_id`; unpinned requests accept any Epoch-1 peer.
+pub(crate) fn delegation_required_capability(
+    expected_node_id: Option<&str>,
+) -> Option<&'static str> {
+    expected_node_id
+        .filter(|n| !n.trim().is_empty())
+        .map(|_| tmate_domain::MESH_CAP_PINNED_BOOTSTRAP)
+}
+
+pub(crate) const ERR_PINNED_SSH_ENDPOINT_MISSING: &str = "pinned_ssh_endpoint_missing";
+
+/// Resolve the SSH endpoint a bootstrap may use. Unpinned requests may fall back to the
+/// caller-supplied `target_*` address; a pinned request only ever trusts the SSH endpoint of
+/// this node's own record for the verified NodeId and fails closed without one.
+pub(crate) fn bootstrap_ssh_endpoint(
+    server_id: &str,
+    expected_node_id: Option<&str>,
+    record_ssh: Option<tmate_domain::SshEndpoint>,
+    target_host: Option<&str>,
+    target_user: Option<&str>,
+    target_port: Option<u16>,
+) -> Result<Option<tmate_domain::SshEndpoint>, Box<ClientResponse>> {
+    if let Some(expected) = expected_node_id.filter(|n| !n.trim().is_empty()) {
+        return match record_ssh {
+            Some(ssh) => Ok(Some(ssh)),
+            None => Err(Box::new(ClientResponse::Error {
+                code: ERR_PINNED_SSH_ENDPOINT_MISSING.to_string(),
+                message: format!(
+                    "'{server_id}' (node {expected}) has no locally trusted SSH endpoint on this node; refusing to use the requested address"
+                ),
+            })),
+        };
+    }
+    Ok(record_ssh.or_else(|| {
+        target_host.map(|host| tmate_domain::SshEndpoint {
+            host_alias: server_id.to_string(),
+            hostname: host.to_string(),
+            user: target_user.map(str::to_string),
+            port: target_port,
+            identity_file: None,
+            proxy_jump: None,
+            extra: Default::default(),
+        })
+    }))
+}
+
+/// Build the request an initiator forwards to a delegate executor. The pinned NodeId travels
+/// with it so the executor applies the same fail-closed identity check as the initiator.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn delegated_bootstrap_request(
+    server_id: &str,
+    target_os: &str,
+    target_arch: &str,
+    release_tag: Option<String>,
+    ssh: Option<&tmate_domain::SshEndpoint>,
+    initiator_mesh_addr: String,
+    initiator_join_token: String,
+    expected_node_id: Option<String>,
+) -> ClientRequest {
+    ClientRequest::ExecuteRemoteBootstrap {
+        server_id: server_id.to_string(),
+        target_os: target_os.to_string(),
+        target_arch: target_arch.to_string(),
+        release_tag,
+        target_host: ssh.map(|s| s.hostname.clone()),
+        target_user: ssh.and_then(|s| s.user.clone()),
+        target_port: ssh.and_then(|s| s.port),
+        delegated: true,
+        initiator_mesh_addr: Some(initiator_mesh_addr),
+        initiator_join_token: Some(initiator_join_token),
+        expected_node_id,
+    }
+}
+
 /// Decide whether a delegated bootstrap error must stop the entire fallback chain instead of
 /// trying another peer or L0+SSH fallback.
 pub(crate) fn should_abort_fallback_after_delegation_error(
@@ -203,6 +278,9 @@ pub(crate) struct ExecuteRemoteBootstrapArgs {
     pub(crate) delegated: bool,
     pub(crate) initiator_mesh_addr: Option<String>,
     pub(crate) initiator_join_token: Option<String>,
+    /// Stable NodeId the caller resolved for `server_id`; every Mesh push in the bootstrap is
+    /// pinned to it, and a target record that now names a different node is refused.
+    pub(crate) expected_node_id: Option<String>,
 }
 
 impl TmatedEngine {
@@ -1065,6 +1143,38 @@ impl TmatedEngine {
         target_os: &str,
         target_arch: &str,
     ) -> Vec<(String, String)> {
+        self.find_same_platform_epoch1_peers_with(target_server_id, target_os, target_arch, None)
+    }
+
+    /// Like [`Self::find_same_platform_epoch1_peers`], additionally keeping only peers that
+    /// advertise `required_capability` in their L3 `mesh_capabilities` (when given).
+    pub(crate) fn find_same_platform_epoch1_peers_with(
+        &self,
+        target_server_id: &str,
+        target_os: &str,
+        target_arch: &str,
+        required_capability: Option<&str>,
+    ) -> Vec<(String, String)> {
+        self.find_same_platform_epoch1_delegates(
+            target_server_id,
+            target_os,
+            target_arch,
+            required_capability,
+        )
+        .into_iter()
+        .map(|(slug, addr, _)| (slug, addr))
+        .collect()
+    }
+
+    /// Like [`Self::find_same_platform_epoch1_peers_with`], also returning each candidate's
+    /// recorded NodeId so delegation can be pinned to (and capability-proven by) that node.
+    pub(crate) fn find_same_platform_epoch1_delegates(
+        &self,
+        target_server_id: &str,
+        target_os: &str,
+        target_arch: &str,
+        required_capability: Option<&str>,
+    ) -> Vec<(String, String, Option<String>)> {
         if target_os.is_empty()
             || target_os == "unknown"
             || target_arch.is_empty()
@@ -1099,50 +1209,58 @@ impl TmatedEngine {
         };
         let isolated = Self::isolated_server_ids_from(&servers);
         let local_slug = self.mesh.local_server_slug();
-        let mut candidates: Vec<(u8, Option<chrono::DateTime<chrono::Utc>>, String, String)> =
-            servers
-                .into_iter()
-                .filter(|s| {
-                    s.id != "local"
-                        && s.id != local_slug
-                        && s.id != target_server_id
-                        && s.status == ServerStatus::Online
-                        && !self.is_server_isolated_in(&isolated, &s.id, s.node_id.as_deref())
-                        && !self.mesh.is_peer_foreign(
-                            &s.id,
-                            s.node_id.as_deref(),
-                            s.mesh_addr.as_deref(),
-                        )
-                        && s.capabilities.os.eq_ignore_ascii_case(target_os)
-                        && s.capabilities.arch.eq_ignore_ascii_case(target_arch)
-                })
-                .filter_map(|s| {
-                    let addr = s.mesh_addr.filter(|a| !a.trim().is_empty())?;
-                    let mesh_host = addr.rsplit_once(':').map(|(h, _)| {
-                        h.trim_matches(|c| c == '[' || c == ']')
-                            .to_ascii_lowercase()
-                    });
-                    let ssh_host = s
-                        .ssh
-                        .as_ref()
-                        .map(|e| e.hostname.trim().to_ascii_lowercase());
-                    let same_host = target_ssh_host.as_deref().is_some_and(|th| {
-                        mesh_host.as_deref() == Some(th) || ssh_host.as_deref() == Some(th)
-                    });
-                    let rank = if demoted.contains(&s.id) {
-                        4
-                    } else if pref_for_target.as_deref() == Some(s.id.as_str()) {
-                        0
-                    } else if same_host {
-                        1
-                    } else if pref_global.as_deref() == Some(s.id.as_str()) {
-                        2
-                    } else {
-                        3
-                    };
-                    Some((rank, s.last_seen_at, s.id, addr))
-                })
-                .collect();
+        #[allow(clippy::type_complexity)]
+        let mut candidates: Vec<(
+            u8,
+            Option<chrono::DateTime<chrono::Utc>>,
+            String,
+            String,
+            Option<String>,
+        )> = servers
+            .into_iter()
+            .filter(|s| {
+                s.id != "local"
+                    && s.id != local_slug
+                    && s.id != target_server_id
+                    && s.status == ServerStatus::Online
+                    && !self.is_server_isolated_in(&isolated, &s.id, s.node_id.as_deref())
+                    && !self.mesh.is_peer_foreign(
+                        &s.id,
+                        s.node_id.as_deref(),
+                        s.mesh_addr.as_deref(),
+                    )
+                    && s.capabilities.os.eq_ignore_ascii_case(target_os)
+                    && s.capabilities.arch.eq_ignore_ascii_case(target_arch)
+                    && required_capability.is_none_or(|c| s.capabilities.has_mesh_capability(c))
+            })
+            .filter_map(|s| {
+                let addr = s.mesh_addr.filter(|a| !a.trim().is_empty())?;
+                let mesh_host = addr.rsplit_once(':').map(|(h, _)| {
+                    h.trim_matches(|c| c == '[' || c == ']')
+                        .to_ascii_lowercase()
+                });
+                let ssh_host = s
+                    .ssh
+                    .as_ref()
+                    .map(|e| e.hostname.trim().to_ascii_lowercase());
+                let same_host = target_ssh_host.as_deref().is_some_and(|th| {
+                    mesh_host.as_deref() == Some(th) || ssh_host.as_deref() == Some(th)
+                });
+                let rank = if demoted.contains(&s.id) {
+                    4
+                } else if pref_for_target.as_deref() == Some(s.id.as_str()) {
+                    0
+                } else if same_host {
+                    1
+                } else if pref_global.as_deref() == Some(s.id.as_str()) {
+                    2
+                } else {
+                    3
+                };
+                let node_id = s.node_id.filter(|n| !n.trim().is_empty());
+                Some((rank, s.last_seen_at, s.id, addr, node_id))
+            })
+            .collect();
         candidates.sort_by(|a, b| {
             a.0.cmp(&b.0)
                 .then_with(|| b.1.cmp(&a.1))
@@ -1150,7 +1268,7 @@ impl TmatedEngine {
         });
         candidates
             .into_iter()
-            .map(|(_, _, slug, addr)| (slug, addr))
+            .map(|(_, _, slug, addr, node_id)| (slug, addr, node_id))
             .collect()
     }
 
@@ -1161,11 +1279,15 @@ impl TmatedEngine {
         &self,
         peer_slug: &str,
         peer_mesh_addr: &str,
+        peer_node_id: Option<&str>,
+        required_capability: Option<&str>,
         req: ClientRequest,
     ) -> Result<RemoteBootstrapOutcome, DelegateBootstrapError> {
         self.try_delegate_bootstrap_to_peer_with_timeouts(
             peer_slug,
             peer_mesh_addr,
+            peer_node_id,
+            required_capability,
             req,
             DELEGATE_TCP_PROBE_TIMEOUT,
             DELEGATE_DELIVER_TIMEOUT,
@@ -1174,10 +1296,16 @@ impl TmatedEngine {
         .await
     }
 
+    /// With `required_capability`, the request is only written on a fresh stream pinned to
+    /// `peer_node_id` whose own `HelloAck` advertises it; without proof nothing is sent and
+    /// nothing is re-dialed.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn try_delegate_bootstrap_to_peer_with_timeouts(
         &self,
         peer_slug: &str,
         peer_mesh_addr: &str,
+        peer_node_id: Option<&str>,
+        required_capability: Option<&str>,
         req: ClientRequest,
         tcp_probe_timeout: std::time::Duration,
         deliver_timeout: std::time::Duration,
@@ -1204,15 +1332,44 @@ impl TmatedEngine {
                 )));
             }
         }
+        let peer_node_id = peer_node_id.map(str::trim).filter(|n| !n.is_empty());
         let frame = MeshFrame::ForwardRequest {
             origin_node_id: self.node_id.clone(),
             request: Box::new(req),
         };
-        let send_res = match self
-            .mesh
-            .send_frame_phased(peer_mesh_addr, &frame, deliver_timeout, response_timeout)
-            .await
-        {
+        let delivered = match required_capability {
+            // The capability proof and the request share one fresh, NodeId-pinned stream, so
+            // a rollback or redial between them can never reach an unproven process.
+            Some(cap) => {
+                let Some(nid) = peer_node_id else {
+                    return Err(DelegateBootstrapError::Retryable(format!(
+                        "peer `{peer_slug}` has no known NodeId to prove `{cap}`; not delegating"
+                    )));
+                };
+                self.mesh
+                    .send_frame_phased_with_live_capability(
+                        peer_mesh_addr,
+                        nid,
+                        cap,
+                        &frame,
+                        deliver_timeout,
+                        response_timeout,
+                    )
+                    .await
+            }
+            None => {
+                self.mesh
+                    .send_frame_phased_to_node(
+                        peer_mesh_addr,
+                        peer_node_id,
+                        &frame,
+                        deliver_timeout,
+                        response_timeout,
+                    )
+                    .await
+            }
+        };
+        let send_res = match delivered {
             Ok(reply) => Ok(reply),
             Err(tmate_mesh_sync::PhasedFrameError::DeliveryTimedOut) => {
                 self.record_demoted_delegate_peer(peer_slug);
@@ -1622,22 +1779,47 @@ impl TmatedEngine {
             delegated,
             initiator_mesh_addr,
             initiator_join_token,
+            expected_node_id,
         } = args;
         let total_started = std::time::Instant::now();
         let srv_record = self.store.get_server(&server_id).ok().flatten();
-        let ssh = srv_record.as_ref().and_then(|s| s.ssh.clone()).or_else(|| {
-            target_host.as_ref().map(|host| tmate_domain::SshEndpoint {
-                host_alias: server_id.clone(),
-                hostname: host.clone(),
-                user: target_user.clone(),
-                port: target_port,
-                identity_file: None,
-                proxy_jump: None,
-                extra: Default::default(),
-            })
-        });
+        let expected_node_id = expected_node_id.filter(|n| !n.trim().is_empty());
+        let record_node_id = srv_record
+            .as_ref()
+            .and_then(|s| s.node_id.clone())
+            .filter(|n| !n.trim().is_empty());
+        // A pinned request fails closed: a missing record or one without that exact NodeId
+        // (e.g. re-added as SSH-only) must never lend us its unverified SSH endpoint.
+        if let Some(expected) = &expected_node_id
+            && record_node_id.as_ref() != Some(expected)
+        {
+            let now = record_node_id.as_deref().unwrap_or("unidentified");
+            return ClientResponse::Error {
+                code: crate::handlers::updates::ERR_PEER_IDENTITY_MISMATCH.to_string(),
+                message: format!(
+                    "'{server_id}' is now {now}, not the requested node {expected}; refusing to push binaries to another node"
+                ),
+            };
+        }
+        // Mesh pushes are only ever pinned to a known NodeId, never re-resolved by address.
+        let pinned_node_id = expected_node_id.clone().or(record_node_id);
+        // An executor (`delegated`) rejects immediately; an initiator may still delegate to a
+        // peer that holds its own trusted endpoint, but never runs local SSH against it.
+        let (ssh, pinned_ssh_missing) = match bootstrap_ssh_endpoint(
+            &server_id,
+            expected_node_id.as_deref(),
+            srv_record.as_ref().and_then(|s| s.ssh.clone()),
+            target_host.as_deref(),
+            target_user.as_deref(),
+            target_port,
+        ) {
+            Ok(ssh) => (ssh, None),
+            Err(resp) if !delegated => (None, Some(resp)),
+            Err(resp) => return *resp,
+        };
         let prev_ver = srv_record.as_ref().and_then(|s| s.daemon_version.clone());
         let existing_mesh_peer = self.peer_mesh_addr(&server_id);
+        let mesh_push_target = existing_mesh_peer.clone().zip(pinned_node_id);
         let local_token = self
             .mesh
             .create_join_token_for(self.desired_slug_for_server(&server_id));
@@ -1698,8 +1880,16 @@ impl TmatedEngine {
         // Option A (Primary Path): when this node is the initiator (`!delegated`) and target
         // OS/arch differs from local host (cross-platform Foreign update), prefer delegating to
         // an online same-platform Epoch-1 Mesh peer to push directly over its own SSH.
+        let required_delegate_cap = delegation_required_capability(expected_node_id.as_deref());
         let candidate_peers = if !delegated {
-            self.find_same_platform_epoch1_peers(&server_id, &known_os, &known_arch)
+            // A pinned request may only be delegated to executors that enforce the pin
+            // themselves; N-1 peers would silently ignore `expected_node_id`.
+            self.find_same_platform_epoch1_delegates(
+                &server_id,
+                &known_os,
+                &known_arch,
+                required_delegate_cap,
+            )
         } else {
             Vec::new()
         };
@@ -1712,7 +1902,7 @@ impl TmatedEngine {
         let is_cross_platform = !known_os.eq_ignore_ascii_case(std::env::consts::OS)
             || !known_arch.eq_ignore_ascii_case(std::env::consts::ARCH);
         if !delegated && is_cross_platform && !candidate_peers.is_empty() {
-            for (peer_slug, peer_mesh_addr) in &candidate_peers {
+            for (peer_slug, peer_mesh_addr, peer_node_id) in &candidate_peers {
                 tracing::info!(
                     server_id = %server_id,
                     peer_slug = %peer_slug,
@@ -1725,20 +1915,24 @@ impl TmatedEngine {
                 let delegated_token = self
                     .mesh
                     .create_join_token_for(self.desired_slug_for_server(&server_id));
-                let delegated_req = ClientRequest::ExecuteRemoteBootstrap {
-                    server_id: server_id.clone(),
-                    target_os: known_os.clone(),
-                    target_arch: known_arch.clone(),
-                    release_tag: release_tag.clone(),
-                    target_host: ssh.as_ref().map(|s| s.hostname.clone()),
-                    target_user: ssh.as_ref().and_then(|s| s.user.clone()),
-                    target_port: ssh.as_ref().and_then(|s| s.port),
-                    delegated: true,
-                    initiator_mesh_addr: Some(peer_addr.clone()),
-                    initiator_join_token: Some(delegated_token),
-                };
+                let delegated_req = delegated_bootstrap_request(
+                    &server_id,
+                    &known_os,
+                    &known_arch,
+                    release_tag.clone(),
+                    ssh.as_ref(),
+                    peer_addr.clone(),
+                    delegated_token,
+                    expected_node_id.clone(),
+                );
                 match self
-                    .try_delegate_bootstrap_to_peer(peer_slug, peer_mesh_addr, delegated_req)
+                    .try_delegate_bootstrap_to_peer(
+                        peer_slug,
+                        peer_mesh_addr,
+                        peer_node_id.as_deref(),
+                        required_delegate_cap,
+                        delegated_req,
+                    )
                     .await
                 {
                     Ok(delegated_outcome) => {
@@ -1809,6 +2003,11 @@ impl TmatedEngine {
                     }
                 }
             }
+        }
+        if early_outcome.is_none()
+            && let Some(resp) = pinned_ssh_missing
+        {
+            return *resp;
         }
 
         // Check local artifact directory first for known target OS/arch before deciding whether
@@ -2015,13 +2214,15 @@ impl TmatedEngine {
                 };
 
                 // Helper: try pushing a set of binaries over an existing Mesh connection first.
-                let try_mesh_push = |mesh_peer: String,
+                let try_mesh_push = |(mesh_peer, mesh_node): (String, String),
                                      src_dir: PathBuf,
                                      bins: Vec<(String, PathBuf)>,
                                      prev_ver: Option<String>,
                                      server_id: String| async move {
-                    self.upgrade_remote_via_mesh(&server_id, &mesh_peer, &src_dir, &bins, prev_ver)
-                        .await
+                    self.upgrade_remote_via_mesh(
+                        &server_id, &mesh_peer, &mesh_node, &src_dir, &bins, prev_ver,
+                    )
+                    .await
                 };
 
                 if let Some(exec) = existing_join_outcome {
@@ -2096,8 +2297,7 @@ impl TmatedEngine {
                             let mut mesh_outcome: Option<
                                 tmate_ssh_bootstrap::RemoteBootstrapExecution,
                             > = None;
-                            if !is_foreign_peer && let Some(mesh_peer) = existing_mesh_peer.clone()
-                            {
+                            if !is_foreign_peer && let Some(mesh_peer) = mesh_push_target.clone() {
                                 match try_mesh_push(
                                     mesh_peer,
                                     bundle.dir.clone(),
@@ -2123,6 +2323,14 @@ impl TmatedEngine {
                                             msg = %o.message,
                                             "Mesh artifact push did not succeed; falling back to SCP"
                                         );
+                                    }
+                                    Err(MeshOtaError::IdentityMismatch(message)) => {
+                                        return ClientResponse::Error {
+                                            code:
+                                                crate::handlers::updates::ERR_PEER_IDENTITY_MISMATCH
+                                                    .to_string(),
+                                            message,
+                                        };
                                     }
                                     Err(MeshOtaError::UnsupportedByPeer(reason))
                                     | Err(MeshOtaError::Failed(reason)) => {
@@ -2167,8 +2375,7 @@ impl TmatedEngine {
                             let mut mesh_outcome: Option<
                                 tmate_ssh_bootstrap::RemoteBootstrapExecution,
                             > = None;
-                            if !is_foreign_peer && let Some(mesh_peer) = existing_mesh_peer.clone()
-                            {
+                            if !is_foreign_peer && let Some(mesh_peer) = mesh_push_target.clone() {
                                 let src_dir = named_bins[0]
                                     .1
                                     .parent()
@@ -2199,6 +2406,14 @@ impl TmatedEngine {
                                             msg = %o.message,
                                             "Mesh local push did not succeed; falling back to SCP"
                                         );
+                                    }
+                                    Err(MeshOtaError::IdentityMismatch(message)) => {
+                                        return ClientResponse::Error {
+                                            code:
+                                                crate::handlers::updates::ERR_PEER_IDENTITY_MISMATCH
+                                                    .to_string(),
+                                            message,
+                                        };
                                     }
                                     Err(MeshOtaError::UnsupportedByPeer(reason))
                                     | Err(MeshOtaError::Failed(reason)) => {
@@ -2429,8 +2644,7 @@ impl TmatedEngine {
                                                 let mut mesh_out: Option<
                                                     tmate_ssh_bootstrap::RemoteBootstrapExecution,
                                                 > = None;
-                                                if let Some(mesh_peer) = existing_mesh_peer.clone()
-                                                {
+                                                if let Some(mesh_peer) = mesh_push_target.clone() {
                                                     match try_mesh_push(
                                                         mesh_peer,
                                                         tmp_dir.clone(),
@@ -2460,6 +2674,16 @@ impl TmatedEngine {
                                                                 msg = %o.message,
                                                                 "Mesh relay push did not succeed; falling back to SCP"
                                                             );
+                                                        }
+                                                        Err(MeshOtaError::IdentityMismatch(
+                                                            message,
+                                                        )) => {
+                                                            let _ =
+                                                                std::fs::remove_dir_all(&tmp_dir);
+                                                            return ClientResponse::Error {
+                                                                code: crate::handlers::updates::ERR_PEER_IDENTITY_MISMATCH.to_string(),
+                                                                message,
+                                                            };
                                                         }
                                                         Err(MeshOtaError::UnsupportedByPeer(
                                                             reason,

@@ -2,6 +2,7 @@
 //! and talks strictly to the local auto-spawned `tmated`.
 
 mod todo;
+mod upgrade;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
@@ -255,6 +256,8 @@ enum Commands {
     },
     /// Inspect local, sanitized Layer 1/2 Agent Hook & MCP diagnostics.
     Diagnostics,
+    /// Upgrade `tmated` on this or a peer server, or inspect upgrade status / available updates.
+    Upgrade(upgrade::UpgradeArgs),
 }
 
 #[derive(Debug, Subcommand)]
@@ -751,6 +754,10 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             run_logs_command(&log_path, lines, follow, path, cli.json).await?;
         }
         Commands::Todo { action } => todo::run(&client, action, cli.json).await?,
+        Commands::Upgrade(args) => {
+            // Boxed so this arm never grows `run`'s poll frame (see `main`).
+            Box::pin(upgrade::run(&client, args, cli.json)).await?;
+        }
         Commands::Diagnostics => {
             let snap = client.get_agent_diagnostics().await?;
             if cli.json {
@@ -2745,6 +2752,83 @@ async fn run_evolve_sandbox_trial(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn upgrade_action(args: &[&str]) -> anyhow::Result<upgrade::UpgradeAction> {
+        let cli = Cli::try_parse_from(["tmate", "upgrade"].iter().chain(args))?;
+        match cli.cmd {
+            Commands::Upgrade(a) => a.into_action(),
+            other => panic!("expected upgrade, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn upgrade_command_parses_trigger_status_and_check_forms() {
+        use upgrade::{UpgradeAction, UpgradeSourceArg};
+        assert_eq!(
+            upgrade_action(&[]).unwrap(),
+            UpgradeAction::Trigger {
+                server: None,
+                source: UpgradeSourceArg::Auto,
+                local_bin_dir: None,
+                tag: None,
+                dry_run: false,
+            }
+        );
+        assert_eq!(
+            upgrade_action(&[
+                "bmg-dev",
+                "--source",
+                "local",
+                "--local-bin-dir",
+                "/b",
+                "--tag",
+                "v0.4.1",
+                "--dry-run"
+            ])
+            .unwrap(),
+            UpgradeAction::Trigger {
+                server: Some("bmg-dev".into()),
+                source: UpgradeSourceArg::Local,
+                local_bin_dir: Some("/b".into()),
+                tag: Some("v0.4.1".into()),
+                dry_run: true,
+            }
+        );
+        for args in [&["status", "bmg-dev"][..], &["--status", "bmg-dev"]] {
+            assert_eq!(
+                upgrade_action(args).unwrap(),
+                UpgradeAction::Status {
+                    server: Some("bmg-dev".into())
+                }
+            );
+        }
+        assert_eq!(
+            upgrade_action(&["status"]).unwrap(),
+            UpgradeAction::Status { server: None }
+        );
+        for args in [&["check", "--refresh"][..], &["--check", "--refresh"]] {
+            assert_eq!(
+                upgrade_action(args).unwrap(),
+                UpgradeAction::Check { refresh: true }
+            );
+        }
+    }
+
+    #[test]
+    fn upgrade_command_rejects_conflicting_flags() {
+        for args in [
+            &["--status", "--check"][..],
+            &["--status", "--dry-run"],
+            &["--check", "bmg-dev"],
+            &["--check", "--tag", "v1"],
+            &["--refresh"],
+            &["--source", "nightly"],
+            &["status", "--dry-run"],
+            &["--source", "github", "--local-bin-dir", "/b"],
+        ] {
+            assert!(upgrade_action(args).is_err(), "{args:?} must be rejected");
+        }
+    }
 
     #[test]
     fn child_wait_rows_report_task_state_per_child() {

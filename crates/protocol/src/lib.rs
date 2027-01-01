@@ -309,6 +309,12 @@ pub enum ClientRequest {
         /// so the target pairs directly with the initiator without changing the Mesh trust model.
         #[serde(default)]
         initiator_join_token: Option<String>,
+        /// Stable `NodeId` the initiator pinned for this target. A delegated executor must only
+        /// act on its own record carrying exactly this NodeId (fail-closed with
+        /// `peer_identity_mismatch` otherwise). Only sent to peers advertising
+        /// `MESH_CAP_PINNED_BOOTSTRAP`, since N-1 executors would ignore it.
+        #[serde(default)]
+        expected_node_id: Option<String>,
     },
     /// Push local compiled binaries (`tmated`, `tmate-runner`, `tmate`) over SCP,
     /// start remote `tmated`, and join it to this Mesh (for dev/air-gapped workflows).
@@ -1126,6 +1132,15 @@ pub fn default_runner_control_capabilities() -> Vec<String> {
     let mut caps = crate::l0::default_control_capabilities();
     caps.push(CAP_SCROLLBACK_PAGING.to_string());
     caps.push(CAP_AGENT_DELIVERY_ACK.to_string());
+    caps
+}
+
+/// `control_capabilities` a `tmated` advertises in Mesh `HelloAck`: the L0 set plus business
+/// capabilities that must be proven by the live peer process rather than its persisted record.
+/// Kept separate from `l0::default_control_capabilities()` so L0 golden snapshots stay untouched.
+pub fn default_mesh_control_capabilities() -> Vec<String> {
+    let mut caps = crate::l0::default_control_capabilities();
+    caps.push(tmate_domain::MESH_CAP_PINNED_BOOTSTRAP.to_string());
     caps
 }
 

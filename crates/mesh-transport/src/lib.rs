@@ -562,6 +562,68 @@ impl TlsMeshTransport {
         self.push_pooled_conn(peer_addr, expected_node_id, tls, peer_node_id);
         Ok((reply, verified_id))
     }
+
+    /// Like [`Self::send_and_recv_pinned_phased`], but first exchanges `handshake` on the same
+    /// fresh stream pinned to `expected_node_id` and writes `frame` only when `accept` approves
+    /// that reply, so a precondition proven by the handshake can never be carried over to a
+    /// different connection. Never redials.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_after_handshake_phased<F>(
+        &self,
+        peer_addr: &str,
+        expected_node_id: &str,
+        handshake: &MeshFrame,
+        accept: F,
+        frame: &MeshFrame,
+        deliver_timeout: std::time::Duration,
+        response_timeout: std::time::Duration,
+    ) -> Result<(MeshFrame, String), PhasedSendError>
+    where
+        F: FnOnce(&MeshFrame) -> Result<(), String>,
+    {
+        let deliver_res = tokio::time::timeout(deliver_timeout, async {
+            let (mut tls, peer_node_id) = self
+                .connect_fresh(peer_addr, Some(expected_node_id))
+                .await
+                .map_err(Err)?;
+            if peer_node_id != expected_node_id {
+                return Err(Err(MeshTransportError::PeerPinMismatch {
+                    expected: expected_node_id.to_string(),
+                }));
+            }
+            write_frame(&mut tls, handshake)
+                .await
+                .map_err(|e| Err(e.into()))?;
+            let ack: MeshFrame = read_frame(&mut tls).await.map_err(|e| Err(e.into()))?;
+            accept(&ack).map_err(Ok)?;
+            write_frame(&mut tls, frame)
+                .await
+                .map_err(|e| Err(e.into()))?;
+            Ok::<_, Result<String, MeshTransportError>>((tls, peer_node_id))
+        })
+        .await;
+        let (mut tls, peer_node_id) = match deliver_res {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(Ok(reason))) => return Err(PhasedSendError::HandshakeRejected(reason)),
+            Ok(Err(Err(e))) => return Err(PhasedSendError::DeliveryFailed(e)),
+            Err(_) => return Err(PhasedSendError::DeliveryTimeout),
+        };
+        let reply: MeshFrame = match tokio::time::timeout(
+            response_timeout,
+            read_frame::<_, MeshFrame>(&mut tls),
+        )
+        .await
+        {
+            Ok(Ok(reply)) => reply,
+            Ok(Err(e)) => {
+                return Err(PhasedSendError::ResponseFailed(
+                    MeshTransportError::Protocol(e),
+                ));
+            }
+            Err(_) => return Err(PhasedSendError::ResponseTimeout),
+        };
+        Ok((reply, peer_node_id))
+    }
 }
 
 /// Failure classification for [`TlsMeshTransport::send_and_recv_pinned_phased`].
@@ -575,6 +637,8 @@ pub enum PhasedSendError {
     ResponseTimeout,
     /// Transport/protocol error while reading the reply frame after delivery.
     ResponseFailed(MeshTransportError),
+    /// The handshake reply on the delivery stream did not satisfy the caller; nothing was sent.
+    HandshakeRejected(String),
 }
 
 impl MeshTransport for TlsMeshTransport {

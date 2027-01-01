@@ -182,6 +182,8 @@ pub(crate) fn find_local_server_binaries() -> Vec<PathBuf> {
 pub(crate) enum MeshOtaError {
     UnsupportedByPeer(String),
     Failed(String),
+    /// A different node answered at the target's Mesh address: never fall back to another route.
+    IdentityMismatch(String),
 }
 
 pub(crate) fn is_allowed_upgrade_binary(name: &str) -> bool {
@@ -461,8 +463,10 @@ pub(crate) fn stage_candidates_aliasing_install_dir(
 }
 
 pub(crate) fn parse_semver_tuple(raw: &str) -> Option<(u64, u64, u64)> {
+    // Build versions carry `+<sha>` and/or a ` (<build time>)` suffix; only the leading
+    // `MAJOR.MINOR.PATCH` is compared.
     let trimmed = raw.trim().trim_start_matches(['v', 'V']);
-    let core = trimmed.split(['-', '+']).next()?;
+    let core = trimmed.split([' ', '-', '+']).next()?;
     let mut parts = core.split('.');
     let major = parts.next()?.parse::<u64>().ok()?;
     let minor = parts.next()?.parse::<u64>().ok()?;

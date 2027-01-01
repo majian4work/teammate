@@ -2940,25 +2940,32 @@ impl TmatedEngine {
                 dry_run,
             } => {
                 let target = server_id.unwrap_or_else(|| "local".to_string());
-                if dry_run {
-                    return L0Response::UpgradeResult {
-                        target,
-                        upgraded: false,
-                        strategy: L0_STRATEGY_DRY_RUN.to_string(),
-                        previous_version: Some(DAEMON_VERSION.to_string()),
-                        new_version: target_version,
-                        dry_run: true,
-                        message: "dry-run upgrade plan validated".to_string(),
-                    };
-                }
                 let parsed_source = match source.as_deref() {
                     Some("github_release") => UpdateSource::GithubRelease,
                     Some("local_copy") | Some("local_build") => UpdateSource::LocalCopy,
                     _ => UpdateSource::Auto,
                 };
+                if dry_run {
+                    return self
+                        .handle_l0_upgrade_dry_run(
+                            target,
+                            parsed_source,
+                            local_bin_dir,
+                            target_version,
+                            artifact_url
+                                .as_deref()
+                                .is_some_and(|s| !s.trim().is_empty()),
+                        )
+                        .await;
+                }
                 // C5: For remote peers with a Mesh address (including incompatible peers in
                 // L0 control-only sessions), try L0 `MeshFrame::ControlUpgrade` first so the
-                // target's own `tmated` downloads its native OS/arch artifact.
+                // target's own `tmated` downloads its native OS/arch artifact. The frame is
+                // pinned to the target record's `NodeId`: a different node answering at that
+                // address is an error, never a fallback.
+                // NodeId the Mesh attempt bound `target` to; every fallback below must reach the
+                // same machine.
+                let mut bound_node_id: Option<String> = None;
                 if target != "local"
                     && target != self.node_id
                     && matches!(
@@ -2966,50 +2973,42 @@ impl TmatedEngine {
                         UpdateSource::Auto | UpdateSource::GithubRelease
                     )
                 {
-                    let incomp = self.mesh.list_incompatible_peers().into_iter().find(|p| {
-                        p.server_id == target || p.display_name == target || p.node_id == target
-                    });
                     // Foreign peers do not speak Epoch 1 L0; skip Mesh ControlUpgrade and go
                     // straight to SSH reinstall via `handle_upgrade_node`.
-                    let peer_mesh_addr = if incomp.as_ref().is_some_and(|p| p.foreign) {
-                        None
-                    } else {
-                        incomp
-                            .map(|p| (p.mesh_addr, Some(p.app_version)))
-                            .or_else(|| {
-                                self.store.list_servers().ok().and_then(|list| {
-                                    list.into_iter()
-                                        .find(|s| {
-                                            s.id == target
-                                                || s.server_slug.as_deref() == Some(target.as_str())
-                                                || s.node_id.as_deref() == Some(target.as_str())
-                                        })
-                                        .and_then(|s| s.mesh_addr.map(|a| (a, s.daemon_version)))
-                                })
-                            })
-                    };
-                    if let Some((mesh_addr, prev_ver)) = peer_mesh_addr {
+                    if let Some(route) =
+                        self.resolve_peer_mesh_route(&target).filter(|r| !r.foreign)
+                    {
+                        bound_node_id = Some(route.node_id.clone());
                         let frame = MeshFrame::ControlUpgrade {
                             target_version: target_version.clone(),
                             artifact_url: artifact_url.clone(),
                             sha256: sha256.clone(),
                             dry_run: false,
                         };
-                        if let Ok(MeshFrame::ControlUpgradeAck {
-                            accepted: true,
-                            strategy,
-                            message,
-                        }) = self.mesh.send_frame(&mesh_addr, &frame).await
+                        match self
+                            .mesh
+                            .send_frame_to_node(&route.mesh_addr, Some(&route.node_id), &frame)
+                            .await
                         {
-                            return L0Response::UpgradeResult {
-                                target,
-                                upgraded: true,
+                            Ok(MeshFrame::ControlUpgradeAck {
+                                accepted: true,
                                 strategy,
-                                previous_version: prev_ver,
-                                new_version: target_version,
-                                dry_run: false,
                                 message,
-                            };
+                            }) => {
+                                return L0Response::UpgradeResult {
+                                    target,
+                                    upgraded: true,
+                                    strategy,
+                                    previous_version: route.previous_version,
+                                    new_version: target_version,
+                                    dry_run: false,
+                                    message,
+                                };
+                            }
+                            Err(e) if e.is_peer_identity_mismatch() => {
+                                return crate::handlers::peer_route_error(&route, &e);
+                            }
+                            _ => {}
                         }
                     }
                 }
@@ -3039,7 +3038,13 @@ impl TmatedEngine {
                     };
                 }
                 match self
-                    .handle_upgrade_node(target, parsed_source, local_bin_dir, target_version)
+                    .handle_upgrade_node_pinned(
+                        target,
+                        parsed_source,
+                        local_bin_dir,
+                        target_version,
+                        bound_node_id,
+                    )
                     .await
                 {
                     Ok(outcome) => L0Response::UpgradeResult {
@@ -3196,6 +3201,7 @@ impl TmatedEngine {
                     delegated,
                     initiator_mesh_addr,
                     initiator_join_token,
+                    expected_node_id,
                 } => {
                     self.handle_execute_remote_bootstrap(
                         crate::handlers::servers::ExecuteRemoteBootstrapArgs {
@@ -3209,6 +3215,7 @@ impl TmatedEngine {
                             delegated,
                             initiator_mesh_addr,
                             initiator_join_token,
+                            expected_node_id,
                         },
                     )
                     .await
@@ -6844,6 +6851,7 @@ pub(crate) mod env_sync_tests {
                 delegated: false,
                 initiator_mesh_addr: None,
                 initiator_join_token: None,
+                expected_node_id: None,
             })
             .await;
         match resp {
@@ -7445,12 +7453,15 @@ HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Internet Settings
             delegated: true,
             initiator_mesh_addr: None,
             initiator_join_token: None,
+            expected_node_id: None,
         };
         let started = std::time::Instant::now();
         let res = engine
             .try_delegate_bootstrap_to_peer_with_timeouts(
                 "dvt02",
                 &stalled_addr,
+                None,
+                None,
                 req.clone(),
                 std::time::Duration::from_millis(500),
                 std::time::Duration::from_millis(250),
@@ -7495,6 +7506,8 @@ HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Internet Settings
             .try_delegate_bootstrap_to_peer_with_timeouts(
                 "dead-peer",
                 &closed_addr,
+                None,
+                None,
                 req,
                 std::time::Duration::from_millis(500),
                 std::time::Duration::from_millis(250),
@@ -7517,6 +7530,290 @@ HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Internet Settings
             .is_none(),
             "unreachable peer pre-probe failure must allow fallback"
         );
+    }
+
+    /// Fake mTLS delegate advertising `control_capabilities` in every `HelloAck`; counts the
+    /// `ForwardRequest`s it receives and answers them with an error.
+    async fn spawn_capability_peer(
+        control_capabilities: Vec<String>,
+    ) -> (
+        String,
+        String,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        let peer_id = tmate_mesh_transport::NodeIdentity::generate_ephemeral().unwrap();
+        let peer_node_id = peer_id.node_id.clone();
+        let (listener, sock_addr) =
+            tmate_mesh_transport::bind_tls_mesh_listener("127.0.0.1:0", &peer_id)
+                .await
+                .unwrap();
+        let forwarded = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let forwarded_srv = std::sync::Arc::clone(&forwarded);
+        let nid = peer_node_id.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    continue;
+                };
+                let nid = nid.clone();
+                let caps = control_capabilities.clone();
+                let forwarded = std::sync::Arc::clone(&forwarded_srv);
+                tokio::spawn(async move {
+                    while let Ok(frame) =
+                        tmate_protocol::read_frame::<_, tmate_protocol::MeshFrame>(&mut stream)
+                            .await
+                    {
+                        let reply = match frame {
+                            tmate_protocol::MeshFrame::Hello { .. } => {
+                                tmate_protocol::MeshFrame::HelloAck {
+                                    epoch: tmate_protocol::EPOCH,
+                                    l0_version: tmate_protocol::L0_VERSION,
+                                    l0_supported: tmate_protocol::L0_SUPPORTED,
+                                    protocol_version: tmate_protocol::PROTOCOL_VERSION,
+                                    min_supported_protocol:
+                                        tmate_protocol::MIN_COMPAT_PROTOCOL_VERSION,
+                                    app_version: "0.4.0".into(),
+                                    node_id: nid.clone(),
+                                    control_capabilities: caps.clone(),
+                                    assigned_server_slug: None,
+                                    control_only: false,
+                                    reason: None,
+                                }
+                            }
+                            tmate_protocol::MeshFrame::ForwardRequest { .. } => {
+                                forwarded.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                tmate_protocol::MeshFrame::ForwardResponse {
+                                    response: Box::new(ClientResponse::Error {
+                                        code: "test".into(),
+                                        message: "fake delegate".into(),
+                                    }),
+                                }
+                            }
+                            _ => continue,
+                        };
+                        if tmate_protocol::write_frame(&mut stream, &reply)
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        (sock_addr.to_string(), peer_node_id, forwarded)
+    }
+
+    #[tokio::test]
+    async fn pinned_delegation_requires_live_capability_proof_from_pinned_node() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = DaemonConfig {
+            data_dir: tmp.path().join("data"),
+            config_dir: tmp.path().join("cfg"),
+            ipc_endpoint: tmp.path().join("tm.sock").to_string_lossy().into_owned(),
+            mesh_listen_addr: "127.0.0.1:0".into(),
+            sandbox_mode: true,
+            node_name: Some("majian-mobl".into()),
+            runner_binary: None,
+            repo_root_hint: None,
+        };
+        let engine = TmatedEngine::initialize(cfg).await.unwrap();
+        let cap = Some(tmate_domain::MESH_CAP_PINNED_BOOTSTRAP);
+        let req = crate::handlers::servers::delegated_bootstrap_request(
+            "target",
+            "linux",
+            "x86_64",
+            None,
+            None,
+            "127.0.0.1:1".into(),
+            "tok".into(),
+            Some("node-target".into()),
+        );
+        let delegate = |addr: String, nid: Option<String>| {
+            let engine = &engine;
+            let req = req.clone();
+            async move {
+                engine
+                    .try_delegate_bootstrap_to_peer_with_timeouts(
+                        "delegate",
+                        &addr,
+                        nid.as_deref(),
+                        cap,
+                        req,
+                        std::time::Duration::from_secs(2),
+                        std::time::Duration::from_secs(2),
+                        std::time::Duration::from_secs(5),
+                    )
+                    .await
+            }
+        };
+
+        // Same identity rolled back to N-1: its live HelloAck no longer proves the capability,
+        // whatever our cached `ServerRecord` says, so the pinned request is never forwarded.
+        let (old_addr, old_nid, old_forwarded) =
+            spawn_capability_peer(tmate_protocol::default_control_capabilities()).await;
+        let err = delegate(old_addr.clone(), Some(old_nid))
+            .await
+            .expect_err("N-1 delegate must not receive a pinned request");
+        assert!(
+            matches!(
+                err,
+                crate::handlers::servers::DelegateBootstrapError::Retryable(_)
+            ),
+            "{err:?}"
+        );
+        assert_eq!(old_forwarded.load(std::sync::atomic::Ordering::SeqCst), 0);
+        // No NodeId to prove against: nothing is sent either.
+        assert!(delegate(old_addr, None).await.is_err());
+        assert_eq!(old_forwarded.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // A capable live process is only reached when it is the pinned NodeId.
+        let (new_addr, new_nid, new_forwarded) =
+            spawn_capability_peer(tmate_protocol::default_mesh_control_capabilities()).await;
+        assert!(
+            delegate(new_addr.clone(), Some("node-someone-else".into()))
+                .await
+                .is_err()
+        );
+        assert_eq!(new_forwarded.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let err = delegate(new_addr, Some(new_nid))
+            .await
+            .expect_err("fake delegate answers with an error");
+        assert!(err.message().contains("fake delegate"), "{err:?}");
+        assert_eq!(new_forwarded.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// Same certificate rolled back to N-1 between connections: only the first accepted
+    /// connection's `HelloAck` advertises `pinned_bootstrap`; every request frame answers
+    /// `Unsupported` (which would tempt a redial). A pinned request may only ever be written on
+    /// a connection whose own `HelloAck` proved the capability, and is never re-sent.
+    #[tokio::test]
+    async fn pinned_delegation_never_reuses_a_capability_proof_across_connections() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = DaemonConfig {
+            data_dir: tmp.path().join("data"),
+            config_dir: tmp.path().join("cfg"),
+            ipc_endpoint: tmp.path().join("tm.sock").to_string_lossy().into_owned(),
+            mesh_listen_addr: "127.0.0.1:0".into(),
+            sandbox_mode: true,
+            node_name: Some("majian-mobl".into()),
+            runner_binary: None,
+            repo_root_hint: None,
+        };
+        let engine = TmatedEngine::initialize(cfg).await.unwrap();
+        let peer_id = tmate_mesh_transport::NodeIdentity::generate_ephemeral().unwrap();
+        let peer_nid = peer_id.node_id.clone();
+        let (listener, sock_addr) =
+            tmate_mesh_transport::bind_tls_mesh_listener("127.0.0.1:0", &peer_id)
+                .await
+                .unwrap();
+        let conns = std::sync::Arc::new(AtomicUsize::new(0));
+        let proven_forwards = std::sync::Arc::new(AtomicUsize::new(0));
+        let unproven_forwards = std::sync::Arc::new(AtomicUsize::new(0));
+        let (conns_srv, proven_srv, unproven_srv) = (
+            std::sync::Arc::clone(&conns),
+            std::sync::Arc::clone(&proven_forwards),
+            std::sync::Arc::clone(&unproven_forwards),
+        );
+        let nid = peer_nid.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    continue;
+                };
+                let capable = conns_srv.fetch_add(1, Ordering::SeqCst) == 0;
+                let (nid, proven_srv, unproven_srv) = (
+                    nid.clone(),
+                    std::sync::Arc::clone(&proven_srv),
+                    std::sync::Arc::clone(&unproven_srv),
+                );
+                tokio::spawn(async move {
+                    let mut proven = false;
+                    while let Ok(frame) =
+                        tmate_protocol::read_frame::<_, tmate_protocol::MeshFrame>(&mut stream)
+                            .await
+                    {
+                        let reply = match frame {
+                            tmate_protocol::MeshFrame::Hello { .. } => {
+                                proven = capable;
+                                tmate_protocol::MeshFrame::HelloAck {
+                                    epoch: tmate_protocol::EPOCH,
+                                    l0_version: tmate_protocol::L0_VERSION,
+                                    l0_supported: tmate_protocol::L0_SUPPORTED,
+                                    protocol_version: tmate_protocol::PROTOCOL_VERSION,
+                                    min_supported_protocol:
+                                        tmate_protocol::MIN_COMPAT_PROTOCOL_VERSION,
+                                    app_version: "0.4.0".into(),
+                                    node_id: nid.clone(),
+                                    control_capabilities: if capable {
+                                        tmate_protocol::default_mesh_control_capabilities()
+                                    } else {
+                                        tmate_protocol::default_control_capabilities()
+                                    },
+                                    assigned_server_slug: None,
+                                    control_only: false,
+                                    reason: None,
+                                }
+                            }
+                            tmate_protocol::MeshFrame::ForwardRequest { .. } => {
+                                if proven {
+                                    proven_srv.fetch_add(1, Ordering::SeqCst);
+                                } else {
+                                    unproven_srv.fetch_add(1, Ordering::SeqCst);
+                                }
+                                tmate_protocol::MeshFrame::Unsupported {
+                                    message: "rolled back".into(),
+                                }
+                            }
+                            _ => continue,
+                        };
+                        if tmate_protocol::write_frame(&mut stream, &reply)
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        let req = crate::handlers::servers::delegated_bootstrap_request(
+            "target",
+            "linux",
+            "x86_64",
+            None,
+            None,
+            "127.0.0.1:1".into(),
+            "tok".into(),
+            Some("node-target".into()),
+        );
+        let err = engine
+            .try_delegate_bootstrap_to_peer_with_timeouts(
+                "delegate",
+                &sock_addr.to_string(),
+                Some(&peer_nid),
+                Some(tmate_domain::MESH_CAP_PINNED_BOOTSTRAP),
+                req,
+                std::time::Duration::from_secs(2),
+                std::time::Duration::from_secs(2),
+                std::time::Duration::from_secs(5),
+            )
+            .await
+            .expect_err("a rolled-back delegate answers Unsupported");
+        assert!(
+            matches!(
+                err,
+                crate::handlers::servers::DelegateBootstrapError::Retryable(_)
+            ),
+            "{err:?}"
+        );
+        assert_eq!(
+            unproven_forwards.load(Ordering::SeqCst),
+            0,
+            "a pinned request reached a connection that never proved the capability"
+        );
+        assert_eq!(proven_forwards.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
@@ -7598,11 +7895,14 @@ HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Internet Settings
             delegated: true,
             initiator_mesh_addr: None,
             initiator_join_token: None,
+            expected_node_id: None,
         };
         let err = engine
             .try_delegate_bootstrap_to_peer_with_timeouts(
                 "slow-peer",
                 &peer_addr,
+                None,
+                None,
                 req,
                 std::time::Duration::from_secs(2),
                 std::time::Duration::from_secs(2),
@@ -7704,11 +8004,14 @@ HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Internet Settings
             delegated: true,
             initiator_mesh_addr: None,
             initiator_join_token: None,
+            expected_node_id: None,
         };
         let err = engine
             .try_delegate_bootstrap_to_peer_with_timeouts(
                 "drop-peer",
                 &peer_addr,
+                None,
+                None,
                 req,
                 std::time::Duration::from_secs(2),
                 std::time::Duration::from_secs(2),

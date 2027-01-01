@@ -101,7 +101,12 @@ fn assert_no_crash(args: &[&str], out: &Output) {
 
 #[test]
 fn version_and_help_run_within_a_small_main_stack() {
-    for args in [&["--version"][..], &["--help"], &["team", "post", "--help"]] {
+    for args in [
+        &["--version"][..],
+        &["--help"],
+        &["team", "post", "--help"],
+        &["upgrade", "--help"],
+    ] {
         let out = run_tmate(args);
         assert_no_crash(args, &out);
         assert!(out.status.success(), "tmate {args:?}: {:?}", out.status);

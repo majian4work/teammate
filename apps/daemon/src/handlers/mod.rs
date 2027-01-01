@@ -7,4 +7,5 @@ pub(crate) mod panes;
 pub(crate) mod servers;
 pub(crate) mod todos;
 mod updates;
+pub(crate) use updates::peer_route_error;
 mod workspaces;

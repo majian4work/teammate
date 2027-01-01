@@ -25,7 +25,156 @@ fn write_upgrade_in_progress_marker(
     }
 }
 
+/// Remote L0 control target resolved from one record: the address is only where to dial,
+/// `node_id` is who must answer.
+pub(crate) struct PeerMeshRoute {
+    pub(crate) name: String,
+    pub(crate) mesh_addr: String,
+    pub(crate) node_id: String,
+    pub(crate) previous_version: Option<String>,
+    pub(crate) foreign: bool,
+}
+
+pub(crate) const ERR_PEER_IDENTITY_MISMATCH: &str = "peer_identity_mismatch";
+pub(crate) const ERR_SOURCE_UNAVAILABLE: &str = "source_unavailable";
+pub(crate) const ERR_RELEASE_NOT_FOUND: &str = "release_not_found";
+
+/// Dry-run release-asset check: a missing asset (404) is refused exactly as the real download
+/// would fail; an unreachable probe is not decisive (the real run may use another network path).
+async fn check_release_asset(archive_url: &str, tag: &str) -> Result<(), (String, String)> {
+    let url = archive_url.to_string();
+    let probe = tokio::task::spawn_blocking(move || probe_github_release_asset_status(&url))
+        .await
+        .unwrap_or(ReleaseAssetProbe::Unreachable);
+    if probe == ReleaseAssetProbe::NotFound {
+        return Err((
+            ERR_RELEASE_NOT_FOUND.to_string(),
+            format!("release {tag} has no asset at {archive_url}"),
+        ));
+    }
+    Ok(())
+}
+
+/// L0 error for a failed pinned Mesh send; an identity mismatch is reported distinctly so no
+/// caller mistakes another node's answer (or silence) for the requested node's.
+pub(crate) fn peer_route_error(
+    route: &PeerMeshRoute,
+    err: &tmate_mesh_sync::MeshSyncError,
+) -> L0Response {
+    if err.is_peer_identity_mismatch() {
+        L0Response::Error {
+            code: ERR_PEER_IDENTITY_MISMATCH.to_string(),
+            message: format!(
+                "the node answering at {} is not '{}' ({}); refusing to act on another node",
+                route.mesh_addr, route.name, route.node_id
+            ),
+        }
+    } else {
+        L0Response::Error {
+            code: "mesh_error".to_string(),
+            message: err.to_string(),
+        }
+    }
+}
+
+pub(crate) const ERR_DOWNGRADE_REFUSED: &str = "downgrade_refused";
+
+/// Why installing release `tag` over the running daemon is refused, if it is a downgrade.
+/// Shared by the real local release upgrade and every dry-run that plans one.
+pub(crate) fn release_downgrade_refusal(tag: &str) -> Option<String> {
+    downgrade_refusal_from(DAEMON_VERSION, tag)
+}
+
+/// `current` is a full build version (`0.4.0+abc1234 (2026-12-28 15:46Z)`, or
+/// `0.4.0 (2026-12-28 15:46Z)` when built without git metadata).
+fn downgrade_refusal_from(current: &str, tag: &str) -> Option<String> {
+    match (parse_semver_tuple(current), parse_semver_tuple(tag)) {
+        (Some(cur), Some(tgt)) if tgt < cur => Some(format!(
+            "Refusing downgrade from v{current} to {tag}; use ControlRollback to restore *.prev"
+        )),
+        _ => None,
+    }
+}
+
 impl TmatedEngine {
+    /// Archive and checksums URLs the local release upgrade downloads for `tag` (the Desktop
+    /// bundle when `tmate-desktop` is installed next to `tmated`).
+    fn local_release_archive_urls(&self, tag: &str, install_dir: &Path) -> (String, String) {
+        let plan = build_github_release_plan(
+            "local",
+            None,
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            tag,
+            &self.advertise_mesh_addr(),
+            "",
+        );
+        let desktop_bin = if cfg!(windows) {
+            "tmate-desktop.exe"
+        } else {
+            "tmate-desktop"
+        };
+        let url = if install_dir.join(desktop_bin).is_file() {
+            plan.archive_url.replace("tmate-server-", "tmate-desktop-")
+        } else {
+            plan.archive_url
+        };
+        (url, plan.checksums_url)
+    }
+
+    /// Dry-run of `handle_local_release_upgrade`: the same tag resolution, downgrade refusal
+    /// and release-asset check, without downloading or installing. Returns the plan message.
+    pub(crate) async fn dry_run_local_release(
+        &self,
+        release_tag: Option<String>,
+        has_artifact_url: bool,
+    ) -> Result<String, (String, String)> {
+        let install_dir = self.resolve_install_bin_dir();
+        check_install_dir_writable(&install_dir)
+            .map_err(|msg| (ERR_INSTALL_DIR_NOT_WRITABLE.to_string(), msg))?;
+        let raw_tag = release_tag
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("latest")
+            .to_string();
+        let tag = if raw_tag.eq_ignore_ascii_case("latest") && !has_artifact_url {
+            let allow_gh = self.is_github_cli_fallback_allowed();
+            match tokio::task::spawn_blocking(move || fetch_latest_github_release(allow_gh)).await {
+                Ok(Ok((tag, _))) => tag,
+                Ok(Err(e)) => {
+                    return Err((
+                        ERR_SOURCE_UNAVAILABLE.to_string(),
+                        format!("Failed to resolve 'latest' release tag: {e}"),
+                    ));
+                }
+                Err(e) => {
+                    return Err((
+                        ERR_SOURCE_UNAVAILABLE.to_string(),
+                        format!("Failed to resolve 'latest' release tag: {e}"),
+                    ));
+                }
+            }
+        } else {
+            raw_tag
+        };
+        if let Some(message) = release_downgrade_refusal(&tag) {
+            return Err((ERR_DOWNGRADE_REFUSED.to_string(), message));
+        }
+        if has_artifact_url {
+            return Ok(format!(
+                "would install release {tag} from the given artifact URL into {}",
+                install_dir.display()
+            ));
+        }
+        let (archive_url, _) = self.local_release_archive_urls(&tag, &install_dir);
+        check_release_asset(&archive_url, &tag).await?;
+        Ok(format!(
+            "would install release {tag} into {}",
+            install_dir.display()
+        ))
+    }
+
     pub(crate) fn resolve_install_bin_dir(&self) -> PathBuf {
         let running_dir = initial_current_exe()
             .filter(|_| is_real_daemon_process())
@@ -216,28 +365,269 @@ impl TmatedEngine {
         serde_json::from_slice(clean).ok()
     }
 
-    pub(crate) fn resolve_peer_mesh_addr(&self, target: &str) -> Option<(String, String)> {
-        if let Some(p) = self
-            .mesh
-            .list_incompatible_peers()
-            .into_iter()
-            .find(|p| p.server_id == target || p.display_name == target || p.node_id == target)
-        {
-            return Some((p.display_name, p.mesh_addr));
+    /// `ControlUpgrade { dry_run: true }`: resolves the target and checks the source and
+    /// preconditions exactly as the real upgrade would, without downloading, copying, or
+    /// restarting anything. Anything the real run would refuse is an `Error` here too.
+    pub(crate) async fn handle_l0_upgrade_dry_run(
+        &self,
+        target: String,
+        source: UpdateSource,
+        local_bin_dir: Option<String>,
+        target_version: Option<String>,
+        has_artifact_url: bool,
+    ) -> L0Response {
+        let planned = |target: String, previous_version: Option<String>, message: String| {
+            L0Response::UpgradeResult {
+                target,
+                upgraded: false,
+                strategy: L0_STRATEGY_DRY_RUN.to_string(),
+                previous_version,
+                new_version: target_version.clone(),
+                dry_run: true,
+                message,
+            }
+        };
+        let refused = |code: &str, message: String| L0Response::Error {
+            code: code.to_string(),
+            message,
+        };
+        if self.is_local_server_id(&target) {
+            let message = if source == UpdateSource::GithubRelease || has_artifact_url {
+                match self
+                    .dry_run_local_release(target_version.clone(), has_artifact_url)
+                    .await
+                {
+                    Ok(message) => message,
+                    Err((code, message)) => return refused(&code, message),
+                }
+            } else {
+                let install_dir = self.resolve_install_bin_dir();
+                if let Err(msg) = check_install_dir_writable(&install_dir) {
+                    return refused(ERR_INSTALL_DIR_NOT_WRITABLE, msg);
+                }
+                let (src_dir, bins) =
+                    match self.discover_upgrade_source_binaries(local_bin_dir.as_deref(), true) {
+                        Ok(found) => found,
+                        Err(e) => return refused(ERR_SOURCE_UNAVAILABLE, e),
+                    };
+                // The same candidate probe and storage-schema gate `install_local_binaries_atomic`
+                // runs before touching the live install.
+                let data_dir = self.config.data_dir.clone();
+                let checked = tokio::task::spawn_blocking(move || {
+                    verify_candidate_binaries(&bins).map_err(|e| (ERR_SOURCE_UNAVAILABLE, e))?;
+                    for (name, src) in &bins {
+                        if name == "tmated" || name == "tmated.exe" {
+                            check_storage_schema_downgrade(&data_dir, src)
+                                .map_err(|e| (ERR_DOWNGRADE_REFUSED, e))?;
+                        }
+                    }
+                    Ok::<(), (&str, String)>(())
+                })
+                .await
+                .unwrap_or_else(|e| Err((ERR_SOURCE_UNAVAILABLE, e.to_string())));
+                if let Err((code, message)) = checked {
+                    return refused(code, message);
+                }
+                format!(
+                    "would copy binaries from {} into {}",
+                    src_dir.display(),
+                    install_dir.display()
+                )
+            };
+            return planned(target, Some(DAEMON_VERSION.to_string()), message);
         }
-        self.store.list_servers().ok().and_then(|list| {
-            list.into_iter()
-                .find(|s| {
-                    s.id == target
-                        || s.server_slug.as_deref() == Some(target)
-                        || s.display_name == target
-                        || s.node_id.as_deref() == Some(target)
-                })
-                .and_then(|s| {
-                    let name = s.server_slug.unwrap_or(s.display_name);
-                    s.mesh_addr.map(|addr| (name, addr))
-                })
-        })
+
+        // Remote: the same Mesh-first route as the real upgrade, pinned to the target NodeId;
+        // the peer checks its own preconditions for a dry-run frame without acting on it.
+        if matches!(source, UpdateSource::Auto | UpdateSource::GithubRelease)
+            && let Some(route) = self.resolve_peer_mesh_route(&target).filter(|r| !r.foreign)
+        {
+            let frame = MeshFrame::ControlUpgrade {
+                target_version: target_version.clone(),
+                artifact_url: None,
+                sha256: None,
+                dry_run: true,
+            };
+            match self
+                .mesh
+                .send_frame_to_node(&route.mesh_addr, Some(&route.node_id), &frame)
+                .await
+            {
+                Ok(MeshFrame::ControlUpgradeAck {
+                    accepted: true,
+                    message,
+                    ..
+                }) => return planned(target, route.previous_version, message),
+                Ok(MeshFrame::ControlUpgradeAck {
+                    accepted: false,
+                    message,
+                    ..
+                }) => return refused("remote_rejected", message),
+                Err(e) if e.is_peer_identity_mismatch() => return peer_route_error(&route, &e),
+                // Unreachable over Mesh: the real upgrade falls back to `handle_upgrade_node`.
+                _ => {}
+            }
+        }
+
+        let Some(srv) = self.resolve_control_target_record(&target) else {
+            return refused("server_not_found", format!("Unknown server '{target}'"));
+        };
+        let target_id = srv.id.clone();
+        let prev_ver = srv.daemon_version.clone();
+        let mut remote_os = srv.capabilities.os.clone();
+        let mut remote_arch = srv.capabilities.arch.clone();
+        if (remote_os.is_empty() || remote_arch.is_empty()) && srv.ssh.is_some() {
+            let sid = target_id.clone();
+            let ssh = srv.ssh.clone();
+            if let Ok(probe) =
+                tokio::task::spawn_blocking(move || probe_remote_ssh_host(&sid, ssh.as_ref(), 10))
+                    .await
+                && probe.reachable
+            {
+                if let Some(os) = probe.detected_os {
+                    remote_os = os;
+                }
+                if let Some(arch) = probe.detected_arch {
+                    remote_arch = arch;
+                }
+            }
+        }
+        let same_platform =
+            remote_os == std::env::consts::OS && remote_arch == std::env::consts::ARCH;
+        let use_github = match source {
+            UpdateSource::GithubRelease => true,
+            UpdateSource::LocalCopy => {
+                if !same_platform {
+                    return refused(
+                        "platform_mismatch",
+                        format!(
+                            "Platform mismatch: local is {}/{}, remote is {remote_os}/{remote_arch}. Use Auto or GitHub Release.",
+                            std::env::consts::OS,
+                            std::env::consts::ARCH,
+                        ),
+                    );
+                }
+                false
+            }
+            UpdateSource::Auto => !same_platform,
+        };
+        let has_mesh = self.peer_mesh_addr(&target_id).is_some();
+        if !has_mesh && srv.ssh.is_none() {
+            return refused(
+                "no_upgrade_route",
+                format!("'{target}' is neither online over Mesh nor reachable over SSH"),
+            );
+        }
+        let route = if has_mesh { "Mesh" } else { "SSH" };
+        let message = if use_github {
+            // `handle_execute_remote_bootstrap` pins an unspecified tag to this daemon's version.
+            let tag =
+                resolve_bootstrap_release_tag(target_version.clone(), env!("CARGO_PKG_VERSION"));
+            let os = if remote_os.is_empty() {
+                "linux"
+            } else {
+                remote_os.as_str()
+            };
+            let arch = if remote_arch.is_empty() {
+                "x86_64"
+            } else {
+                remote_arch.as_str()
+            };
+            let plan =
+                build_github_release_plan(&target_id, srv.ssh.as_ref(), os, arch, &tag, "", "");
+            if let Err((code, message)) = check_release_asset(&plan.archive_url, &tag).await {
+                return refused(&code, message);
+            }
+            format!("would install release {tag} on '{target}' (via {route})")
+        } else {
+            let (src_dir, bins) =
+                match self.discover_upgrade_source_binaries(local_bin_dir.as_deref(), false) {
+                    Ok(found) => found,
+                    Err(e) => return refused(ERR_SOURCE_UNAVAILABLE, e),
+                };
+            let probe = tokio::task::spawn_blocking(move || verify_candidate_binaries(&bins))
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()));
+            if let Err(e) = probe {
+                return refused(ERR_SOURCE_UNAVAILABLE, e);
+            }
+            format!(
+                "would copy binaries from {} to '{target}' over {route}",
+                src_dir.display()
+            )
+        };
+        planned(target, prev_ver, message)
+    }
+
+    /// Stored record an L0 control target names, by strict precedence: exact record id, then
+    /// stable NodeId, then slug, and only then display name. A looser match never shadows an
+    /// exact one, so pinning always lands on the record the caller named.
+    pub(crate) fn resolve_control_target_record(
+        &self,
+        target: &str,
+    ) -> Option<tmate_domain::ServerRecord> {
+        let list = self.dedupe_local_servers(self.store.list_servers().ok()?);
+        let by_id = |s: &tmate_domain::ServerRecord| s.id == target;
+        let by_node = |s: &tmate_domain::ServerRecord| s.node_id.as_deref() == Some(target);
+        let by_slug = |s: &tmate_domain::ServerRecord| s.server_slug.as_deref() == Some(target);
+        let by_name = |s: &tmate_domain::ServerRecord| s.display_name == target;
+        let tiers: [&dyn Fn(&tmate_domain::ServerRecord) -> bool; 4] =
+            [&by_id, &by_node, &by_slug, &by_name];
+        tiers
+            .iter()
+            .find_map(|matches| list.iter().find(|s| matches(s)).cloned())
+    }
+
+    /// Mesh route to a remote L0 control target. `node_id` comes from the same record as
+    /// `mesh_addr`, so outbound frames are pinned to the requested node rather than to
+    /// whichever record currently shares that address. Exact ids (record id / NodeId) win over
+    /// the incompatible-peer table, which wins over slug and display-name matches.
+    pub(crate) fn resolve_peer_mesh_route(&self, target: &str) -> Option<PeerMeshRoute> {
+        let incompatible = self.mesh.list_incompatible_peers();
+        let from_peer = |p: &tmate_protocol::IncompatiblePeerInfo| PeerMeshRoute {
+            name: p.display_name.clone(),
+            mesh_addr: p.mesh_addr.clone(),
+            node_id: p.node_id.clone(),
+            previous_version: Some(p.app_version.clone()),
+            foreign: p.foreign,
+        };
+        let from_record = |s: tmate_domain::ServerRecord| -> Option<PeerMeshRoute> {
+            let node_id = s
+                .node_id
+                .filter(|n| !n.trim().is_empty() && *n != self.node_id)?;
+            // The same node may also be in the incompatible table: keep its Foreign verdict.
+            if let Some(p) = incompatible.iter().find(|p| p.node_id == node_id) {
+                return Some(from_peer(p));
+            }
+            let mesh_addr = s.mesh_addr.filter(|a| !a.trim().is_empty())?;
+            Some(PeerMeshRoute {
+                name: s.server_slug.unwrap_or(s.display_name),
+                mesh_addr,
+                node_id,
+                previous_version: s.daemon_version,
+                foreign: false,
+            })
+        };
+        let record = self.resolve_control_target_record(target);
+        if let Some(rec) = record
+            .as_ref()
+            .filter(|s| s.id == target || s.node_id.as_deref() == Some(target))
+        {
+            return from_record(rec.clone());
+        }
+        if let Some(p) = incompatible
+            .iter()
+            .find(|p| p.node_id == target || p.server_id == target)
+        {
+            return Some(from_peer(p));
+        }
+        if let Some(rec) = record {
+            return from_record(rec);
+        }
+        incompatible
+            .iter()
+            .find(|p| p.display_name == target)
+            .map(from_peer)
     }
 
     pub(crate) fn perform_local_rollback(&self) -> Result<(Vec<String>, String), String> {
@@ -441,7 +831,7 @@ impl TmatedEngine {
             .map(str::trim)
             .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("local"));
         if let Some(remote) = target {
-            let Some((canonical, addr)) = self.resolve_peer_mesh_addr(remote) else {
+            let Some(route) = self.resolve_peer_mesh_route(remote) else {
                 return L0Response::Error {
                     code: "server_not_found".to_string(),
                     message: format!("Server '{remote}' has no reachable Mesh address"),
@@ -453,8 +843,9 @@ impl TmatedEngine {
             );
             return match self
                 .mesh
-                .send_frame(
-                    &addr,
+                .send_frame_to_node(
+                    &route.mesh_addr,
+                    Some(&route.node_id),
                     &MeshFrame::ControlUpgradeStatus { request_id: req_id },
                 )
                 .await
@@ -472,7 +863,7 @@ impl TmatedEngine {
                     completed_at,
                     ..
                 }) => L0Response::UpgradeStatus {
-                    target: canonical,
+                    target: route.name.clone(),
                     has_record,
                     phase,
                     result,
@@ -495,10 +886,7 @@ impl TmatedEngine {
                     code: "unexpected_mesh_reply".to_string(),
                     message: format!("unexpected mesh reply: {other:?}"),
                 },
-                Err(e) => L0Response::Error {
-                    code: "mesh_error".to_string(),
-                    message: e.to_string(),
-                },
+                Err(e) => peer_route_error(&route, &e),
             };
         }
         match self.read_upgrade_result() {
@@ -534,7 +922,7 @@ impl TmatedEngine {
             .map(str::trim)
             .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("local"));
         if let Some(remote) = target {
-            let Some((canonical, addr)) = self.resolve_peer_mesh_addr(remote) else {
+            let Some(route) = self.resolve_peer_mesh_route(remote) else {
                 return L0Response::Error {
                     code: "server_not_found".to_string(),
                     message: format!("Server '{remote}' has no reachable Mesh address"),
@@ -546,7 +934,11 @@ impl TmatedEngine {
             );
             return match self
                 .mesh
-                .send_frame(&addr, &MeshFrame::ControlRollback { request_id: req_id })
+                .send_frame_to_node(
+                    &route.mesh_addr,
+                    Some(&route.node_id),
+                    &MeshFrame::ControlRollback { request_id: req_id },
+                )
                 .await
             {
                 Ok(MeshFrame::ControlRollbackAck {
@@ -555,7 +947,7 @@ impl TmatedEngine {
                     message,
                     ..
                 }) => L0Response::RollbackResult {
-                    target: canonical,
+                    target: route.name.clone(),
                     rolled_back: accepted,
                     restored_binaries,
                     message,
@@ -564,10 +956,7 @@ impl TmatedEngine {
                     code: "unexpected_mesh_reply".to_string(),
                     message: format!("unexpected mesh reply: {other:?}"),
                 },
-                Err(e) => L0Response::Error {
-                    code: "mesh_error".to_string(),
-                    message: e.to_string(),
-                },
+                Err(e) => peer_route_error(&route, &e),
             };
         }
         match self.perform_local_rollback() {
@@ -595,7 +984,7 @@ impl TmatedEngine {
             .map(str::trim)
             .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("local"));
         if let Some(remote) = target {
-            let Some((canonical, addr)) = self.resolve_peer_mesh_addr(remote) else {
+            let Some(route) = self.resolve_peer_mesh_route(remote) else {
                 return L0Response::Error {
                     code: "server_not_found".to_string(),
                     message: format!("Server '{remote}' has no reachable Mesh address"),
@@ -607,8 +996,9 @@ impl TmatedEngine {
             );
             return match self
                 .mesh
-                .send_frame(
-                    &addr,
+                .send_frame_to_node(
+                    &route.mesh_addr,
+                    Some(&route.node_id),
                     &MeshFrame::ControlDiagnostics {
                         request_id: req_id,
                         tail_lines,
@@ -625,7 +1015,7 @@ impl TmatedEngine {
                     log_tail,
                     ..
                 }) => L0Response::Diagnostics {
-                    target: canonical,
+                    target: route.name.clone(),
                     app_version,
                     pid,
                     uptime_secs,
@@ -644,10 +1034,7 @@ impl TmatedEngine {
                     code: "unexpected_mesh_reply".to_string(),
                     message: format!("unexpected mesh reply: {other:?}"),
                 },
-                Err(e) => L0Response::Error {
-                    code: "mesh_error".to_string(),
-                    message: e.to_string(),
-                },
+                Err(e) => peer_route_error(&route, &e),
             };
         }
         let (uptime_secs, last_upgrade_result, log_tail) =
@@ -2591,6 +2978,22 @@ fi
         local_bin_dir: Option<String>,
         release_tag: Option<String>,
     ) -> Result<NodeUpgradeOutcome, (String, String)> {
+        self.handle_upgrade_node_pinned(server_id, source, local_bin_dir, release_tag, None)
+            .await
+    }
+
+    /// `expected_node_id` is the NodeId an earlier phase of the same upgrade (the Mesh
+    /// `ControlUpgrade` attempt) already bound `server_id` to. The fallback re-resolves the input
+    /// only to find that same machine again: if the record it resolves to now names another
+    /// node, the upgrade aborts with `peer_identity_mismatch` instead of retargeting.
+    pub(crate) async fn handle_upgrade_node_pinned(
+        &self,
+        server_id: String,
+        source: UpdateSource,
+        local_bin_dir: Option<String>,
+        release_tag: Option<String>,
+        expected_node_id: Option<String>,
+    ) -> Result<NodeUpgradeOutcome, (String, String)> {
         self.emit_event(
             "update.progress",
             &server_id,
@@ -2619,23 +3022,29 @@ fi
         }
 
         let _ = self.sync_ssh_config_servers();
-        let srv = match self.store.list_servers() {
-            Ok(list) => match self
-                .dedupe_local_servers(list)
-                .into_iter()
-                .find(|s| s.id == server_id)
-            {
-                Some(s) => s,
-                None => {
-                    return Err((
-                        "server_not_found".into(),
-                        format!("Unknown server '{server_id}'"),
-                    ));
-                }
-            },
-            Err(e) => return Err(("storage".into(), e.to_string())),
+        let Some(srv) = self.resolve_control_target_record(&server_id) else {
+            return Err((
+                "server_not_found".into(),
+                format!("Unknown server '{server_id}'"),
+            ));
         };
+        // Everything below (record lookups, bootstrap, SSH) uses the resolved record's own id.
+        let server_id = srv.id.clone();
         let prev_ver = srv.daemon_version.clone();
+        // Every Mesh send below (direct push or the bootstrap fallback) is pinned to this
+        // record's stable NodeId; without one there is no Mesh route, only SSH.
+        let pinned_node = srv.node_id.clone().filter(|n| !n.trim().is_empty());
+        if let Some(expected) = expected_node_id.as_deref()
+            && pinned_node.as_deref() != Some(expected)
+        {
+            return Err((
+                ERR_PEER_IDENTITY_MISMATCH.to_string(),
+                format!(
+                    "Server '{server_id}' now resolves to node {} instead of {expected} bound earlier in this upgrade; aborting",
+                    pinned_node.as_deref().unwrap_or("<none>")
+                ),
+            ));
+        }
         let mut remote_os = srv.capabilities.os.clone();
         let mut remote_arch = srv.capabilities.arch.clone();
         if (remote_os.is_empty() || remote_arch.is_empty()) && srv.ssh.is_some() {
@@ -2709,6 +3118,7 @@ fi
                         delegated: false,
                         initiator_mesh_addr: None,
                         initiator_join_token: None,
+                        expected_node_id: pinned_node.clone(),
                     },
                 )
                 .await;
@@ -2736,6 +3146,9 @@ fi
                         },
                         error_code: None,
                     })
+                }
+                ClientResponse::Error { code, message } if code == ERR_PEER_IDENTITY_MISMATCH => {
+                    Err((code, message))
                 }
                 ClientResponse::Error { message, .. } => Ok(NodeUpgradeOutcome {
                     server_id,
@@ -2772,12 +3185,24 @@ fi
                 }
             };
 
-        if let Some(peer_addr) = self.peer_mesh_addr(&server_id) {
+        if let (Some(peer_addr), Some(pinned_node)) =
+            (self.peer_mesh_addr(&server_id), pinned_node.as_deref())
+        {
             match self
-                .upgrade_remote_via_mesh(&server_id, &peer_addr, &src_dir, &bins, prev_ver.clone())
+                .upgrade_remote_via_mesh(
+                    &server_id,
+                    &peer_addr,
+                    pinned_node,
+                    &src_dir,
+                    &bins,
+                    prev_ver.clone(),
+                )
                 .await
             {
                 Ok(outcome) => return Ok(outcome),
+                Err(MeshOtaError::IdentityMismatch(msg)) => {
+                    return Err((ERR_PEER_IDENTITY_MISMATCH.to_string(), msg));
+                }
                 Err(MeshOtaError::UnsupportedByPeer(reason)) => {
                     tracing::info!(
                         "remote node '{server_id}' does not support Mesh OTA yet ({reason}); falling back to SSH/SCP"
@@ -2867,10 +3292,34 @@ fi
         }
     }
 
+    /// Mesh send for a remote upgrade, always pinned to the target's `node_id`. A different node
+    /// answering at `peer_addr` is the outer `Err`, so every caller aborts instead of falling
+    /// back to SCP/SSH or treating it as an ordinary transport failure.
+    async fn send_upgrade_frame(
+        &self,
+        peer_addr: &str,
+        node_id: &str,
+        frame: &MeshFrame,
+    ) -> Result<Result<MeshFrame, tmate_mesh_sync::MeshSyncError>, MeshOtaError> {
+        match self
+            .mesh
+            .send_frame_to_node(peer_addr, Some(node_id), frame)
+            .await
+        {
+            Err(e) if e.is_peer_identity_mismatch() => {
+                Err(MeshOtaError::IdentityMismatch(format!(
+                    "the node answering at {peer_addr} is not {node_id}; refusing to push binaries to another node ({e})"
+                )))
+            }
+            other => Ok(other),
+        }
+    }
+
     pub(crate) async fn upgrade_remote_via_mesh(
         &self,
         server_id: &str,
         peer_addr: &str,
+        node_id: &str,
         src_dir: &Path,
         bins: &[(String, PathBuf)],
         prev_ver: Option<String>,
@@ -2896,7 +3345,7 @@ fi
                     total_size,
                     data: chunk.to_vec(),
                 };
-                match self.mesh.send_frame(peer_addr, &frame).await {
+                match self.send_upgrade_frame(peer_addr, node_id, &frame).await? {
                     Ok(MeshFrame::StageBinaryChunkAck { error: None, .. }) => {}
                     Ok(MeshFrame::StageBinaryChunkAck {
                         error: Some(err), ..
@@ -2942,110 +3391,115 @@ fi
             files: manifests.clone(),
             target_version: Some(DAEMON_VERSION.to_string()),
         };
-        let (installed_dir, mut new_version, restarting) =
-            match self.mesh.send_frame(peer_addr, &stage_req).await {
-                Ok(MeshFrame::StageUpgradeAck { staged: true, .. }) => {
-                    let activate_req = MeshFrame::ActivateUpgrade {
-                        request_id: format!("activate-{transfer_id}"),
-                        transfer_id: transfer_id.clone(),
-                        restart_daemon: true,
-                    };
-                    match self.mesh.send_frame(peer_addr, &activate_req).await {
-                        Ok(MeshFrame::ActivateUpgradeAck {
-                            activated: true,
-                            installed_dir,
-                            new_version,
-                            restarting,
-                            ..
-                        }) => (installed_dir, new_version, restarting),
-                        Ok(MeshFrame::ActivateUpgradeAck {
-                            activated: false,
-                            rolled_back,
-                            error,
-                            ..
-                        }) => {
-                            let suffix = if rolled_back { " (rolled back)" } else { "" };
-                            return Err(MeshOtaError::Failed(format!(
-                                "{}{suffix}",
-                                error.unwrap_or_else(|| "remote activate failed".to_string())
-                            )));
-                        }
-                        Ok(MeshFrame::Reject { reason }) => {
-                            return Err(MeshOtaError::UnsupportedByPeer(reason));
-                        }
-                        Ok(other) => {
-                            return Err(MeshOtaError::Failed(format!(
-                                "unexpected activate reply: {other:?}"
-                            )));
-                        }
-                        Err(e) => {
-                            return Err(MeshOtaError::Failed(format!(
-                                "Mesh activate to {peer_addr} failed: {e}"
-                            )));
-                        }
+        let (installed_dir, mut new_version, restarting) = match self
+            .send_upgrade_frame(peer_addr, node_id, &stage_req)
+            .await?
+        {
+            Ok(MeshFrame::StageUpgradeAck { staged: true, .. }) => {
+                let activate_req = MeshFrame::ActivateUpgrade {
+                    request_id: format!("activate-{transfer_id}"),
+                    transfer_id: transfer_id.clone(),
+                    restart_daemon: true,
+                };
+                match self
+                    .send_upgrade_frame(peer_addr, node_id, &activate_req)
+                    .await?
+                {
+                    Ok(MeshFrame::ActivateUpgradeAck {
+                        activated: true,
+                        installed_dir,
+                        new_version,
+                        restarting,
+                        ..
+                    }) => (installed_dir, new_version, restarting),
+                    Ok(MeshFrame::ActivateUpgradeAck {
+                        activated: false,
+                        rolled_back,
+                        error,
+                        ..
+                    }) => {
+                        let suffix = if rolled_back { " (rolled back)" } else { "" };
+                        return Err(MeshOtaError::Failed(format!(
+                            "{}{suffix}",
+                            error.unwrap_or_else(|| "remote activate failed".to_string())
+                        )));
+                    }
+                    Ok(MeshFrame::Reject { reason }) => {
+                        return Err(MeshOtaError::UnsupportedByPeer(reason));
+                    }
+                    Ok(other) => {
+                        return Err(MeshOtaError::Failed(format!(
+                            "unexpected activate reply: {other:?}"
+                        )));
+                    }
+                    Err(e) => {
+                        return Err(MeshOtaError::Failed(format!(
+                            "Mesh activate to {peer_addr} failed: {e}"
+                        )));
                     }
                 }
-                Ok(MeshFrame::StageUpgradeAck {
-                    staged: false,
-                    error,
-                    ..
-                }) => {
-                    return Err(MeshOtaError::Failed(
-                        error.unwrap_or_else(|| "remote stage verification failed".to_string()),
-                    ));
-                }
-                Ok(MeshFrame::Unsupported { .. }) => {
-                    let commit = MeshFrame::CommitBinaryUpgrade {
-                        transfer_id,
-                        files: manifests,
-                        restart_daemon: true,
-                    };
-                    match self.mesh.send_frame(peer_addr, &commit).await {
-                        Ok(MeshFrame::CommitBinaryUpgradeAck {
-                            succeeded: true,
-                            installed_dir,
-                            new_version,
-                            restarting,
-                            ..
-                        }) => (installed_dir, new_version, restarting),
-                        Ok(MeshFrame::CommitBinaryUpgradeAck {
-                            succeeded: false,
-                            error,
-                            ..
-                        }) => {
-                            return Err(MeshOtaError::Failed(
-                                error.unwrap_or_else(|| "remote commit failed".to_string()),
-                            ));
-                        }
-                        Ok(MeshFrame::Reject { reason }) => {
-                            return Err(MeshOtaError::UnsupportedByPeer(reason));
-                        }
-                        Ok(other) => {
-                            return Err(MeshOtaError::Failed(format!(
-                                "unexpected commit reply: {other:?}"
-                            )));
-                        }
-                        Err(e) => {
-                            return Err(MeshOtaError::Failed(format!(
-                                "Mesh commit to {peer_addr} failed: {e}"
-                            )));
-                        }
+            }
+            Ok(MeshFrame::StageUpgradeAck {
+                staged: false,
+                error,
+                ..
+            }) => {
+                return Err(MeshOtaError::Failed(
+                    error.unwrap_or_else(|| "remote stage verification failed".to_string()),
+                ));
+            }
+            Ok(MeshFrame::Unsupported { .. }) => {
+                let commit = MeshFrame::CommitBinaryUpgrade {
+                    transfer_id,
+                    files: manifests,
+                    restart_daemon: true,
+                };
+                match self.send_upgrade_frame(peer_addr, node_id, &commit).await? {
+                    Ok(MeshFrame::CommitBinaryUpgradeAck {
+                        succeeded: true,
+                        installed_dir,
+                        new_version,
+                        restarting,
+                        ..
+                    }) => (installed_dir, new_version, restarting),
+                    Ok(MeshFrame::CommitBinaryUpgradeAck {
+                        succeeded: false,
+                        error,
+                        ..
+                    }) => {
+                        return Err(MeshOtaError::Failed(
+                            error.unwrap_or_else(|| "remote commit failed".to_string()),
+                        ));
+                    }
+                    Ok(MeshFrame::Reject { reason }) => {
+                        return Err(MeshOtaError::UnsupportedByPeer(reason));
+                    }
+                    Ok(other) => {
+                        return Err(MeshOtaError::Failed(format!(
+                            "unexpected commit reply: {other:?}"
+                        )));
+                    }
+                    Err(e) => {
+                        return Err(MeshOtaError::Failed(format!(
+                            "Mesh commit to {peer_addr} failed: {e}"
+                        )));
                     }
                 }
-                Ok(MeshFrame::Reject { reason }) => {
-                    return Err(MeshOtaError::UnsupportedByPeer(reason));
-                }
-                Ok(other) => {
-                    return Err(MeshOtaError::Failed(format!(
-                        "unexpected stage reply: {other:?}"
-                    )));
-                }
-                Err(e) => {
-                    return Err(MeshOtaError::Failed(format!(
-                        "Mesh stage to {peer_addr} failed: {e}"
-                    )));
-                }
-            };
+            }
+            Ok(MeshFrame::Reject { reason }) => {
+                return Err(MeshOtaError::UnsupportedByPeer(reason));
+            }
+            Ok(other) => {
+                return Err(MeshOtaError::Failed(format!(
+                    "unexpected stage reply: {other:?}"
+                )));
+            }
+            Err(e) => {
+                return Err(MeshOtaError::Failed(format!(
+                    "Mesh stage to {peer_addr} failed: {e}"
+                )));
+            }
+        };
 
         if restarting {
             tokio::time::sleep(std::time::Duration::from_millis(900)).await;
@@ -3353,11 +3807,7 @@ fi
         };
 
         // R1: Refuse downgrades below the running daemon version (use ControlRollback for `*.prev`).
-        if let (Some(cur), Some(tgt)) = (
-            parse_semver_tuple(DAEMON_VERSION),
-            parse_semver_tuple(&resolved_tag),
-        ) && tgt < cur
-        {
+        if let Some(message) = release_downgrade_refusal(&resolved_tag) {
             return NodeUpgradeOutcome {
                 server_id: "local".to_string(),
                 succeeded: false,
@@ -3367,36 +3817,16 @@ fi
                 restarted_daemon: false,
                 desktop_updated: false,
                 desktop_bin_path: None,
-                message: format!(
-                    "Refusing downgrade from v{DAEMON_VERSION} to {resolved_tag}; use ControlRollback to restore *.prev"
-                ),
-                error_code: None,
+                message,
+                error_code: Some(ERR_DOWNGRADE_REFUSED.to_string()),
             };
         }
 
         let (archive_url, checksums_url) = if let Some(url) = explicit_url {
             (url, None)
         } else {
-            let plan = build_github_release_plan(
-                "local",
-                None,
-                std::env::consts::OS,
-                std::env::consts::ARCH,
-                &resolved_tag,
-                &self.advertise_mesh_addr(),
-                "",
-            );
-            let desktop_bin = if cfg!(windows) {
-                "tmate-desktop.exe"
-            } else {
-                "tmate-desktop"
-            };
-            let url = if install_dir.join(desktop_bin).is_file() {
-                plan.archive_url.replace("tmate-server-", "tmate-desktop-")
-            } else {
-                plan.archive_url
-            };
-            (url, Some(plan.checksums_url))
+            let (url, checksums) = self.local_release_archive_urls(&resolved_tag, &install_dir);
+            (url, Some(checksums))
         };
 
         let tmp_dir = self
@@ -4176,6 +4606,483 @@ mod tests {
         assert!(
             arch_msg.contains("binary failed to execute") && arch_msg.contains("Exec format error"),
             "unexpected arch message: {arch_msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn dry_run_validates_target_and_source_like_a_real_upgrade() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut cfg = DaemonConfig::default_paths(true);
+        cfg.data_dir = tmp.path().join("data");
+        cfg.ipc_endpoint = tmp.path().join("probe.sock").to_string_lossy().to_string();
+        let engine = TmatedEngine::initialize(cfg).await.expect("engine");
+
+        let unknown = engine
+            .handle_l0_upgrade_dry_run("ghost".into(), UpdateSource::Auto, None, None, false)
+            .await;
+        assert!(
+            matches!(&unknown, L0Response::Error { code, .. } if code == "server_not_found"),
+            "unknown server must not plan an upgrade: {unknown:?}"
+        );
+
+        let missing_dir = tmp.path().join("no-such-build");
+        let no_source = engine
+            .handle_l0_upgrade_dry_run(
+                "local".into(),
+                UpdateSource::LocalCopy,
+                Some(missing_dir.to_string_lossy().to_string()),
+                None,
+                false,
+            )
+            .await;
+        assert!(
+            matches!(&no_source, L0Response::Error { code, .. } if code == "source_unavailable"),
+            "missing local build must fail the dry-run: {no_source:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn dry_run_refuses_a_release_downgrade_like_the_real_upgrade() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut cfg = DaemonConfig::default_paths(true);
+        cfg.data_dir = tmp.path().join("data");
+        cfg.ipc_endpoint = tmp.path().join("probe.sock").to_string_lossy().to_string();
+        let engine = TmatedEngine::initialize(cfg).await.expect("engine");
+
+        let resp = engine
+            .handle_l0_upgrade_dry_run(
+                "local".into(),
+                UpdateSource::GithubRelease,
+                None,
+                Some("v0.0.1".into()),
+                false,
+            )
+            .await;
+        assert!(
+            matches!(&resp, L0Response::Error { code, .. } if code == ERR_DOWNGRADE_REFUSED),
+            "a downgrade the real upgrade refuses must not dry-run OK: {resp:?}"
+        );
+    }
+
+    fn mesh_peer_record(id: &str, display_name: &str, node_id: &str) -> tmate_domain::ServerRecord {
+        tmate_domain::ServerRecord {
+            id: id.into(),
+            display_name: display_name.into(),
+            server_slug: Some(id.into()),
+            node_id: Some(node_id.into()),
+            mesh_addr: Some(format!("127.0.0.1:{}", 40000 + id.len())),
+            status: ServerStatus::Online,
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn control_target_resolution_prefers_exact_ids_over_display_names() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut cfg = DaemonConfig::default_paths(true);
+        cfg.data_dir = tmp.path().join("data");
+        cfg.ipc_endpoint = tmp.path().join("probe.sock").to_string_lossy().to_string();
+        let engine = TmatedEngine::initialize(cfg).await.expect("engine");
+        // Decoys sort before the real targets and carry their names as display names.
+        for rec in [
+            mesh_peer_record("aaa-decoy", "node-beta", "node-decoy"),
+            mesh_peer_record("alpha", "beta", "node-alpha"),
+            mesh_peer_record("beta", "Beta box", "node-beta"),
+        ] {
+            engine.store.upsert_server(&rec).expect("upsert");
+        }
+
+        let route = |t: &str| engine.resolve_peer_mesh_route(t).map(|r| r.node_id);
+        assert_eq!(route("beta").as_deref(), Some("node-beta"));
+        assert_eq!(route("node-beta").as_deref(), Some("node-beta"));
+        assert_eq!(route("Beta box").as_deref(), Some("node-beta"));
+        assert_eq!(
+            engine
+                .resolve_control_target_record("beta")
+                .map(|s| s.id)
+                .as_deref(),
+            Some("beta")
+        );
+    }
+
+    #[tokio::test]
+    async fn bootstrap_refuses_a_target_record_that_now_names_another_node() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut cfg = DaemonConfig::default_paths(true);
+        cfg.data_dir = tmp.path().join("data");
+        cfg.ipc_endpoint = tmp.path().join("probe.sock").to_string_lossy().to_string();
+        let engine = TmatedEngine::initialize(cfg).await.expect("engine");
+        engine
+            .store
+            .upsert_server(&mesh_peer_record("peer", "peer", "node-replacement"))
+            .expect("upsert");
+
+        let resp = engine
+            .handle_execute_remote_bootstrap(crate::handlers::servers::ExecuteRemoteBootstrapArgs {
+                server_id: "peer".into(),
+                target_os: std::env::consts::OS.into(),
+                target_arch: std::env::consts::ARCH.into(),
+                release_tag: None,
+                target_host: None,
+                target_user: None,
+                target_port: None,
+                delegated: false,
+                initiator_mesh_addr: None,
+                initiator_join_token: None,
+                expected_node_id: Some("node-original".into()),
+            })
+            .await;
+        assert!(
+            matches!(&resp, ClientResponse::Error { code, .. } if code == ERR_PEER_IDENTITY_MISMATCH),
+            "bootstrap must not push to a node other than the one the upgrade resolved: {resp:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn pinned_bootstrap_refuses_an_ssh_only_or_missing_record() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut cfg = DaemonConfig::default_paths(true);
+        cfg.data_dir = tmp.path().join("data");
+        cfg.ipc_endpoint = tmp.path().join("probe.sock").to_string_lossy().to_string();
+        let engine = TmatedEngine::initialize(cfg).await.expect("engine");
+        // The alias was re-added as SSH-only: no NodeId, an unverified SSH endpoint.
+        let mut ssh_only = mesh_peer_record("peer", "peer", "node-original");
+        ssh_only.node_id = None;
+        ssh_only.ssh = Some(tmate_domain::SshEndpoint {
+            host_alias: "peer".into(),
+            hostname: "192.0.2.1".into(),
+            user: None,
+            port: None,
+            identity_file: None,
+            proxy_jump: None,
+            extra: Default::default(),
+        });
+        engine.store.upsert_server(&ssh_only).expect("upsert");
+
+        for server_id in ["peer", "gone"] {
+            let resp = engine
+                .handle_execute_remote_bootstrap(
+                    crate::handlers::servers::ExecuteRemoteBootstrapArgs {
+                        server_id: server_id.into(),
+                        target_os: std::env::consts::OS.into(),
+                        target_arch: std::env::consts::ARCH.into(),
+                        release_tag: None,
+                        target_host: None,
+                        target_user: None,
+                        target_port: None,
+                        delegated: false,
+                        initiator_mesh_addr: None,
+                        initiator_join_token: None,
+                        expected_node_id: Some("node-original".into()),
+                    },
+                )
+                .await;
+            assert!(
+                matches!(&resp, ClientResponse::Error { code, .. } if code == ERR_PEER_IDENTITY_MISMATCH),
+                "pinned bootstrap of '{server_id}' must fail closed: {resp:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn delegated_pinned_bootstrap_fails_closed_on_the_executor() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut cfg = DaemonConfig::default_paths(true);
+        cfg.data_dir = tmp.path().join("data");
+        cfg.ipc_endpoint = tmp.path().join("probe.sock").to_string_lossy().to_string();
+        let engine = TmatedEngine::initialize(cfg).await.expect("engine");
+        let unreachable_ssh = tmate_domain::SshEndpoint {
+            host_alias: "x".into(),
+            hostname: "127.0.0.1".into(),
+            user: None,
+            port: Some(1),
+            identity_file: None,
+            proxy_jump: None,
+            extra: Default::default(),
+        };
+        // Executor-side records under the initiator's alias: another node, and SSH-only.
+        let mut other = mesh_peer_record("peer", "peer", "node-other");
+        other.ssh = Some(unreachable_ssh.clone());
+        engine.store.upsert_server(&other).expect("upsert");
+        let mut ssh_only = mesh_peer_record("sshonly", "sshonly", "node-original");
+        ssh_only.node_id = None;
+        ssh_only.ssh = Some(unreachable_ssh.clone());
+        engine.store.upsert_server(&ssh_only).expect("upsert");
+
+        for server_id in ["peer", "sshonly", "gone"] {
+            let request = crate::handlers::servers::delegated_bootstrap_request(
+                server_id,
+                std::env::consts::OS,
+                std::env::consts::ARCH,
+                None,
+                Some(&unreachable_ssh),
+                "127.0.0.1:9".into(),
+                "tok".into(),
+                Some("node-original".into()),
+            );
+            let resp = tokio::time::timeout(
+                std::time::Duration::from_secs(20),
+                engine.handle_request(ClientEnvelope {
+                    protocol_version: tmate_protocol::PROTOCOL_VERSION,
+                    request_id: "t".into(),
+                    idempotency_key: None,
+                    request,
+                }),
+            )
+            .await
+            .expect("a pinned delegated bootstrap must be refused before any SSH work");
+            assert!(
+                matches!(&resp, ClientResponse::Error { code, .. } if code == ERR_PEER_IDENTITY_MISMATCH),
+                "delegated pinned bootstrap of '{server_id}' must fail closed: {resp:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn pinned_bootstrap_never_uses_the_requested_ssh_address() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut cfg = DaemonConfig::default_paths(true);
+        cfg.data_dir = tmp.path().join("data");
+        cfg.ipc_endpoint = tmp.path().join("probe.sock").to_string_lossy().to_string();
+        let engine = TmatedEngine::initialize(cfg).await.expect("engine");
+        // The NodeId matches, but this executor has no SSH endpoint of its own for it.
+        let mut matched = mesh_peer_record("peer", "peer", "node-original");
+        matched.ssh = None;
+        engine.store.upsert_server(&matched).expect("upsert");
+        // The requested address is a listener that records any connection attempt.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let requested = tmate_domain::SshEndpoint {
+            host_alias: "x".into(),
+            hostname: "127.0.0.1".into(),
+            user: Some("someone".into()),
+            port: Some(listener.local_addr().expect("addr").port()),
+            identity_file: None,
+            proxy_jump: None,
+            extra: Default::default(),
+        };
+        let request = crate::handlers::servers::delegated_bootstrap_request(
+            "peer",
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            None,
+            Some(&requested),
+            "127.0.0.1:9".into(),
+            "tok".into(),
+            Some("node-original".into()),
+        );
+        let resp = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            engine.handle_request(ClientEnvelope {
+                protocol_version: tmate_protocol::PROTOCOL_VERSION,
+                request_id: "t".into(),
+                idempotency_key: None,
+                request,
+            }),
+        )
+        .await
+        .expect("must be refused before any SSH work");
+        assert!(
+            matches!(&resp, ClientResponse::Error { code, .. }
+                if code == crate::handlers::servers::ERR_PINNED_SSH_ENDPOINT_MISSING),
+            "pinned bootstrap without a local SSH endpoint must fail closed: {resp:?}"
+        );
+        // The initiator may delegate, but with no capable delegate it never runs local SSH.
+        let resp = engine
+            .handle_execute_remote_bootstrap(crate::handlers::servers::ExecuteRemoteBootstrapArgs {
+                server_id: "peer".into(),
+                target_os: std::env::consts::OS.into(),
+                target_arch: std::env::consts::ARCH.into(),
+                release_tag: None,
+                target_host: Some(requested.hostname.clone()),
+                target_user: requested.user.clone(),
+                target_port: requested.port,
+                delegated: false,
+                initiator_mesh_addr: None,
+                initiator_join_token: None,
+                expected_node_id: Some("node-original".into()),
+            })
+            .await;
+        assert!(
+            matches!(&resp, ClientResponse::Error { code, .. }
+                if code == crate::handlers::servers::ERR_PINNED_SSH_ENDPOINT_MISSING),
+            "initiator without a local SSH endpoint must fail closed: {resp:?}"
+        );
+        assert!(
+            listener.accept().is_err(),
+            "the requested SSH address must never be probed"
+        );
+    }
+
+    #[test]
+    fn bootstrap_ssh_endpoint_only_trusts_the_local_record_when_pinned() {
+        use crate::handlers::servers::bootstrap_ssh_endpoint;
+        let local = tmate_domain::SshEndpoint {
+            host_alias: "peer".into(),
+            hostname: "10.0.0.5".into(),
+            user: None,
+            port: None,
+            identity_file: None,
+            proxy_jump: None,
+            extra: Default::default(),
+        };
+        let pinned = Some("node-a");
+        let got = bootstrap_ssh_endpoint(
+            "peer",
+            pinned,
+            Some(local.clone()),
+            Some("evil"),
+            None,
+            Some(22),
+        )
+        .expect("local endpoint");
+        assert_eq!(got.map(|s| s.hostname).as_deref(), Some("10.0.0.5"));
+        assert!(matches!(
+            bootstrap_ssh_endpoint("peer", pinned, None, Some("evil"), Some("u"), Some(22))
+                .map_err(|e| *e),
+            Err(ClientResponse::Error { code, .. })
+                if code == crate::handlers::servers::ERR_PINNED_SSH_ENDPOINT_MISSING
+        ));
+        // Unpinned requests keep the existing caller-address fallback.
+        let got = bootstrap_ssh_endpoint("peer", None, None, Some("host"), Some("u"), Some(22))
+            .expect("fallback");
+        assert_eq!(got.map(|s| s.hostname).as_deref(), Some("host"));
+    }
+
+    #[test]
+    fn delegated_bootstrap_request_carries_the_pinned_node_id() {
+        let req = crate::handlers::servers::delegated_bootstrap_request(
+            "peer",
+            "linux",
+            "x86_64",
+            None,
+            None,
+            "a:1".into(),
+            "tok".into(),
+            Some("node-original".into()),
+        );
+        assert!(
+            matches!(&req, ClientRequest::ExecuteRemoteBootstrap { delegated: true, expected_node_id: Some(n), .. } if n == "node-original"),
+            "{req:?}"
+        );
+        // The initiator's delegation loop must hand its own pin to the builder.
+        let src: String = include_str!("servers.rs")
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        assert!(src.contains("peer_addr.clone(),delegated_token,expected_node_id.clone(),);"));
+    }
+
+    #[tokio::test]
+    async fn pinned_bootstrap_only_delegates_to_executors_that_enforce_the_pin() {
+        use crate::handlers::servers::delegation_required_capability;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut cfg = DaemonConfig::default_paths(true);
+        cfg.data_dir = tmp.path().join("data");
+        cfg.ipc_endpoint = tmp.path().join("probe.sock").to_string_lossy().to_string();
+        let engine = TmatedEngine::initialize(cfg).await.expect("engine");
+        let mut target = mesh_peer_record("tgt", "tgt", "node-tgt");
+        target.status = ServerStatus::Foreign;
+        engine.store.upsert_server(&target).expect("upsert");
+        for (id, caps) in [
+            ("old-peer", Vec::new()),
+            (
+                "new-peer",
+                vec![tmate_domain::MESH_CAP_PINNED_BOOTSTRAP.to_string()],
+            ),
+        ] {
+            let mut rec = mesh_peer_record(id, id, &format!("node-{id}"));
+            rec.capabilities.os = "linux".into();
+            rec.capabilities.arch = "x86_64".into();
+            rec.capabilities.mesh_capabilities = caps;
+            engine.store.upsert_server(&rec).expect("upsert");
+        }
+        let peers = |pin: Option<&str>| -> Vec<String> {
+            let mut ids: Vec<String> = engine
+                .find_same_platform_epoch1_peers_with(
+                    "tgt",
+                    "linux",
+                    "x86_64",
+                    delegation_required_capability(pin),
+                )
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect();
+            ids.sort();
+            ids
+        };
+        assert_eq!(peers(None), vec!["new-peer", "old-peer"]);
+        assert_eq!(peers(Some("  ")), vec!["new-peer", "old-peer"]);
+        // An N-1 executor would ignore `expected_node_id`, so a pinned request skips it.
+        assert_eq!(peers(Some("node-tgt")), vec!["new-peer"]);
+    }
+
+    #[test]
+    fn downgrade_guard_parses_full_build_versions() {
+        for current in [
+            "0.4.0+abc1234 (2026-12-28 15:46Z)",
+            "0.4.0 (2026-12-28 15:46Z)",
+            "0.4.0+abc1234-dirty (2026-12-28 15:46Z)",
+            "0.4.0",
+        ] {
+            assert!(
+                downgrade_refusal_from(current, "v0.0.1").is_some(),
+                "{current} -> v0.0.1 must be refused"
+            );
+            assert!(
+                downgrade_refusal_from(current, "v0.4.0").is_none(),
+                "{current}"
+            );
+            assert!(
+                downgrade_refusal_from(current, "v0.5.0").is_none(),
+                "{current}"
+            );
+        }
+        assert!(
+            release_downgrade_refusal("v0.0.1").is_some(),
+            "the running build ({DAEMON_VERSION}) must parse"
+        );
+    }
+
+    #[tokio::test]
+    async fn upgrade_fallback_never_rebinds_to_another_node_than_the_mesh_attempt() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut cfg = DaemonConfig::default_paths(true);
+        cfg.data_dir = tmp.path().join("data");
+        cfg.ipc_endpoint = tmp.path().join("probe.sock").to_string_lossy().to_string();
+        let engine = TmatedEngine::initialize(cfg).await.expect("engine");
+        // The Mesh attempt bound "peer" to node-original; meanwhile the alias now names
+        // another machine.
+        engine
+            .store
+            .upsert_server(&mesh_peer_record("peer", "peer", "node-replacement"))
+            .expect("upsert");
+
+        let res = engine
+            .handle_upgrade_node_pinned(
+                "peer".into(),
+                UpdateSource::GithubRelease,
+                None,
+                Some("v99.0.0".into()),
+                Some("node-original".into()),
+            )
+            .await;
+        assert!(
+            matches!(&res, Err((code, _)) if code == ERR_PEER_IDENTITY_MISMATCH),
+            "fallback must abort instead of upgrading a different node: {:?}",
+            res.as_ref().map(|o| &o.message)
+        );
+
+        // The L0 ControlUpgrade handler hands the bound NodeId to the fallback.
+        let lib = include_str!("../lib.rs");
+        assert!(lib.contains("bound_node_id = Some(route.node_id.clone());"));
+        let call = lib
+            .find(".handle_upgrade_node_pinned(")
+            .expect("L0 fallback goes through handle_upgrade_node_pinned");
+        let args = &lib[call..call + lib[call..].find(".await").expect("awaited call")];
+        assert!(
+            args.contains("bound_node_id"),
+            "fallback must receive the bound NodeId"
         );
     }
 

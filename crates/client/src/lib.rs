@@ -738,6 +738,7 @@ impl TmateClient {
                 delegated: false,
                 initiator_mesh_addr: None,
                 initiator_join_token: None,
+                expected_node_id: None,
             })
             .await?
         {
@@ -767,21 +768,14 @@ impl TmateClient {
         local_bin_dir: Option<String>,
         release_tag: Option<String>,
     ) -> Result<NodeUpgradeOutcome, ClientError> {
-        let source_str = match source {
-            UpdateSource::Auto => None,
-            UpdateSource::GithubRelease => Some("github_release".to_string()),
-            UpdateSource::LocalCopy => Some("local_copy".to_string()),
-        };
         match self
-            .send_l0(L0Request::ControlUpgrade {
-                server_id: Some(server_id.clone()),
-                target_version: release_tag,
-                artifact_url: None,
-                sha256: None,
-                source: source_str,
+            .control_upgrade(
+                Some(server_id.clone()),
+                source,
                 local_bin_dir,
-                dry_run: false,
-            })
+                release_tag,
+                false,
+            )
             .await?
         {
             L0Response::UpgradeResult {
@@ -2246,6 +2240,33 @@ impl TmateClient {
     ) -> Result<L0Response, ClientError> {
         self.send_l0(L0Request::ControlUpgradeStatus { server_id })
             .await
+    }
+
+    /// Raw L0 `ControlUpgrade` (works across L1 mismatches). `dry_run` validates the plan
+    /// without swapping binaries; `server_id` `None` / `"local"` targets the local node.
+    pub async fn control_upgrade(
+        &self,
+        server_id: Option<String>,
+        source: UpdateSource,
+        local_bin_dir: Option<String>,
+        release_tag: Option<String>,
+        dry_run: bool,
+    ) -> Result<L0Response, ClientError> {
+        let source = match source {
+            UpdateSource::Auto => None,
+            UpdateSource::GithubRelease => Some("github_release".to_string()),
+            UpdateSource::LocalCopy => Some("local_copy".to_string()),
+        };
+        self.send_l0(L0Request::ControlUpgrade {
+            server_id,
+            target_version: release_tag,
+            artifact_url: None,
+            sha256: None,
+            source,
+            local_bin_dir,
+            dry_run,
+        })
+        .await
     }
 
     pub async fn control_rollback(

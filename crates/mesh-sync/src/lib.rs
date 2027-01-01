@@ -46,6 +46,16 @@ pub enum MeshSyncError {
     Rejected(String),
 }
 
+impl MeshSyncError {
+    /// The peer at the dialed address proved a different `NodeId` than the pinned one.
+    pub fn is_peer_identity_mismatch(&self) -> bool {
+        matches!(
+            self,
+            Self::Transport(tmate_mesh_transport::MeshTransportError::PeerPinMismatch { .. })
+        )
+    }
+}
+
 /// Failure classification for [`MeshSyncEngine::send_frame_phased`].
 #[derive(Debug)]
 pub enum PhasedFrameError {
@@ -58,6 +68,19 @@ pub enum PhasedFrameError {
     ResponseFailed(MeshSyncError),
     /// Definite pre-delivery sync/transport/rejection error.
     Other(MeshSyncError),
+}
+
+impl From<tmate_mesh_transport::PhasedSendError> for PhasedFrameError {
+    fn from(e: tmate_mesh_transport::PhasedSendError) -> Self {
+        use tmate_mesh_transport::PhasedSendError as E;
+        match e {
+            E::DeliveryTimeout => Self::DeliveryTimedOut,
+            E::ResponseTimeout => Self::ResponseTimedOut,
+            E::DeliveryFailed(te) => Self::Other(MeshSyncError::Transport(te)),
+            E::ResponseFailed(te) => Self::ResponseFailed(MeshSyncError::Transport(te)),
+            E::HandshakeRejected(reason) => Self::Other(MeshSyncError::Rejected(reason)),
+        }
+    }
 }
 
 /// TTL for recently removed peers so in-flight `sync_all_peers` / `GossipPeers` frames
@@ -710,31 +733,27 @@ impl MeshSyncEngine {
 
     /// [`Self::send_frame`] pinned to the caller's `expected_node_id` (falling back to the peer
     /// known at `peer_addr` when `None`): the mTLS handshake must prove `expected_node_id` before
-    /// the frame is written, whatever peer `peer_addr` now maps to. Passing `Some("")` sends
-    /// nothing.
+    /// the frame is written, whatever peer `peer_addr` now maps to, otherwise this fails with
+    /// [`MeshSyncError::is_peer_identity_mismatch`]. Passing `Some("")` (an unknown recipient)
+    /// sends nothing and never falls back to the address pin.
     pub async fn send_frame_to_node(
         &self,
         peer_addr: &str,
         expected_node_id: Option<&str>,
         frame: &MeshFrame,
     ) -> Result<MeshFrame, MeshSyncError> {
-        let pin = match expected_node_id {
+        let pin = match expected_node_id.map(str::trim) {
             Some("") => {
-                return Err(MeshSyncError::Rejected(format!(
-                    "refusing to send to {peer_addr}: recipient node id unknown"
-                )));
+                return Err(MeshSyncError::Transport(
+                    tmate_mesh_transport::MeshTransportError::PeerPinMismatch {
+                        expected: String::new(),
+                    },
+                ));
             }
             Some(nid) => Some(nid.to_string()),
             None => self.known_peer_node_id(peer_addr),
         };
-        let (reply, verified) = self.send_frame_with_pin(peer_addr, pin, frame).await?;
-        if let Some(expected) = expected_node_id
-            && verified != expected
-        {
-            return Err(MeshSyncError::Rejected(format!(
-                "peer {peer_addr} authenticated as '{verified}', expected '{expected}'"
-            )));
-        }
+        let (reply, _verified) = self.send_frame_with_pin(peer_addr, pin, frame).await?;
         Ok(reply)
     }
 
@@ -758,6 +777,7 @@ impl MeshSyncEngine {
             .transport
             .send_and_recv_pinned(peer_addr, pin.as_deref(), frame)
             .await?;
+        Self::ensure_verified_pin(pin.as_deref(), &verified)?;
         if !frame.is_l0_control_frame()
             && matches!(reply, MeshFrame::Unsupported { .. })
             && self
@@ -765,12 +785,25 @@ impl MeshSyncEngine {
                 .await
                 .unwrap_or(false)
         {
-            return Ok(self
+            let (retry_reply, verified) = self
                 .transport
                 .send_and_recv_pinned(peer_addr, pin.as_deref(), frame)
-                .await?);
+                .await?;
+            Self::ensure_verified_pin(pin.as_deref(), &verified)?;
+            return Ok((retry_reply, verified));
         }
         Ok((reply, verified))
+    }
+
+    fn ensure_verified_pin(pin: Option<&str>, verified: &str) -> Result<(), MeshSyncError> {
+        match pin {
+            Some(expected) if expected != verified => Err(MeshSyncError::Transport(
+                tmate_mesh_transport::MeshTransportError::PeerPinMismatch {
+                    expected: expected.to_string(),
+                },
+            )),
+            _ => Ok(()),
+        }
     }
 
     /// Two-phase variant of [`send_frame`] separating delivery (`ensure_peer_hello` + mTLS
@@ -783,8 +816,32 @@ impl MeshSyncEngine {
         deliver_timeout: Duration,
         response_timeout: Duration,
     ) -> Result<MeshFrame, PhasedFrameError> {
+        self.send_frame_phased_to_node(peer_addr, None, frame, deliver_timeout, response_timeout)
+            .await
+    }
+
+    /// [`Self::send_frame_phased`] pinned to `expected_node_id` (falling back to the peer known
+    /// at `peer_addr` when `None`), so the frame is only delivered to that proven NodeId.
+    pub async fn send_frame_phased_to_node(
+        &self,
+        peer_addr: &str,
+        expected_node_id: Option<&str>,
+        frame: &MeshFrame,
+        deliver_timeout: Duration,
+        response_timeout: Duration,
+    ) -> Result<MeshFrame, PhasedFrameError> {
         let deliver_deadline = Instant::now() + deliver_timeout;
-        let pin = self.known_peer_node_id(peer_addr);
+        let pin = match expected_node_id.map(str::trim) {
+            Some("") => {
+                return Err(PhasedFrameError::Other(MeshSyncError::Transport(
+                    tmate_mesh_transport::MeshTransportError::PeerPinMismatch {
+                        expected: String::new(),
+                    },
+                )));
+            }
+            Some(nid) => Some(nid.to_string()),
+            None => self.known_peer_node_id(peer_addr),
+        };
         if !frame.is_l0_control_frame() {
             let already_compatible = pin
                 .as_deref()
@@ -825,20 +882,7 @@ impl MeshSyncEngine {
                 response_timeout,
             )
             .await
-            .map_err(|e| match e {
-                tmate_mesh_transport::PhasedSendError::DeliveryTimeout => {
-                    PhasedFrameError::DeliveryTimedOut
-                }
-                tmate_mesh_transport::PhasedSendError::ResponseTimeout => {
-                    PhasedFrameError::ResponseTimedOut
-                }
-                tmate_mesh_transport::PhasedSendError::DeliveryFailed(te) => {
-                    PhasedFrameError::Other(MeshSyncError::Transport(te))
-                }
-                tmate_mesh_transport::PhasedSendError::ResponseFailed(te) => {
-                    PhasedFrameError::ResponseFailed(MeshSyncError::Transport(te))
-                }
-            })?;
+            .map_err(PhasedFrameError::from)?;
         if !frame.is_l0_control_frame() && matches!(reply, MeshFrame::Unsupported { .. }) {
             let rehello_ok = tokio::time::timeout(
                 deliver_timeout,
@@ -859,23 +903,85 @@ impl MeshSyncEngine {
                         response_timeout,
                     )
                     .await
-                    .map_err(|e| match e {
-                        tmate_mesh_transport::PhasedSendError::DeliveryTimeout => {
-                            PhasedFrameError::DeliveryTimedOut
-                        }
-                        tmate_mesh_transport::PhasedSendError::ResponseTimeout => {
-                            PhasedFrameError::ResponseTimedOut
-                        }
-                        tmate_mesh_transport::PhasedSendError::DeliveryFailed(te) => {
-                            PhasedFrameError::Other(MeshSyncError::Transport(te))
-                        }
-                        tmate_mesh_transport::PhasedSendError::ResponseFailed(te) => {
-                            PhasedFrameError::ResponseFailed(MeshSyncError::Transport(te))
-                        }
-                    })?;
+                    .map_err(PhasedFrameError::from)?;
                 return Ok(retry_reply);
             }
         }
+        Ok(reply)
+    }
+
+    /// Deliver `frame` to `expected_node_id` only over a fresh mTLS stream whose own business
+    /// `HelloAck` (epoch, NodeId, not control-only) advertises `required_capability`. The proof
+    /// comes from the live process on that very connection — never from a replicated
+    /// `ServerRecord`, a pooled stream, or an earlier dial — and an `Unsupported` reply is
+    /// returned as-is instead of re-dialing, so a same-certificate rollback to N-1 between
+    /// connections can never receive the request.
+    pub async fn send_frame_phased_with_live_capability(
+        &self,
+        peer_addr: &str,
+        expected_node_id: &str,
+        required_capability: &str,
+        frame: &MeshFrame,
+        deliver_timeout: Duration,
+        response_timeout: Duration,
+    ) -> Result<MeshFrame, PhasedFrameError> {
+        let expected = expected_node_id.trim();
+        if expected.is_empty() {
+            return Err(PhasedFrameError::Other(MeshSyncError::Transport(
+                tmate_mesh_transport::MeshTransportError::PeerPinMismatch {
+                    expected: String::new(),
+                },
+            )));
+        }
+        let hello = MeshFrame::Hello {
+            epoch: EPOCH,
+            l0_supported: L0_SUPPORTED,
+            protocol_version: PROTOCOL_VERSION,
+            min_supported_protocol: MIN_COMPAT_PROTOCOL_VERSION,
+            node_id: self.local_node_id.clone(),
+            server_slug: Some(self.local_server_slug()),
+            server_slug_claimed: self.is_local_server_slug_claimed(),
+            daemon_version: self.daemon_version.clone(),
+            mesh_addr: self.advertised_mesh_addr().unwrap_or_default(),
+            control_capabilities: default_control_capabilities(),
+            join_token: None,
+        };
+        let accept = |ack: &MeshFrame| match ack {
+            MeshFrame::HelloAck {
+                epoch,
+                node_id,
+                control_only: false,
+                control_capabilities,
+                ..
+            } if *epoch == EPOCH && node_id == expected => {
+                if control_capabilities
+                    .iter()
+                    .any(|c| c == required_capability)
+                {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "peer {peer_addr} live process does not advertise `{required_capability}`"
+                    ))
+                }
+            }
+            other => Err(format!(
+                "peer {peer_addr} did not acknowledge a business Hello as node {expected}: {other:?}"
+            )),
+        };
+        let (reply, verified) = self
+            .transport
+            .send_after_handshake_phased(
+                peer_addr,
+                expected,
+                &hello,
+                accept,
+                frame,
+                deliver_timeout,
+                response_timeout,
+            )
+            .await?;
+        Self::ensure_verified_pin(Some(expected), &verified).map_err(PhasedFrameError::Other)?;
         Ok(reply)
     }
 
@@ -1971,7 +2077,7 @@ impl MeshSyncEngine {
                     min_supported_protocol: MIN_COMPAT_PROTOCOL_VERSION,
                     app_version: self.daemon_version.clone(),
                     node_id: self.local_node_id.clone(),
-                    control_capabilities: default_control_capabilities(),
+                    control_capabilities: tmate_protocol::default_mesh_control_capabilities(),
                     assigned_server_slug,
                     control_only: false,
                     reason: None,
@@ -3997,6 +4103,108 @@ mod tests {
         assert_eq!(local.server_slug.as_deref(), Some("a100-prod"));
         assert_eq!(local.display_name, "a100-prod");
         assert_eq!(local.name_updated_at_ms, 200);
+    }
+
+    #[tokio::test]
+    async fn live_capability_send_reaches_only_the_pinned_capable_process() {
+        let store_a = Store::open_in_memory().unwrap();
+        let store_b = Store::open_in_memory().unwrap();
+        let id_a = NodeIdentity::generate_ephemeral().unwrap();
+        let id_b = NodeIdentity::generate_ephemeral().unwrap();
+        let node_a_id = id_a.node_id.clone();
+        for (store, nid, slug) in [
+            (&store_a, &node_a_id, "alpha"),
+            (&store_b, &id_b.node_id, "beta"),
+        ] {
+            store
+                .upsert_server(&ServerRecord {
+                    id: "local".into(),
+                    node_id: Some(nid.clone()),
+                    server_slug: Some(slug.into()),
+                    display_name: slug.into(),
+                    source: ServerSource::Local,
+                    status: ServerStatus::Online,
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        let engine_a =
+            MeshSyncEngine::new(id_a.clone(), "alpha".into(), "0.4.0".into(), store_a).unwrap();
+        let engine_b =
+            MeshSyncEngine::new(id_b.clone(), "beta".into(), "0.4.0".into(), store_b).unwrap();
+        let (listener_a, addr_a) = bind_tls_mesh_listener("127.0.0.1:0", &id_a).await.unwrap();
+        engine_a.set_mesh_addr(addr_a.to_string());
+        let eng_a_srv = engine_a.clone();
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, peer_node_id)) = listener_a.accept().await else {
+                    continue;
+                };
+                let eng = eng_a_srv.clone();
+                tokio::spawn(async move {
+                    while let Ok(frame) = read_frame::<_, MeshFrame>(&mut sock).await {
+                        let Ok(reply) =
+                            eng.handle_incoming_authenticated(frame, Some(&peer_node_id))
+                        else {
+                            break;
+                        };
+                        if write_frame(&mut sock, &reply).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        let tok = engine_a.create_join_token_for(Some("beta".into()));
+        engine_b
+            .join_peer(&addr_a.to_string(), &tok, Default::default())
+            .await
+            .unwrap();
+
+        let ping = MeshFrame::Heartbeat {
+            node_id: node_a_id.clone(),
+            timestamp: Utc::now(),
+        };
+        let send = |nid: &'static str, cap: &'static str| {
+            let engine_b = engine_b.clone();
+            let addr = addr_a.to_string();
+            let ping = ping.clone();
+            let nid = if nid.is_empty() {
+                node_a_id.clone()
+            } else {
+                nid.to_string()
+            };
+            async move {
+                engine_b
+                    .send_frame_phased_with_live_capability(
+                        &addr,
+                        &nid,
+                        cap,
+                        &ping,
+                        Duration::from_secs(5),
+                        Duration::from_secs(5),
+                    )
+                    .await
+            }
+        };
+        assert!(matches!(
+            send("", tmate_domain::MESH_CAP_PINNED_BOOTSTRAP).await,
+            Ok(MeshFrame::Heartbeat { .. })
+        ));
+        assert!(
+            send("node-someone-else", tmate_domain::MESH_CAP_PINNED_BOOTSTRAP)
+                .await
+                .is_err(),
+            "delivery must be pinned to the expected NodeId"
+        );
+        assert!(
+            matches!(
+                send("", "cap-nobody-has").await,
+                Err(PhasedFrameError::Other(MeshSyncError::Rejected(_)))
+            ),
+            "a capability missing from the live HelloAck must stop delivery"
+        );
+        server_task.abort();
     }
 
     #[tokio::test]
@@ -7703,6 +7911,81 @@ mod tests {
         let forced = engine.sync_all_peers_force().await.unwrap();
         assert_eq!(forced.peers_checked, 1);
         assert_eq!(forced.peers_offline, 1);
+    }
+
+    #[tokio::test]
+    async fn send_frame_to_node_refuses_a_different_peer_answering_at_the_same_address() {
+        let store = Store::open_in_memory().unwrap();
+        let id_self = NodeIdentity::generate_ephemeral().unwrap();
+        let id_a = NodeIdentity::generate_ephemeral().unwrap();
+        let id_b = NodeIdentity::generate_ephemeral().unwrap();
+
+        let (listener_b, addr_b) = bind_tls_mesh_listener("127.0.0.1:0", &id_b).await.unwrap();
+        let addr = addr_b.to_string();
+        let server_task = tokio::spawn(async move {
+            loop {
+                // A refused handshake (the client pinned A) surfaces as an accept error.
+                let Ok((mut sock, _)) = listener_b.accept().await else {
+                    continue;
+                };
+                while read_frame::<_, MeshFrame>(&mut sock).await.is_ok() {
+                    let _ = write_frame(
+                        &mut sock,
+                        &MeshFrame::ControlUpgradeAck {
+                            accepted: true,
+                            strategy: "dry_run".into(),
+                            message: "answered by B".into(),
+                        },
+                    )
+                    .await;
+                }
+            }
+        });
+
+        // A's stale record and the live paired B share one Mesh address; an address lookup
+        // pins whichever record it finds first.
+        for (id, node) in [("a-peer-b", &id_b), ("z-peer-a", &id_a)] {
+            store
+                .upsert_server(&ServerRecord {
+                    id: id.into(),
+                    node_id: Some(node.node_id.clone()),
+                    server_slug: Some(id.into()),
+                    display_name: id.into(),
+                    source: ServerSource::MeshPeer,
+                    status: ServerStatus::Online,
+                    mesh_addr: Some(addr.clone()),
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        let engine =
+            MeshSyncEngine::new(id_self, "server-self".into(), "0.4.0".into(), store).unwrap();
+        let frame = MeshFrame::ControlUpgrade {
+            target_version: None,
+            artifact_url: None,
+            sha256: None,
+            dry_run: true,
+        };
+
+        let err = engine
+            .send_frame_to_node(&addr, Some(&id_a.node_id), &frame)
+            .await
+            .expect_err("B must not be accepted as A");
+        assert!(err.is_peer_identity_mismatch(), "{err:?}");
+        let err = engine
+            .send_frame_to_node(&addr, Some(""), &frame)
+            .await
+            .expect_err("an empty NodeId must never fall back to the address pin");
+        assert!(err.is_peer_identity_mismatch(), "{err:?}");
+        let ok = engine
+            .send_frame_to_node(&addr, Some(&id_b.node_id), &frame)
+            .await;
+        assert!(
+            matches!(ok, Ok(MeshFrame::ControlUpgradeAck { accepted: true, .. })),
+            "{ok:?}"
+        );
+
+        server_task.abort();
     }
 
     #[tokio::test]
