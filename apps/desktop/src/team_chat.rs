@@ -807,7 +807,7 @@ impl TmateApp {
 
     pub(crate) fn open_team_chat(&mut self, team_id: String, cx: &mut Context<Self>) {
         self.active_team_id = Some(team_id);
-        self.active_view = ActiveView::TeamChat;
+        self.set_active_view(ActiveView::TeamChat, cx);
         self.team_add_member_picker_open = false;
         self.team_context_menu = None;
         self.refresh_active_team_messages(cx);
@@ -1596,7 +1596,7 @@ impl TmateApp {
             .cloned()
         {
             self.selected_pane_id = Some(sess.id);
-            self.active_view = ActiveView::Sessions;
+            self.set_active_view(ActiveView::Sessions, cx);
             self.reconcile_terminal_search();
             self.refresh_workspace_inspector(cx);
             cx.notify();

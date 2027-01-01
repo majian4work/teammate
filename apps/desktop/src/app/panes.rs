@@ -1239,6 +1239,7 @@ impl TmateApp {
                     Vec::new();
                 let mut files_changed_events: Vec<(String, String)> = Vec::new();
                 let mut dispatch_updates: Vec<tmate_domain::Dispatch> = Vec::new();
+                let mut todo_updates: Vec<tmate_domain::TodoItem> = Vec::new();
                 let mut latest_banner: Option<String> = None;
                 let mut need_snapshot_refresh = false;
                 let mut need_resync_catchup = false;
@@ -1302,6 +1303,14 @@ impl TmateApp {
                                 } else {
                                     need_snapshot_refresh = true;
                                 }
+                            } else if ev.event_type == "todo.updated" {
+                                // Todo items live outside the core snapshot; apply the pushed
+                                // item directly instead of forcing a snapshot refresh.
+                                if let Some(item) = ev.payload.get("todo").and_then(|v| {
+                                    serde_json::from_value::<tmate_domain::TodoItem>(v.clone()).ok()
+                                }) {
+                                    todo_updates.push(item);
+                                }
                             } else {
                                 if ev.event_type == "server.bootstrap" {
                                     bootstrap_progress_updates.push((ev.entity_id, None));
@@ -1364,6 +1373,9 @@ impl TmateApp {
                     }
                     for d in dispatch_updates {
                         this.apply_dispatch_update(d, cx);
+                        changed = true;
+                    }
+                    if !todo_updates.is_empty() && this.apply_todo_events(todo_updates, cx) {
                         changed = true;
                     }
                     for (sid, progress_opt) in bootstrap_progress_updates {
@@ -1437,6 +1449,10 @@ impl TmateApp {
                     );
                     if connect_needs_snapshot {
                         this.refresh_dispatches_async(cx);
+                    }
+                    if connect_needs_snapshot || need_resync_catchup {
+                        // `todo.updated` pushes may have been missed: reseed the Todo cache once.
+                        this.refresh_todos_async(cx);
                     }
                     if changed {
                         this.sync_status_notice_timer(cx);
@@ -2055,10 +2071,11 @@ impl TmateApp {
         self.mark_pane_read(&sid);
         if group_changed {
             self.current_files_dir.clear();
-            self.preview = None;
+            self.discard_preview();
             self.workspace_files.clear();
             self.workspace_diffs.clear();
             self.pending_clear_files_filter = true;
+            self.clear_todo_transient();
         }
         if self.right_panel_open {
             self.refresh_workspace_inspector(cx);

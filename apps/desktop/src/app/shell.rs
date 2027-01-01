@@ -76,7 +76,7 @@ impl TmateApp {
                 .tooltip(label)
                 .selected(active)
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.active_view = view;
+                    this.set_active_view(view, cx);
                     if view == ActiveView::TeamChat {
                         this.ensure_active_team_selected(cx);
                     } else if view == ActiveView::Servers {
@@ -148,7 +148,7 @@ impl TmateApp {
                             .selected(debug_active)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 let was_open = this.active_view == ActiveView::SelfImproveDebug;
-                                this.active_view = ActiveView::SelfImproveDebug;
+                                this.set_active_view(ActiveView::SelfImproveDebug, cx);
                                 this.open_self_evolve_attention(was_open);
                                 if this.self_improve_tab == SelfImproveSubTab::SelfImprove {
                                     this.maybe_auto_launch_self_evolve(window, cx);
@@ -171,7 +171,7 @@ impl TmateApp {
                     .tooltip(t(loc, TextKey::NavSettings))
                     .selected(settings_active)
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.active_view = ActiveView::Settings;
+                        this.set_active_view(ActiveView::Settings, cx);
                         cx.notify();
                     })),
             );

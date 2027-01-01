@@ -73,7 +73,6 @@ pub enum TextKey {
     DebugActionOpenTab,
     NewWorkspace,
     NewTerminal,
-    ToggleInspector,
     ByWorkspace,
     ByServer,
     TabFiles,
@@ -539,6 +538,38 @@ pub enum TextKey {
     PaneStatusCompleted,
     PaneStatusFailed,
     PaneStatusOffline,
+    TodoTitle,
+    TodoGroupByAgent,
+    TodoGroupByStatus,
+    TodoGroupFlat,
+    TodoGroupTooltip,
+    TodoAdd,
+    TodoAddPlaceholder,
+    TodoEditPlaceholder,
+    TodoScopeCurrent,
+    TodoScopeAll,
+    TodoUnassigned,
+    TodoCompleted,
+    TodoStatusPending,
+    TodoStatusInProgress,
+    TodoStatusBlocked,
+    TodoStatusDone,
+    TodoAssign,
+    TodoJumpToPane,
+    TodoEdit,
+    TodoDelete,
+    TodoConfirmDelete,
+    TodoRailTooltip,
+    TodoCycleStatusTooltip,
+    TodoGroupCountTooltip,
+    TodoMutateFailed,
+    TodoErrInvalidTitle,
+    TodoErrNotFound,
+    TodoErrUnknownScope,
+    TodoErrUnknownAssignee,
+    TodoErrDaemonUnavailable,
+    TodoLoading,
+    TodoLoadFailed,
 }
 
 pub fn t(locale: Locale, key: TextKey) -> &'static str {
@@ -660,9 +691,6 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
 
         (Locale::En, TextKey::NewTerminal) => "New terminal",
         (Locale::ZhCn, TextKey::NewTerminal) => "新建终端",
-
-        (Locale::En, TextKey::ToggleInspector) => "Toggle inspector panel",
-        (Locale::ZhCn, TextKey::ToggleInspector) => "切换检查器面板",
 
         (Locale::En, TextKey::ByWorkspace) => "By Workspace",
         (Locale::ZhCn, TextKey::ByWorkspace) => "按工作区",
@@ -2192,6 +2220,99 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
 
         (Locale::En, TextKey::PaneStatusOffline) => "Offline",
         (Locale::ZhCn, TextKey::PaneStatusOffline) => "离线",
+
+        (Locale::En, TextKey::TodoTitle) => "Todo",
+        (Locale::ZhCn, TextKey::TodoTitle) => "待办",
+
+        (Locale::En, TextKey::TodoGroupByAgent) => "By Agent",
+        (Locale::ZhCn, TextKey::TodoGroupByAgent) => "按 Agent",
+
+        (Locale::En, TextKey::TodoGroupByStatus) => "By Status",
+        (Locale::ZhCn, TextKey::TodoGroupByStatus) => "按状态",
+
+        (Locale::En, TextKey::TodoGroupFlat) => "Flat",
+        (Locale::ZhCn, TextKey::TodoGroupFlat) => "平铺",
+
+        (Locale::En, TextKey::TodoGroupTooltip) => "Change grouping",
+        (Locale::ZhCn, TextKey::TodoGroupTooltip) => "切换分组方式",
+
+        (Locale::En, TextKey::TodoAdd) => "Add todo",
+        (Locale::ZhCn, TextKey::TodoAdd) => "添加待办",
+
+        (Locale::En, TextKey::TodoAddPlaceholder) => "New todo… (Enter to add, Esc to cancel)",
+        (Locale::ZhCn, TextKey::TodoAddPlaceholder) => "新待办…（Enter 添加，Esc 取消）",
+
+        (Locale::En, TextKey::TodoEditPlaceholder) => "Edit title… (Enter to save, Esc to cancel)",
+        (Locale::ZhCn, TextKey::TodoEditPlaceholder) => "编辑标题…（Enter 保存，Esc 取消）",
+
+        (Locale::En, TextKey::TodoScopeCurrent) => "Current",
+        (Locale::ZhCn, TextKey::TodoScopeCurrent) => "当前",
+
+        (Locale::En, TextKey::TodoScopeAll) => "All",
+        (Locale::ZhCn, TextKey::TodoScopeAll) => "全部",
+
+        (Locale::En, TextKey::TodoUnassigned) => "Unassigned",
+        (Locale::ZhCn, TextKey::TodoUnassigned) => "未指派",
+
+        (Locale::En, TextKey::TodoCompleted) => "Completed ({n})",
+        (Locale::ZhCn, TextKey::TodoCompleted) => "已完成（{n}）",
+
+        (Locale::En, TextKey::TodoStatusPending) => "Pending",
+        (Locale::ZhCn, TextKey::TodoStatusPending) => "待处理",
+
+        (Locale::En, TextKey::TodoStatusInProgress) => "In Progress",
+        (Locale::ZhCn, TextKey::TodoStatusInProgress) => "进行中",
+
+        (Locale::En, TextKey::TodoStatusBlocked) => "Blocked",
+        (Locale::ZhCn, TextKey::TodoStatusBlocked) => "受阻",
+
+        (Locale::En, TextKey::TodoStatusDone) => "Done",
+        (Locale::ZhCn, TextKey::TodoStatusDone) => "已完成",
+
+        (Locale::En, TextKey::TodoAssign) => "Assign to Agent…",
+        (Locale::ZhCn, TextKey::TodoAssign) => "指派给 Agent…",
+
+        (Locale::En, TextKey::TodoJumpToPane) => "Jump to Pane",
+        (Locale::ZhCn, TextKey::TodoJumpToPane) => "跳转到窗格",
+
+        (Locale::En, TextKey::TodoEdit) => "Edit",
+        (Locale::ZhCn, TextKey::TodoEdit) => "编辑",
+
+        (Locale::En, TextKey::TodoDelete) => "Delete",
+        (Locale::ZhCn, TextKey::TodoDelete) => "删除",
+
+        (Locale::En, TextKey::TodoConfirmDelete) => "Confirm delete",
+        (Locale::ZhCn, TextKey::TodoConfirmDelete) => "确认删除",
+
+        (Locale::En, TextKey::TodoRailTooltip) => "Todo ({n} open)",
+        (Locale::ZhCn, TextKey::TodoRailTooltip) => "待办（{n} 项未完成）",
+
+        (Locale::En, TextKey::TodoCycleStatusTooltip) => "Change status",
+        (Locale::ZhCn, TextKey::TodoCycleStatusTooltip) => "切换状态",
+
+        (Locale::En, TextKey::TodoGroupCountTooltip) => "{active} in progress · {open} open",
+        (Locale::ZhCn, TextKey::TodoGroupCountTooltip) => "{active} 项进行中 · {open} 项未完成",
+
+        (Locale::En, TextKey::TodoMutateFailed) => "Couldn't update the todo",
+        (Locale::ZhCn, TextKey::TodoMutateFailed) => "待办更新失败",
+        (Locale::En, TextKey::TodoErrInvalidTitle) => "Todo title can't be empty",
+        (Locale::ZhCn, TextKey::TodoErrInvalidTitle) => "待办标题不能为空",
+        (Locale::En, TextKey::TodoErrNotFound) => "This todo no longer exists",
+        (Locale::ZhCn, TextKey::TodoErrNotFound) => "该待办已不存在",
+        (Locale::En, TextKey::TodoErrUnknownScope) => {
+            "The todo's team or workspace no longer exists"
+        }
+        (Locale::ZhCn, TextKey::TodoErrUnknownScope) => "待办所属的团队或工作区已不存在",
+        (Locale::En, TextKey::TodoErrUnknownAssignee) => {
+            "The assigned agent is no longer available"
+        }
+        (Locale::ZhCn, TextKey::TodoErrUnknownAssignee) => "指派的 Agent 已不可用",
+        (Locale::En, TextKey::TodoErrDaemonUnavailable) => "Couldn't reach the Teammate service",
+        (Locale::ZhCn, TextKey::TodoErrDaemonUnavailable) => "无法连接 Teammate 服务",
+        (Locale::En, TextKey::TodoLoading) => "Loading todos…",
+        (Locale::ZhCn, TextKey::TodoLoading) => "正在加载待办…",
+        (Locale::En, TextKey::TodoLoadFailed) => "Couldn't load todos",
+        (Locale::ZhCn, TextKey::TodoLoadFailed) => "待办加载失败",
     }
 }
 

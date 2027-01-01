@@ -1045,23 +1045,6 @@ impl TmateApp {
                                 window.focus(&this.term_focus_handle, cx);
                             })),
                     ),
-                    TitlebarHeaderSlot::Inspector => header_actions.child(
-                        Button::new("btn-toggle-inspector")
-                            .ghost()
-                            .xsmall()
-                            .selected(self.right_panel_open)
-                            .icon(IconName::PanelRight)
-                            .tooltip(t(loc, TextKey::ToggleInspector))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.right_panel_open = !this.right_panel_open;
-                                if this.right_panel_open {
-                                    this.refresh_workspace_inspector(cx);
-                                } else {
-                                    this.preview = None;
-                                }
-                                cx.notify();
-                            })),
-                    ),
                 };
             }
 
@@ -1756,7 +1739,6 @@ pub(crate) enum TitlebarHeaderSlot {
     Zoom,
     SplitRow,
     SplitCol,
-    Inspector,
 }
 
 /// Exact set of right-side header buttons rendered in the Sessions titlebar.
@@ -1782,11 +1764,12 @@ impl TitlebarHeaderActions {
     }
 
     /// Left-to-right button order: conditional zoom sits on the outer (left) edge
-    /// while always-present controls (`SplitRow`, `SplitCol`, `Inspector`) stay
-    /// contiguous and anchored to the right so split buttons never shift when a
-    /// tab transitions between 1 pane and >1 panes.
+    /// while always-present controls (`SplitRow`, `SplitCol`) stay contiguous and
+    /// anchored to the right so split buttons never shift when a tab transitions
+    /// between 1 pane and >1 panes. The right drawer is toggled from the right Tool
+    /// Rail, never from the titlebar.
     pub(crate) fn ordered_slots(self) -> Vec<TitlebarHeaderSlot> {
-        let mut slots = Vec::with_capacity(4);
+        let mut slots = Vec::with_capacity(3);
         if self.show_zoom_button {
             slots.push(TitlebarHeaderSlot::Zoom);
         }
@@ -1794,7 +1777,6 @@ impl TitlebarHeaderActions {
             slots.push(TitlebarHeaderSlot::SplitRow);
             slots.push(TitlebarHeaderSlot::SplitCol);
         }
-        slots.push(TitlebarHeaderSlot::Inspector);
         slots
     }
 
@@ -1969,14 +1951,10 @@ mod tests {
         let one_pane = TitlebarHeaderActions::for_sessions(true, 1).ordered_slots();
         let two_panes = TitlebarHeaderActions::for_sessions(true, 2).ordered_slots();
 
-        assert_eq!(none, vec![TitlebarHeaderSlot::Inspector]);
+        assert!(none.is_empty());
         assert_eq!(
             one_pane,
-            vec![
-                TitlebarHeaderSlot::SplitRow,
-                TitlebarHeaderSlot::SplitCol,
-                TitlebarHeaderSlot::Inspector,
-            ]
+            vec![TitlebarHeaderSlot::SplitRow, TitlebarHeaderSlot::SplitCol]
         );
         assert_eq!(
             two_panes,
@@ -1984,7 +1962,6 @@ mod tests {
                 TitlebarHeaderSlot::Zoom,
                 TitlebarHeaderSlot::SplitRow,
                 TitlebarHeaderSlot::SplitCol,
-                TitlebarHeaderSlot::Inspector,
             ]
         );
         // Right-anchored suffix must remain identical across 1 -> 2 pane transitions
@@ -1998,15 +1975,15 @@ mod tests {
     #[test]
     fn titlebar_width_budget_keeps_os_controls_visible_for_all_button_combos() {
         let combos = [
-            TitlebarHeaderActions::for_sessions(false, 0), // 1 button (inspector only)
-            TitlebarHeaderActions::for_sessions(true, 1),  // 3 buttons (split x2 + inspector)
-            TitlebarHeaderActions::for_sessions(true, 2), // 4 buttons (split x2 + zoom + inspector)
-            TitlebarHeaderActions::for_sessions(false, 3), // defensive: no selected pane => 1 button
+            TitlebarHeaderActions::for_sessions(false, 0), // no buttons
+            TitlebarHeaderActions::for_sessions(true, 1),  // 2 buttons (split x2)
+            TitlebarHeaderActions::for_sessions(true, 2),  // 3 buttons (split x2 + zoom)
+            TitlebarHeaderActions::for_sessions(false, 3), // defensive: no selected pane => 0
         ];
-        assert_eq!(combos[0].button_count(), 1);
-        assert_eq!(combos[1].button_count(), 3);
-        assert_eq!(combos[2].button_count(), 4);
-        assert_eq!(combos[3].button_count(), 1);
+        assert_eq!(combos[0].button_count(), 0);
+        assert_eq!(combos[1].button_count(), 2);
+        assert_eq!(combos[2].button_count(), 3);
+        assert_eq!(combos[3].button_count(), 0);
 
         // Wide, default, minimum supported width, and ultra-narrow windows on Linux/Windows.
         let widths = [

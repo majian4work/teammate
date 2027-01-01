@@ -906,12 +906,8 @@ impl TmateApp {
                     .children(preview_split),
             );
 
-        // 3. Right Unified Workspace Inspector (`Files` / `Changes` / `Env`) — collapsed by default,
-        // toggled via the `btn-toggle-inspector` button in the unified title bar.
-        let right_panel = self
-            .right_panel_open
-            .then(|| self.render_right_inspector(cx).into_any_element());
-
+        // The right drawer (`Files` / `Changes` / `Todo`) and its Tool Rail are mounted at the
+        // window root (`views::right_rail`) so they span every view that owns tools.
         h_flex()
             .flex_1()
             .size_full()
@@ -920,7 +916,6 @@ impl TmateApp {
             .overflow_hidden()
             .child(sidebar)
             .child(center)
-            .children(right_panel)
     }
 
     /// The Workspace row's single status icon left of `wN`. Waiting and unread icons are
@@ -1137,8 +1132,13 @@ impl TmateApp {
                                     cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                                         cx.stop_propagation();
                                         let vw = f32::from(window.viewport_size().width);
-                                        let sidebar_w =
-                                            256.0 + if this.right_panel_open { 280.0 } else { 0.0 };
+                                        let sidebar_w = 256.0
+                                            + crate::views::right_rail::RIGHT_RAIL_W
+                                            + if this.right_panel_open {
+                                                crate::views::right_rail::RIGHT_DRAWER_W
+                                            } else {
+                                                0.0
+                                            };
                                         let extent = (vw - sidebar_w).max(320.0);
                                         this.active_split_drag = Some(crate::SplitDragState {
                                             workspace_id: drag_ws_id.clone(),
@@ -1465,7 +1465,7 @@ impl TmateApp {
                                 .icon(IconName::Close)
                                 .tooltip(t(loc, TextKey::ActionClose))
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.preview = None;
+                                    this.discard_preview();
                                     cx.notify();
                                 })),
                         ),
@@ -1475,14 +1475,10 @@ impl TmateApp {
         )
     }
 
-    fn render_right_inspector(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// Body of the `Files` / `Changes` drawer tools; the drawer chrome (header, rail) lives in
+    /// `views::right_rail`.
+    pub(crate) fn render_inspector_body(&self, cx: &mut Context<Self>) -> AnyElement {
         let loc = self.locale;
-        let changes_count = self.workspace_diffs.len();
-        let changes_label = if changes_count > 0 {
-            format!("{} ({changes_count})", t(loc, TextKey::TabChanges))
-        } else {
-            t(loc, TextKey::TabChanges).to_string()
-        };
 
         let active_preview_path = match &self.preview {
             Some(
@@ -1493,7 +1489,7 @@ impl TmateApp {
             _ => None,
         };
 
-        let body = match self.right_tab {
+        match self.right_tab {
             RightInspectorTab::Files => {
                 let filter_query = self.files_filter_input.read(cx).value().to_string();
                 let filter_active = !filter_query.trim().is_empty();
@@ -1773,139 +1769,8 @@ impl TmateApp {
                 }
                 col.into_any_element()
             }
-        };
-
-        let is_files = self.right_tab == RightInspectorTab::Files;
-        let is_changes = self.right_tab == RightInspectorTab::Changes;
-
-        v_flex()
-            .w_72()
-            .min_w_72()
-            .flex_shrink_0()
-            .h_full()
-            .overflow_hidden()
-            .bg(cx.theme().sidebar)
-            .border_l_1()
-            .border_color(cx.theme().border)
-            .child(
-                h_flex()
-                    .flex_shrink_0()
-                    .h(px(38.0))
-                    .pr_2()
-                    .justify_between()
-                    .items_center()
-                    .bg(cx.theme().tab_bar)
-                    .border_b_1()
-                    .border_color(cx.theme().border)
-                    .child(
-                        h_flex()
-                            .h_full()
-                            .items_center()
-                            .child(
-                                h_flex()
-                                    .id("rp-files")
-                                    .h_full()
-                                    .px_3()
-                                    .items_center()
-                                    .text_xs()
-                                    .border_b_2()
-                                    .when(is_files, |el| {
-                                        el.bg(cx.theme().sidebar)
-                                            .border_color(cx.theme().primary)
-                                            .text_color(cx.theme().foreground)
-                                            .font_semibold()
-                                    })
-                                    .when(!is_files, |el| {
-                                        el.border_color(gpui::transparent_black())
-                                            .text_color(cx.theme().muted_foreground)
-                                            .hover(|s| {
-                                                s.bg(cx.theme().secondary)
-                                                    .text_color(cx.theme().foreground)
-                                            })
-                                    })
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, window, cx| {
-                                            if this.right_tab != RightInspectorTab::Files {
-                                                this.right_tab = RightInspectorTab::Files;
-                                                this.preview = None;
-                                                this.current_files_dir.clear();
-                                                this.files_filter_input.update(cx, |inp, cx| {
-                                                    if !inp.value().is_empty() {
-                                                        inp.set_value(String::new(), window, cx);
-                                                    }
-                                                });
-                                            }
-                                            this.refresh_workspace_inspector(cx);
-                                            cx.notify();
-                                        }),
-                                    )
-                                    .child(t(loc, TextKey::TabFiles)),
-                            )
-                            .child(
-                                h_flex()
-                                    .id("rp-changes")
-                                    .h_full()
-                                    .px_3()
-                                    .items_center()
-                                    .text_xs()
-                                    .border_b_2()
-                                    .when(is_changes, |el| {
-                                        el.bg(cx.theme().sidebar)
-                                            .border_color(cx.theme().primary)
-                                            .text_color(cx.theme().foreground)
-                                            .font_semibold()
-                                    })
-                                    .when(!is_changes, |el| {
-                                        el.border_color(gpui::transparent_black())
-                                            .text_color(cx.theme().muted_foreground)
-                                            .hover(|s| {
-                                                s.bg(cx.theme().secondary)
-                                                    .text_color(cx.theme().foreground)
-                                            })
-                                    })
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, window, cx| {
-                                            if this.right_tab != RightInspectorTab::Changes {
-                                                this.right_tab = RightInspectorTab::Changes;
-                                                this.preview = None;
-                                                this.current_files_dir.clear();
-                                                this.files_filter_input.update(cx, |inp, cx| {
-                                                    if !inp.value().is_empty() {
-                                                        inp.set_value(String::new(), window, cx);
-                                                    }
-                                                });
-                                            }
-                                            this.refresh_workspace_inspector(cx);
-                                            cx.notify();
-                                        }),
-                                    )
-                                    .child(changes_label),
-                            ),
-                    )
-                    .child(
-                        Button::new("rp-refresh")
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::RefreshCw)
-                            .tooltip(t(loc, TextKey::ActionRefresh))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.refresh_workspace_inspector(cx);
-                                cx.notify();
-                            })),
-                    ),
-            )
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .min_h_0()
-                    .p_2()
-                    .gap_2()
-                    .overflow_hidden()
-                    .child(body),
-            )
+            RightInspectorTab::Todo => div().into_any_element(),
+        }
     }
 }
 

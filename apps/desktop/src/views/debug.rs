@@ -1376,7 +1376,7 @@ impl TmateApp {
                                         .outline()
                                         .label(t(loc, TextKey::DebugActionOpenTab))
                                         .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.active_view = crate::ActiveView::Sessions;
+                                            this.set_active_view(crate::ActiveView::Sessions, cx);
                                             this.select_pane(sid_open.clone(), cx);
                                             this.term_focus_handle.focus(window, cx);
                                         })),

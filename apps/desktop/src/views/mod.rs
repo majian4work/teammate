@@ -27,8 +27,10 @@ mod chrome;
 mod debug;
 pub(crate) mod delegation;
 pub(crate) mod pane_needs_you;
+pub(crate) mod right_rail;
 pub(crate) mod servers;
 mod settings;
+pub(crate) mod todo_panel;
 pub(crate) mod workspaces;
 
 pub(crate) use servers::{

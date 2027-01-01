@@ -156,7 +156,7 @@ impl TmateApp {
         }
         self.self_evolve_launching = true;
         self.self_improve_tab = SelfImproveSubTab::SelfImprove;
-        self.active_view = ActiveView::SelfImproveDebug;
+        self.set_active_view(ActiveView::SelfImproveDebug, cx);
         cx.notify();
 
         let profile_id = self.self_evolve_agent_id.clone();
@@ -375,7 +375,7 @@ impl TmateApp {
                                 .entry(pane_id)
                                 .or_insert_with(PaneTerminalBuffer::new);
                         }
-                        this.active_view = ActiveView::SelfImproveDebug;
+                        this.set_active_view(ActiveView::SelfImproveDebug, cx);
                         this.self_improve_tab = SelfImproveSubTab::SelfImprove;
                         this.active_modal = None;
                     }

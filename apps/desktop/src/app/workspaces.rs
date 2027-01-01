@@ -280,7 +280,14 @@ impl TmateApp {
     /// - Only fetches data for the currently active tab (`Files` vs `Changes`) so `git diff`
     ///   is never spawned when the Changes panel isn't open.
     pub(crate) fn refresh_workspace_inspector(&mut self, cx: &mut Context<Self>) {
-        if !self.right_panel_open {
+        // Files/Changes only, and only while that tool is actually on screen (never from a
+        // snapshot change while the user is on Teams/Settings); Todo fetches via `refresh_right_tool`.
+        if !crate::views::right_rail::drawer_visible(
+            self.active_view,
+            self.right_panel_open,
+            self.right_tab,
+        ) || self.right_tab == RightInspectorTab::Todo
+        {
             return;
         }
         let tab = self.right_tab;
@@ -338,6 +345,7 @@ impl TmateApp {
                     }
                 });
             }
+            RightInspectorTab::Todo => {}
         })
         .detach();
     }
@@ -609,8 +617,10 @@ impl TmateApp {
     }
 
     pub(crate) fn open_workspace_file_preview(&mut self, rel_path: String, cx: &mut Context<Self>) {
-        let dir = self.active_working_dir();
-        let srv = self.active_server_id();
+        self.preview_gen = self.preview_gen.wrapping_add(1);
+        let issued = self.file_preview_ctx();
+        let dir = issued.dir.clone();
+        let srv = issued.server.clone();
         let client = Arc::clone(&self.client);
         let rt = Arc::clone(&self.runtime);
         let rel = rel_path.clone();
@@ -622,6 +632,12 @@ impl TmateApp {
                 })
                 .await;
             let _ = weak.update(cx, |this, cx| {
+                if !crate::views::right_rail::file_preview_reply_is_current(
+                    &issued,
+                    &this.file_preview_ctx(),
+                ) {
+                    return;
+                }
                 match res {
                     Ok(file) => {
                         let lower = file.relative_path.to_ascii_lowercase();
@@ -974,6 +990,13 @@ impl TmateApp {
                 QuickSwitcherAction::OpenInspectorChanges,
             ),
             (
+                "cmd-open-todo",
+                t(loc, TextKey::TodoTitle),
+                String::new(),
+                "todo tasks checklist agents",
+                QuickSwitcherAction::OpenInspectorTodo,
+            ),
+            (
                 "cmd-open-teams",
                 t(loc, TextKey::NavTeams),
                 String::new(),
@@ -1101,12 +1124,11 @@ impl TmateApp {
         self.active_modal = None;
         match action {
             QuickSwitcherAction::SelectSession(sid) => {
-                self.active_view = ActiveView::Sessions;
-                self.select_pane(sid, cx);
+                self.show_pane_in_workspaces(sid, cx);
                 window.focus(&self.term_focus_handle, cx);
             }
             QuickSwitcherAction::NewTerminalTab => {
-                self.active_view = ActiveView::Sessions;
+                self.set_active_view(ActiveView::Sessions, cx);
                 self.quick_new_terminal(cx);
                 window.focus(&self.term_focus_handle, cx);
             }
@@ -1116,27 +1138,27 @@ impl TmateApp {
                 }
             }
             QuickSwitcherAction::SplitPaneRight => {
-                self.active_view = ActiveView::Sessions;
+                self.set_active_view(ActiveView::Sessions, cx);
                 self.split_selected_pane(tmate_domain::SplitDirection::Row, cx);
                 window.focus(&self.term_focus_handle, cx);
             }
             QuickSwitcherAction::SplitPaneDown => {
-                self.active_view = ActiveView::Sessions;
+                self.set_active_view(ActiveView::Sessions, cx);
                 self.split_selected_pane(tmate_domain::SplitDirection::Column, cx);
                 window.focus(&self.term_focus_handle, cx);
             }
             QuickSwitcherAction::FocusNextPane => {
-                self.active_view = ActiveView::Sessions;
+                self.set_active_view(ActiveView::Sessions, cx);
                 self.focus_next_pane(cx);
                 window.focus(&self.term_focus_handle, cx);
             }
             QuickSwitcherAction::TogglePaneZoom => {
-                self.active_view = ActiveView::Sessions;
+                self.set_active_view(ActiveView::Sessions, cx);
                 let _ = self.toggle_zoom_selected_pane(cx);
                 window.focus(&self.term_focus_handle, cx);
             }
             QuickSwitcherAction::SearchTerminal => {
-                self.active_view = ActiveView::Sessions;
+                self.set_active_view(ActiveView::Sessions, cx);
                 self.open_terminal_search(window, cx);
             }
             QuickSwitcherAction::ZoomInTerminal => {
@@ -1149,12 +1171,12 @@ impl TmateApp {
                 self.set_terminal_font_size(DEFAULT_TERMINAL_FONT_SIZE, cx);
             }
             QuickSwitcherAction::NextTerminalTab => {
-                self.active_view = ActiveView::Sessions;
+                self.set_active_view(ActiveView::Sessions, cx);
                 self.cycle_active_workspace_tab(1, cx);
                 window.focus(&self.term_focus_handle, cx);
             }
             QuickSwitcherAction::PrevTerminalTab => {
-                self.active_view = ActiveView::Sessions;
+                self.set_active_view(ActiveView::Sessions, cx);
                 self.cycle_active_workspace_tab(-1, cx);
                 window.focus(&self.term_focus_handle, cx);
             }
@@ -1167,37 +1189,41 @@ impl TmateApp {
                 }
             }
             QuickSwitcherAction::ToggleRightInspector => {
-                self.right_panel_open = !self.right_panel_open;
-                if !self.right_panel_open {
-                    self.preview = None;
-                } else {
-                    self.refresh_workspace_inspector(cx);
+                if crate::views::right_rail::rail_tools(self.active_view).is_empty() {
+                    self.set_active_view(ActiveView::Sessions, cx);
                 }
+                let tools = crate::views::right_rail::rail_tools(self.active_view);
+                let tool = if tools.contains(&self.right_tab) {
+                    self.right_tab
+                } else {
+                    tools[0]
+                };
+                self.apply_rail_click(tool, window, cx);
             }
             QuickSwitcherAction::OpenInspectorFiles => {
-                self.active_view = ActiveView::Sessions;
-                self.right_panel_open = true;
-                self.right_tab = RightInspectorTab::Files;
-                self.preview = None;
-                self.refresh_workspace_inspector(cx);
+                self.open_right_tool(ActiveView::Sessions, RightInspectorTab::Files, window, cx);
             }
             QuickSwitcherAction::OpenInspectorChanges => {
-                self.active_view = ActiveView::Sessions;
-                self.right_panel_open = true;
-                self.right_tab = RightInspectorTab::Changes;
-                self.preview = None;
-                self.refresh_workspace_inspector(cx);
+                self.open_right_tool(ActiveView::Sessions, RightInspectorTab::Changes, window, cx);
+            }
+            QuickSwitcherAction::OpenInspectorTodo => {
+                let view = if self.active_view == ActiveView::TeamChat {
+                    ActiveView::TeamChat
+                } else {
+                    ActiveView::Sessions
+                };
+                self.open_right_tool(view, RightInspectorTab::Todo, window, cx);
             }
             QuickSwitcherAction::OpenTeamChat => {
-                self.active_view = ActiveView::TeamChat;
+                self.set_active_view(ActiveView::TeamChat, cx);
             }
             QuickSwitcherAction::OpenServersNodes => {
-                self.active_view = ActiveView::Servers;
+                self.set_active_view(ActiveView::Servers, cx);
                 self.server_sub_tab = ServerSubTab::Nodes;
                 self.trigger_check_updates(false, cx);
             }
             QuickSwitcherAction::OpenServersEnvironment => {
-                self.active_view = ActiveView::Servers;
+                self.set_active_view(ActiveView::Servers, cx);
                 self.server_sub_tab = ServerSubTab::Environment;
             }
             QuickSwitcherAction::OpenAddMachineModal => {
@@ -1207,12 +1233,12 @@ impl TmateApp {
                 self.active_modal = Some(ActiveModal::PairMesh);
             }
             QuickSwitcherAction::CheckUpdates => {
-                self.active_view = ActiveView::Servers;
+                self.set_active_view(ActiveView::Servers, cx);
                 self.server_sub_tab = ServerSubTab::Nodes;
                 self.trigger_check_updates(true, cx);
             }
             QuickSwitcherAction::OpenSettings => {
-                self.active_view = ActiveView::Settings;
+                self.set_active_view(ActiveView::Settings, cx);
             }
             QuickSwitcherAction::SwitchLanguage => {
                 let next = match self.locale {

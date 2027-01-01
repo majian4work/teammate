@@ -139,7 +139,7 @@ impl TmateApp {
             .first()
             .map(|p| p.node_id.clone());
         self.pending_scroll_to_incompat_row = self.highlighted_incompatible_node_id.is_some();
-        self.active_view = ActiveView::Servers;
+        self.set_active_view(ActiveView::Servers, cx);
         self.server_sub_tab = ServerSubTab::Nodes;
         self.ignore_incompatible_and_continue(cx);
     }
@@ -154,7 +154,7 @@ impl TmateApp {
             .unwrap_or(server_id);
         self.highlighted_incompatible_node_id = Some(highlight_key);
         self.pending_scroll_to_incompat_row = true;
-        self.active_view = ActiveView::Servers;
+        self.set_active_view(ActiveView::Servers, cx);
         self.server_sub_tab = ServerSubTab::Nodes;
         cx.notify();
     }

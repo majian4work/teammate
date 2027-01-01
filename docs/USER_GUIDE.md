@@ -69,9 +69,9 @@ Teammate automatically injects **OSC 7** directory reporting into launched Login
 
 ---
 
-## 3. Right Inspector (`Files` & `Changes`)
+## 3. Right Tool Rail (`Files`, `Changes` & `Todo`)
 
-Toggle the right inspector from the top-right panel icon (`Toggle inspector panel`).
+A slim vertical icon rail on the right edge of the window (mirroring the left Activity Bar) opens the right drawer. On **Workspaces** it offers `Files`, `Changes` and `Todo`; on **Teams** it offers `Todo`. Click an icon to open the drawer on that tool, click another icon to switch (the previous tool's preview, filter, breadcrumb, context menu and inline input are cleared), and click the highlighted icon again to collapse the drawer. The drawer header shows the current tool's title on the left (`Changes (N)` with the number of changed files) and at most two controls on the right. The Quick Switcher (`Ctrl+K`) also offers `Toggle right inspector`, `Files`, `Changes` and `Todo`.
 
 - **`Files` tab**:
   - **Live auto-refresh**: While the `Files` tab is visible, the Workspace's owner daemon watches only the currently viewed directory (non-recursively, debounced over 300 ms) and pushes a lightweight invalidation to local or remote Desktop clients whenever files or folders are created, modified, or deleted on disk. Watching stops automatically when you switch tabs, close the inspector, or leave the view.
@@ -82,6 +82,15 @@ Toggle the right inspector from the top-right panel icon (`Toggle inspector pane
 - **Coherent preview & focus lifecycle**:
   - Switching `Files` <-> `Changes`, collapsing the right inspector, or switching to another Workspace automatically closes stale file/diff previews.
   - Returning focus to the Teammate window automatically refreshes whichever right-inspector tab (`Files` or `Changes`) is currently open.
+- **`Todo` tool** (the shared todo list described in §5 Shared Todos, also managed by `tmate todo` and agents):
+  - The `Todo` rail icon shows a small count badge of open (not `Done`) todos in the current scope whenever there is at least one; it follows live updates from every machine without polling.
+  - **Scope**: `Current` (default) shows todos of the current Workspace (or Team on Teams) plus todos assigned to its panes; `All` shows every todo. Outside a Workspace/Team only `All` applies.
+  - **Grouping** (header button cycles `By Agent` → `By Status` → `Flat`): `By Agent` groups by assignee with a colored avatar, the alias (`Unassigned` last) and an `active/open` count; groups with an in-progress todo come first. Click a group header to collapse it.
+  - **Rows**: click the status icon to cycle `Pending` ○ → `In Progress` ◉ → `Done` ✓ (`Blocked` ⊘ is set from the menu); `P0`/`P1` tags sit on the right edge (`P2` is not shown); a crosshair icon jumps to the assignee's live pane; click a title with a note to expand the note. Done todos are collected in a collapsed `Completed (N)` section at the bottom.
+  - **Add / edit**: click `+` in the drawer header (or the centered `Add todo` button when the list is empty) to open a single-line input — `Enter` adds, `Esc` cancels. New todos belong to the current Workspace/Team when the scope is `Current`. Switching Workspace or Team, switching between `Current` and `All`, or leaving the `Todo` tool, discards an unsent draft, an open menu and a pending delete confirmation, so nothing is ever added or deleted in the wrong place.
+  - **Right-click a todo** for the status items `In Progress`, `Blocked` and `Done` (the current status is omitted), `Assign to Agent…`, `Jump to Pane`, `Edit` and, below a divider, `Delete` (two-step confirm). Near the window's right or bottom edge the menu opens to the left or upward so it stays fully visible; a long `Assign to Agent…` member list scrolls inside a window-bounded menu. `Esc` closes the menu or the input.
+  - **Loading and errors**: if the list can't be loaded the drawer says so with a `Retry` button (it never pretends the list is empty). A failed change shows a short reason in a notification (for example the todo no longer exists, or Teammate's background service can't be reached).
+  - A tool is fetched only when it becomes visible: opening the already visible `Todo` from the Quick Switcher doesn't reload it, and `Files`/`Changes` refresh when you return to Workspaces rather than while you're on another view.
 
 ---
 

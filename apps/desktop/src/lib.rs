@@ -73,6 +73,7 @@ pub(crate) struct ActiveFileWatch {
 pub enum RightInspectorTab {
     Files,
     Changes,
+    Todo,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -160,6 +161,7 @@ pub(crate) enum QuickSwitcherAction {
     ToggleRightInspector,
     OpenInspectorFiles,
     OpenInspectorChanges,
+    OpenInspectorTodo,
     OpenTeamChat,
     OpenServersNodes,
     OpenServersEnvironment,
@@ -1628,6 +1630,10 @@ pub struct TmateApp {
     pub(crate) active_view: ActiveView,
     pub(crate) right_tab: RightInspectorTab,
     pub(crate) right_panel_open: bool,
+    /// Drawer tool shown on the last frame; a change is the only trigger for an on-demand fetch.
+    pub(crate) right_drawer_shown: Option<RightInspectorTab>,
+    pub(crate) todo_panel: crate::views::todo_panel::TodoPanelState,
+    pub(crate) todo_input: Entity<InputState>,
     pub(crate) server_sub_tab: ServerSubTab,
     pub(crate) active_modal: Option<ActiveModal>,
     pub(crate) compat_modal_dismissed: bool,
@@ -1723,6 +1729,9 @@ pub struct TmateApp {
     pub(crate) workspace_files: Vec<WorkspaceFileEntry>,
     pub(crate) workspace_diffs: Vec<RepoDiffFile>,
     pub(crate) preview: Option<PreviewContent>,
+    /// Bumped by every file-preview request and every discard; a late `read_workspace_file` reply
+    /// from an older generation is dropped (`file_preview_reply_is_current`).
+    pub(crate) preview_gen: u64,
     pub(crate) snapshot: WorkbenchSnapshot,
     pub(crate) banner_message: Option<String>,
     /// Persistent notification messages retained in the notification popover until the user
@@ -2088,6 +2097,19 @@ impl TmateApp {
                 InputEvent::Change => {
                     cx.notify();
                 }
+                _ => {}
+            },
+        );
+
+        let todo_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(t(initial_locale, TextKey::TodoAddPlaceholder))
+        });
+        let todo_input_sub = cx.subscribe_in(
+            &todo_input,
+            window,
+            |this, _entity, event: &InputEvent, window, cx| match event {
+                InputEvent::PressEnter { .. } => this.submit_todo_input(window, cx),
+                InputEvent::Change => cx.notify(),
                 _ => {}
             },
         );
@@ -2471,6 +2493,8 @@ impl TmateApp {
                         this.row_overflow_menu = None;
                         cx.notify();
                         true
+                    } else if this.dismiss_todo_transient(window, cx) {
+                        true
                     } else if this.self_improve_switcher_open {
                         this.self_improve_switcher_open = false;
                         this.self_improve_confirm_delete_ws_id = None;
@@ -2531,6 +2555,9 @@ impl TmateApp {
             active_view: ActiveView::Sessions,
             right_tab: RightInspectorTab::Files,
             right_panel_open: false,
+            right_drawer_shown: None,
+            todo_panel: Default::default(),
+            todo_input,
             server_sub_tab: ServerSubTab::Nodes,
             active_modal: None,
             compat_modal_dismissed: false,
@@ -2611,6 +2638,7 @@ impl TmateApp {
             workspace_files: Vec::new(),
             workspace_diffs: Vec::new(),
             preview: None,
+            preview_gen: 0,
             snapshot: WorkbenchSnapshot::default(),
             banner_message: None,
             notification_history: Vec::new(),
@@ -2706,6 +2734,7 @@ impl TmateApp {
                 terminal_font_size_sub,
                 terminal_scrollback_lines_sub,
                 files_filter_sub,
+                todo_input_sub,
                 shortcuts_search_sub,
                 quick_switcher_sub,
                 window_bounds_sub,
@@ -2766,6 +2795,8 @@ impl TmateApp {
             // Start single long-lived L1 push subscription stream seeded from Stage-1 snapshot revision.
             app.start_l1_subscription(cx);
             app.refresh_dispatches_async(cx);
+            // Seed the Todo cache (rail badge); `todo.updated` pushes keep it current.
+            app.refresh_todos_async(cx);
 
             // Stage 2 (async background): hydrate secondary panels (credentials, bots,
             // audit log) right after first paint without slowing down window open.
@@ -2831,6 +2862,8 @@ impl Render for TmateApp {
         }
         self.reconcile_terminal_search();
         self.sync_visible_panes_if_changed(cx);
+        self.reconcile_todo_transient();
+        self.sync_right_drawer_edge(cx);
         self.sync_workspace_file_watch_if_changed(cx);
         if !window.is_window_hovered()
             && self
@@ -2865,6 +2898,9 @@ impl Render for TmateApp {
         let terminal_pane_ctx_menu = self.render_terminal_pane_context_menu(cx);
         let team_ctx_menu = self.render_team_context_menu(cx);
         let server_ctx_menu = self.render_row_overflow_menu(cx);
+        let todo_ctx_menu = self.render_todo_context_menu(cx);
+        let right_drawer = self.render_right_drawer(cx);
+        let tool_rail = self.render_tool_rail(cx);
         let notifications_popover = self.render_notifications_popover(cx);
 
         div()
@@ -2894,7 +2930,9 @@ impl Render for TmateApp {
                                     .h_full()
                                     .overflow_hidden()
                                     .child(main_body),
-                            ),
+                            )
+                            .children(right_drawer)
+                            .children(tool_rail),
                     )
                     .child(self.render_status_bar(cx)),
             )
@@ -2904,6 +2942,7 @@ impl Render for TmateApp {
             .children(terminal_pane_ctx_menu)
             .children(team_ctx_menu)
             .children(server_ctx_menu)
+            .children(todo_ctx_menu)
             .children(modal)
             .into_any_element()
     }
