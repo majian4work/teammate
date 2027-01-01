@@ -274,6 +274,34 @@ impl IsolatedNode {
         }
     }
 
+    /// Waits until the detached restart helper has recorded the upgrade as healthy. Rolling back
+    /// before that races the helper: the rollback would validate `*.prev` against the previous
+    /// upgrade record and refuse with a checksum mismatch.
+    async fn wait_upgrade_completed(&self, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        let client = self.client();
+        let mut last = None;
+        loop {
+            if let Ok(resp) = client.control_upgrade_status(None).await {
+                if let L0Response::UpgradeStatus { phase, result, .. } = &resp
+                    && phase == "completed"
+                    && result == "ok"
+                {
+                    return;
+                }
+                last = Some(resp);
+            }
+            if Instant::now() >= deadline {
+                panic!(
+                    "timed out waiting for node `{}` upgrade to complete; last status: {last:?}\n--- tmated.log tail ---\n{}",
+                    self.node_name,
+                    self.read_log_tail(4096)
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+    }
+
     fn read_log_tail(&self, max_bytes: usize) -> String {
         let raw = std::fs::read_to_string(self.data_dir.join("tmated.log"))
             .unwrap_or_else(|_| "<no tmated.log>".into());
@@ -402,6 +430,37 @@ fn run_cli_with_timeout(
     (status, stdout, stderr)
 }
 
+/// `storage_schema` advertised by the `tmated` in `bin_dir` via `--build-info`.
+fn binary_storage_schema(bin_dir: &Path) -> i64 {
+    let bin = bin_dir.join(exe_name("tmated"));
+    let out = Command::new(&bin)
+        .arg("--build-info")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap_or_else(|e| panic!("exec {} --build-info: {e}", bin.display()));
+    assert!(
+        out.status.success(),
+        "{} --build-info failed: {}",
+        bin.display(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let info: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+        panic!(
+            "{} --build-info produced invalid JSON ({e}): {}",
+            bin.display(),
+            String::from_utf8_lossy(&out.stdout)
+        )
+    });
+    info.get("storage_schema")
+        .and_then(|v| v.as_i64())
+        .unwrap_or_else(|| {
+            panic!(
+                "{} --build-info lacks storage_schema: {info}",
+                bin.display()
+            )
+        })
+}
+
 fn run_cli_json(cli_bin: &Path, node: &IsolatedNode, args: &[&str]) -> serde_json::Value {
     let mut full_args = Vec::with_capacity(args.len() + 1);
     full_args.push("--json");
@@ -497,8 +556,13 @@ async fn l0_hello_opstatus_restart_bidirectional() {
         assert_eq!(h2.negotiated_l0, Some(tmate_protocol::l0::L0_VERSION));
 
         // Reverse direction: OLD `tmate` CLI -> NEW `tmated` over L0 (ControlHello + ControlRestart).
+        // The old CLI re-spawns the `tmated` sibling of its own executable, so it runs from the
+        // node's install dir next to the NEW daemon: an older-schema `tmated` can never open the
+        // newer database (that downgrade path is covered by the new -> old upgrade test).
         if label == "new" {
-            let old_cli = old_dir.join(exe_name("tmate"));
+            let old_cli = node.install_dir.join(exe_name("tmate-old-cli"));
+            std::fs::copy(old_dir.join(exe_name("tmate")), &old_cli)
+                .expect("copy OLD tmate CLI next to NEW tmated");
             let (restart_status, restart_stdout, restart_stderr) = run_cli_with_timeout(
                 &old_cli,
                 &node,
@@ -515,6 +579,10 @@ async fn l0_hello_opstatus_restart_bidirectional() {
             );
             let h3 = node.wait_new_pid(h2.pid, Duration::from_secs(20)).await;
             assert_ne!(h3.pid, h2.pid);
+            assert_eq!(
+                h3.app_version, h2.app_version,
+                "OLD CLI restart must bring back the NEW tmated it sits next to"
+            );
             assert_eq!(h3.epoch, tmate_protocol::l0::EPOCH);
             assert_eq!(h3.negotiated_l0, Some(tmate_protocol::l0::L0_VERSION));
 
@@ -596,14 +664,7 @@ async fn l0_stage_activate_upgrade_and_rollback_old_to_new() {
     let h_new = node.wait_new_pid(h_old.pid, Duration::from_secs(25)).await;
     assert_eq!(h_new.negotiated_l0, Some(tmate_protocol::l0::L0_VERSION));
 
-    // Wait briefly for upgrade-result.json to be written by the helper, then verify OpStatus.
-    tokio::time::sleep(Duration::from_millis(600)).await;
-    let st = node
-        .client()
-        .control_upgrade_status(None)
-        .await
-        .expect("upgrade status after old->new");
-    assert!(matches!(st, L0Response::UpgradeStatus { .. }));
+    node.wait_upgrade_completed(Duration::from_secs(25)).await;
 
     // Mutate DB post-upgrade so we can confirm rollback restores the pre-upgrade DB snapshot.
     let post_ws = node.work_dir.join("post-upgrade-ws");
@@ -665,10 +726,50 @@ async fn l0_stage_activate_upgrade_and_rollback_old_to_new() {
 async fn l0_stage_activate_upgrade_and_rollback_new_to_old() {
     let started = Instant::now();
     let (old_dir, new_dir) = resolve_bin_dirs();
+    let old_schema = binary_storage_schema(&old_dir);
+    let new_schema = binary_storage_schema(&new_dir);
+    let schema_downgrade = new_schema > old_schema;
 
-    let mut node = IsolatedNode::new("l0u-n2o", &new_dir);
+    // A storage_schema downgrade is only allowed with a matching pre-upgrade SQLite backup, so
+    // the node starts on OLD and upgrades to NEW first, exactly like a real user: that upgrade
+    // leaves the old-schema backup the downgrade later restores.
+    let mut node = IsolatedNode::new("l0u-n2o", &old_dir);
     node.spawn_daemon();
-    let h_new = node.wait_ready(Duration::from_secs(15)).await;
+    let h_start = node.wait_ready(Duration::from_secs(15)).await;
+
+    let pre_ws = node.work_dir.join("pre-new-ws");
+    std::fs::create_dir_all(&pre_ws).unwrap();
+    let _ = node
+        .client()
+        .scan_workspace("local".into(), pre_ws.to_string_lossy().to_string(), None)
+        .await
+        .expect("scan workspace before old -> new upgrade");
+
+    let outcome = node
+        .client()
+        .upgrade_node(
+            "local".into(),
+            UpdateSource::LocalCopy,
+            Some(new_dir.to_string_lossy().to_string()),
+            None,
+        )
+        .await
+        .expect("L0 upgrade old -> new must succeed");
+    assert!(outcome.succeeded, "upgrade old -> new failed: {outcome:?}");
+    let h_new = node
+        .wait_new_pid(h_start.pid, Duration::from_secs(25))
+        .await;
+    node.wait_upgrade_completed(Duration::from_secs(25)).await;
+    assert_ne!(h_new.app_version, h_start.app_version);
+
+    // State written under NEW only exists in the new-schema DB.
+    let new_ws = node.work_dir.join("new-only-ws");
+    std::fs::create_dir_all(&new_ws).unwrap();
+    let _ = node
+        .client()
+        .scan_workspace("local".into(), new_ws.to_string_lossy().to_string(), None)
+        .await
+        .expect("scan workspace under NEW");
 
     let outcome = node
         .client()
@@ -683,7 +784,27 @@ async fn l0_stage_activate_upgrade_and_rollback_new_to_old() {
     assert!(outcome.succeeded, "upgrade new -> old failed: {outcome:?}");
 
     let h_old = node.wait_new_pid(h_new.pid, Duration::from_secs(25)).await;
+    node.wait_upgrade_completed(Duration::from_secs(25)).await;
     assert_eq!(h_old.negotiated_l0, Some(tmate_protocol::l0::L0_VERSION));
+    assert_eq!(
+        h_old.app_version, h_start.app_version,
+        "new -> old must run the OLD daemon"
+    );
+    if schema_downgrade {
+        let wss = node
+            .client()
+            .list_workspaces()
+            .await
+            .expect("list workspaces after schema downgrade");
+        assert!(
+            wss.iter().any(|w| w.root_path.contains("pre-new-ws")),
+            "schema downgrade must restore the pre-upgrade backup: {wss:?}"
+        );
+        assert!(
+            !wss.iter().any(|w| w.root_path.contains("new-only-ws")),
+            "schema downgrade must not keep the new-schema DB: {wss:?}"
+        );
+    }
 
     let rb = node
         .client()
@@ -702,6 +823,52 @@ async fn l0_stage_activate_upgrade_and_rollback_new_to_old() {
     );
     let h_restored = node.wait_new_pid(h_old.pid, Duration::from_secs(25)).await;
     assert_eq!(h_restored.app_version, h_new.app_version);
+    let wss = node
+        .client()
+        .list_workspaces()
+        .await
+        .expect("list workspaces after rollback to new");
+    assert!(
+        wss.iter().any(|w| w.root_path.contains("new-only-ws")),
+        "rollback to NEW must restore the new-schema DB: {wss:?}"
+    );
+
+    // Without a matching pre-upgrade backup the schema downgrade must be refused up front,
+    // leaving the NEW daemon running untouched.
+    if schema_downgrade {
+        let mut fresh = IsolatedNode::new("l0u-n2o-nobak", &new_dir);
+        fresh.spawn_daemon();
+        let h_fresh = fresh.wait_ready(Duration::from_secs(15)).await;
+        let outcome = fresh
+            .client()
+            .upgrade_node(
+                "local".into(),
+                UpdateSource::LocalCopy,
+                Some(old_dir.to_string_lossy().to_string()),
+                None,
+            )
+            .await
+            .expect("L0 upgrade request new -> old (no backup) must get an answer");
+        assert!(
+            !outcome.succeeded,
+            "schema downgrade without a backup must be refused: {outcome:?}"
+        );
+        let expected = format!(
+            "refusing downgrade from storage_schema v{new_schema} to v{old_schema}: no matching pre-upgrade SQLite backup"
+        );
+        assert!(
+            outcome.message.contains(&expected),
+            "refusal must say why (`{expected}`): {outcome:?}"
+        );
+        assert!(!outcome.restarted_daemon, "{outcome:?}");
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let h_after = fresh.wait_ready(Duration::from_secs(5)).await;
+        assert_eq!(
+            h_after.pid, h_fresh.pid,
+            "refused downgrade must not restart"
+        );
+        assert_eq!(h_after.app_version, h_fresh.app_version);
+    }
 
     println!(
         "[compat_matrix] l0_stage_activate_upgrade_and_rollback_new_to_old: {:.2}s",

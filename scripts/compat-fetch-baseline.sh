@@ -53,7 +53,8 @@ REQUIRED_BINS=("tmated${EXT}" "tmate${EXT}" "tmate-runner${EXT}")
 has_all_bins() {
   local dir="$1"
   for b in "${REQUIRED_BINS[@]}"; do
-    [ -x "$dir/$b" ] || [ -f "$dir/$b" ] || return 1
+    # A truncated (0-byte) binary is a broken cache entry, not a hit: rebuild it.
+    [ -f "$dir/$b" ] && [ -s "$dir/$b" ] || return 1
   done
   return 0
 }
@@ -108,7 +109,11 @@ fi
 TMP_WT="$(mktemp -d "${TMPDIR:-/tmp}/tmate-compat-wt-${SHORT_SHA}-XXXXXX")"
 TMP_TARGET=""
 if [ -n "${CARGO_TARGET_DIR:-}" ]; then
-  TARGET_DIR="$CARGO_TARGET_DIR"
+  # Never build into "$CARGO_TARGET_DIR/release" itself: run-compat-matrix.sh has already
+  # built the HEAD binaries there, and the baseline build would silently overwrite them so the
+  # matrix ends up testing the baseline against itself. A per-baseline subdirectory keeps the
+  # caller's incremental cache benefit without sharing the output directory.
+  TARGET_DIR="${CARGO_TARGET_DIR%/}/compat-baseline-${SHORT_SHA}"
 else
   # Keep Cargo's build directory strictly outside CACHE_ROOT so CI caches only the 3 binaries.
   TMP_TARGET="$(mktemp -d "${TMPDIR:-/tmp}/tmate-compat-target-${SHORT_SHA}-XXXXXX")"
