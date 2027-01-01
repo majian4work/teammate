@@ -35,12 +35,19 @@ Models are a recommendation; the invariant is **reviewer model ≠ implementer m
 5. **Verify** user-facing changes on real machines (Computer Use / E2E per `AGENTS.md` §4).
 6. **Push** `main` only after 3–5 pass; watch CI; update the backlog; report to the user in plain language.
 
-## 3. Team Chat Conventions
+## 3. Communication & Commit Conventions
 
-- One Team per development setup; every agent pane is a member. Dispatch with `@<member>` and a self-contained message
-  (the receiver may have lost context): item id, spec or spec path, base commit, expected deliverable.
-- Implementers reply with: commit sha + branch, tests run with results, anything not verified.
-- Keep messages short; put long specs in a file both machines can read (or paste them in full).
+- **Channel split (`dispatch_pane` vs. Team Chat)**:
+  - Put detailed task specs, `file:line` checklists, rebase/verification steps, and full review diagnostics in
+    `dispatch_pane` (or a shared spec file) — **never paste long task briefs, verbose implementation logs, or full test
+    dumps into Team Chat**.
+  - **Team Chat is a low-noise status feed** (aim for **3–5 short lines** per message):
+    - Lead: brief milestone/merge notice, escalation for human decisions, or short dispatch headline (when needed).
+    - Implementer: item id, `commit sha` + branch, 1-line summary of change, pass/fail gate result, and anything not
+      verified.
+    - Reviewer: `PASS` / `BLOCKED`, count of P0/P1/P2 findings with 1-line summary + `file:line` per blocker.
+- **Concise commit messages**: 1-line conventional subject + at most 3–5 short bullets explaining *what* and *why*; skip
+  verbose test transcripts and prose walls.
 
 ## 3a. Shared Todos
 
