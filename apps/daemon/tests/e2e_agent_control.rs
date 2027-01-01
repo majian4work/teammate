@@ -1960,9 +1960,7 @@ async fn await_children_closes_close_when_done_child_only_after_response_deliver
             .store
             .get_pane("pane-child")
             .unwrap()
-            .unwrap()
-            .status
-            .is_live()
+            .is_some_and(|pane| pane.status.is_live())
     };
 
     let runner = TestRunner::start(&data_dir, "pane-parent").await;
@@ -2042,9 +2040,10 @@ async fn await_children_closes_close_when_done_child_only_after_response_deliver
     )
     .await;
     assert_eq!(status, 200);
+    let text = body.to_string();
     assert!(
-        body.to_string().contains(r#"\"timed_out\": true"#),
-        "a delivered result is seen: {body}"
+        !text.contains("RESULT") && text.contains(r#"\"children\": []"#),
+        "a delivered and retired close_when_done child is not returned again: {body}"
     );
     runner.shutdown();
 }
