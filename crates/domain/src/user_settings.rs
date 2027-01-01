@@ -276,10 +276,13 @@ impl SharedUserSettingsDoc {
         self.dynamic_creds.values().any(|e| e.stamp.hlc.wall_ms > 0)
     }
 
-    /// Return the maximum `HlcTimestamp` across all entries in the document, if non-empty.
-    /// Used by receivers to advance their local HLC (`HlcTimestamp::merge`) so subsequent
-    /// edits on a clock-skewed node strictly supersede previously observed stamps.
-    pub fn max_hlc(&self) -> Option<HlcTimestamp> {
+    /// Return the maximum `HlcTimestamp` across the document's settings, if any. Used by
+    /// receivers to advance their local HLC (`HlcTimestamp::merge`) so subsequent edits on a
+    /// clock-skewed node strictly supersede previously observed stamps. Presence is left out:
+    /// each entry is only ever written by its owner (who stamps it past its own entry), and an
+    /// owner may stamp it past its clock to supersede a stale copy, which must not drag the
+    /// clock of every setting on the nodes it reaches.
+    pub fn max_settings_hlc(&self) -> Option<HlcTimestamp> {
         fn consider<'a>(best: &mut Option<&'a HlcTimestamp>, hlc: &'a HlcTimestamp) {
             if best.is_none_or(|cur| hlc > cur) {
                 *best = Some(hlc);
@@ -301,9 +304,6 @@ impl SharedUserSettingsDoc {
             consider(&mut best, &e.stamp.hlc);
         }
         for e in self.dynamic_creds.values() {
-            consider(&mut best, &e.stamp.hlc);
-        }
-        for e in self.node_creds.values() {
             consider(&mut best, &e.stamp.hlc);
         }
         best.cloned()
@@ -773,7 +773,11 @@ mod tests {
         assert!(local.node_presence("node-c").is_none());
         assert!(local.is_empty() || !local.has_user_authored_entries());
         assert!(!local.has_user_authored_entries());
-        assert_eq!(local.max_hlc().map(|h| h.wall_ms), Some(10));
+        assert_eq!(
+            local.max_settings_hlc(),
+            None,
+            "presence never drives the clock"
+        );
     }
 
     #[test]
@@ -789,7 +793,7 @@ mod tests {
         relayed.retain_sender_node_creds(Some("node-b"));
         assert!(relayed.node_presence("node-b").is_some());
         assert!(relayed.node_presence("node-c").is_none());
-        assert_eq!(relayed.max_hlc().map(|h| h.wall_ms), Some(10));
+        assert_eq!(relayed.max_settings_hlc(), None);
         doc.retain_sender_node_creds(None);
         assert!(doc.node_creds.is_empty());
     }

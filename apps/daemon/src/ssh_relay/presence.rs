@@ -161,8 +161,17 @@ impl TmatedEngine {
             let mut guard = self.user_settings.write().expect("user_settings lock");
             let mut changed = false;
             if guard.doc.node_presence(&self.node_id) != Some(&presence) {
-                let stamp = guard.next_stamp(&self.node_id, &editor_label);
-                changed |= guard.doc.set_node_presence(presence, stamp);
+                // Past the current entry even when it was re-stamped over a peer's copy.
+                let floor = guard
+                    .doc
+                    .node_creds
+                    .get(&self.node_id)
+                    .map(|e| e.stamp.clone());
+                if let Some(stamp) =
+                    guard.own_presence_stamp(&self.node_id, &editor_label, floor.as_ref())
+                {
+                    changed |= guard.doc.set_node_presence(presence, stamp);
+                }
             }
             let mut patch = SharedUserSettingsPatch::default();
             for (kind, avail) in &available {
