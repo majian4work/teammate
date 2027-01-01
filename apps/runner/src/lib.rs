@@ -2224,6 +2224,7 @@ mod tests {
         host.terminate();
     }
 
+    #[cfg(unix)]
     async fn connect_l2(host: &Arc<PtyPaneHost>) -> tokio::io::DuplexStream {
         let (client, server) = tokio::io::duplex(1 << 20);
         let (tx, _rx) = tokio::sync::watch::channel(false);
@@ -2232,6 +2233,7 @@ mod tests {
     }
 
     /// One `ReadOutput` on `conn`: `(response, elapsed)`.
+    #[cfg(unix)]
     async fn timed_read(
         conn: &mut tokio::io::DuplexStream,
         since_offset: u64,
@@ -2252,6 +2254,7 @@ mod tests {
     }
 
     /// Spawn a shell that prints `lines` lines then `ready` and idles; returns the live end.
+    #[cfg(unix)]
     async fn idle_host_with_history(name: &str, lines: u32) -> (Arc<PtyPaneHost>, u64) {
         let dir = tempdir().unwrap();
         let host = Arc::new(
@@ -2557,6 +2560,7 @@ mod tests {
     /// Responses can be delivered out of order: delivering an older response (built before a
     /// reflow) must neither mark the newer, still undelivered reflow as held nor roll back a
     /// newer mark.
+    #[cfg(unix)]
     #[tokio::test]
     async fn out_of_order_delivery_never_swallows_a_newer_reflow() {
         let (host, end) = idle_host_with_history("late-commit", 80).await;
