@@ -73,7 +73,7 @@ pub(crate) use tmate_protocol::{
     send_runner_request, write_frame,
 };
 pub(crate) use tmate_self_evolve::{
-    build_self_evolve_plan, materialize_worktree, remove_worktree_and_branch,
+    WorktreeRemoval, build_self_evolve_plan, materialize_worktree, remove_worktree_and_branch,
     validate_self_evolve_branch, validate_self_evolve_worktree_path,
 };
 pub(crate) use tmate_ssh_bootstrap::{
@@ -424,6 +424,11 @@ pub(crate) fn link_mesh_peer_aliases(mut servers: Vec<ServerRecord>) -> Vec<Serv
 /// `(server id, NodeId)` of a remote peer binding.
 type PeerBindingKey = (String, Option<String>);
 
+/// Exit-tail catch-up wait after a wrapped restart replay: first read window, window after
+/// each further read, and the hard total so successive reads can never extend it unbounded.
+const EXIT_TAIL_CATCHUP_FIRST_READ: std::time::Duration = std::time::Duration::from_secs(5);
+const EXIT_TAIL_CATCHUP_NEXT_READ: std::time::Duration = std::time::Duration::from_millis(300);
+const EXIT_TAIL_CATCHUP_TOTAL: std::time::Duration = std::time::Duration::from_secs(6);
 pub struct TmatedEngine {
     pub config: DaemonConfig,
     pub node_id: String,
@@ -461,6 +466,16 @@ pub struct TmatedEngine {
     /// Serializes owner-local pane read-modify-write so concurrent paths never overwrite a newer
     /// record with a stale snapshot. Held only synchronously, never across `.await`.
     pane_write_lock: Mutex<()>,
+    /// Workspace id -> in-flight `CreatePane` calls; guarded together with `pane_write_lock`.
+    pending_pane_creates:
+        Mutex<std::collections::HashMap<String, handlers::lifecycle::PendingPaneCreates>>,
+    /// Normalized worktree paths a Self-Evolve deletion is removing: no pane may be created and
+    /// no workspace scanned inside them meanwhile. Guarded together with `pane_write_lock`.
+    self_evolve_deleting_paths: Mutex<Vec<String>>,
+    /// Pane id -> (ring start, wakeup) of an exited pane whose restart tail replay began past
+    /// offset 0: a viewer that held less than the ring start sees a gap and catches up with
+    /// an L1 `ReadTerminal`, so the retirement waits (bounded) for that read.
+    exit_tail_catchups: Mutex<std::collections::HashMap<String, (u64, Arc<tokio::sync::Notify>)>>,
     /// Pane id -> runner endpoint on which the runner scan last positively saw an agent. A scan
     /// reporting "no agent" counts as a confirmed agent exit only on that same runner; otherwise
     /// it is unknown (unrecognized agent, replaced runner, daemon restart). Lock order:
@@ -613,6 +628,9 @@ impl TmatedEngine {
             l1_subscriber_visible: Arc::new(Mutex::new(std::collections::HashMap::new())),
             pane_output_pumps: Arc::new(Mutex::new(std::collections::HashMap::new())),
             pane_write_lock: Mutex::new(()),
+            pending_pane_creates: Mutex::new(std::collections::HashMap::new()),
+            self_evolve_deleting_paths: Mutex::new(Vec::new()),
+            exit_tail_catchups: Mutex::new(std::collections::HashMap::new()),
             agent_scan_seen: Mutex::new(std::collections::HashMap::new()),
             pending_approval_waiters: Arc::new(Mutex::new(BTreeMap::new())),
             live_approvals: Mutex::new(std::collections::HashSet::new()),
@@ -649,6 +667,7 @@ impl TmatedEngine {
 
         engine.seed_local_and_discovered_servers(caps)?;
         engine.seed_dynamic_credentials()?;
+        engine.mesh.reconcile_tombstoned_mirrors();
         engine.reattach_existing_runners().await;
         engine.ensure_pane_output_pumps();
         engine.recover_inflight_dispatches();
@@ -850,6 +869,39 @@ impl TmatedEngine {
                 {
                     cursor = info.total_bytes_written;
                     if !info.running {
+                        // The runner exited while no pump watched it (a daemon restart or a
+                        // rebuilt pump): bytes it wrote meanwhile were never delivered, and its
+                        // record is retired right after this drain. Replay from the ring's
+                        // earliest retained offset (viewers trim what they already hold) once a
+                        // viewer is attached, so the tail is never skipped.
+                        cursor = info.ring_start_offset.min(info.total_bytes_written);
+                        engine.wait_for_exit_tail_viewer(&mut shutdown_rx).await;
+                        if *shutdown_rx.borrow() {
+                            engine
+                                .pane_output_pumps
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .remove(&pane_id);
+                            return;
+                        }
+                        // A runner without the reader drain can still append its last bytes
+                        // after reporting the exit: deliver them before retiring.
+                        let catchup = (cursor > 0)
+                            .then(|| engine.register_exit_tail_catchup(&pane_id, cursor));
+                        engine.drain_exited_pane_tail(&pane_id, cursor).await;
+                        if let Some(notify) = catchup
+                            && engine
+                                .wait_for_exit_tail_catchups(&pane_id, &notify, &mut shutdown_rx)
+                                .await
+                        {
+                            // Shutting down: leave the record for the next start to retire.
+                            engine
+                                .pane_output_pumps
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .remove(&pane_id);
+                            return;
+                        }
                         engine.apply_runner_output_metadata_from(
                             &pane_id,
                             Some(endpoint),
@@ -859,11 +911,12 @@ impl TmatedEngine {
                             true,
                             info.exit_code,
                         );
-                        let mut map = engine
+                        engine
                             .pane_output_pumps
                             .lock()
-                            .unwrap_or_else(|e| e.into_inner());
-                        map.remove(&pane_id);
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(&pane_id);
+                        engine.finish_exit_retire_after_pump(&pane_id);
                         return;
                     }
                 } else if is_remote
@@ -913,6 +966,13 @@ impl TmatedEngine {
                     break;
                 };
                 if !sess.status.is_live() {
+                    // Another reader (ListPanes, a client ReadTerminal) observed the exit first:
+                    // still deliver the tail this pump has not broadcast yet.
+                    if sess.runner_socket.is_some()
+                        && engine.peer_mesh_addr(&sess.server_id).is_none()
+                    {
+                        engine.drain_exited_pane_tail(&pane_id, cursor).await;
+                    }
                     break;
                 }
                 let owner_addr = engine.peer_mesh_addr(&sess.server_id);
@@ -992,12 +1052,22 @@ impl TmatedEngine {
                         }
                         cursor = chunk.next_offset;
                         let exited = chunk.exited;
+                        let mut chunk = chunk;
+                        if exited && !is_remote {
+                            // The exit is announced by the drain after the last tail bytes.
+                            chunk.exited = false;
+                            chunk.exit_code = None;
+                        }
                         // Only broadcast raw terminal chunks when at least one L1 subscriber is
                         // connected; otherwise drop the bytes after metadata has been applied.
                         if progressed && engine.active_l1_subscribers.load(Ordering::SeqCst) > 0 {
                             let _ = engine.pane_output_tx.send(chunk);
                         }
                         if exited {
+                            // The exited chunk may be capped or precede late reader bytes.
+                            if !is_remote {
+                                engine.drain_exited_pane_tail(&pane_id, cursor).await;
+                            }
                             break;
                         }
                     }
@@ -1231,8 +1301,165 @@ impl TmatedEngine {
                     .unwrap_or_else(|e| e.into_inner());
                 map.remove(&pane_id);
             }
+            engine.finish_exit_retire_after_pump(&pane_id);
         });
         pumps.insert(pid_key, handle);
+    }
+
+    /// Before replaying an unwatched exited pane's tail (its record is retired right after),
+    /// wait — bounded — for an L1 viewer, e.g. a Desktop reconnecting after a daemon restart.
+    /// A viewer that only just attached gets a short grace for its own catch-up read.
+    async fn wait_for_exit_tail_viewer(&self, shutdown_rx: &mut watch::Receiver<bool>) {
+        const VIEWER_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+        const VIEWER_GRACE: std::time::Duration = std::time::Duration::from_millis(500);
+        if self.active_l1_subscribers.load(Ordering::SeqCst) > 0 {
+            return;
+        }
+        let deadline = tokio::time::Instant::now() + VIEWER_WAIT;
+        while self.active_l1_subscribers.load(Ordering::SeqCst) == 0 {
+            if *shutdown_rx.borrow() || tokio::time::Instant::now() >= deadline {
+                return;
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {}
+                _ = shutdown_rx.changed() => {}
+            }
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(VIEWER_GRACE) => {}
+            _ = shutdown_rx.changed() => {}
+        }
+    }
+
+    fn register_exit_tail_catchup(
+        &self,
+        pane_id: &str,
+        ring_start: u64,
+    ) -> Arc<tokio::sync::Notify> {
+        let notify = Arc::new(tokio::sync::Notify::new());
+        self.exit_tail_catchups
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(pane_id.to_string(), (ring_start, Arc::clone(&notify)));
+        notify
+    }
+
+    /// Called after an L1 `ReadTerminal` was served: wakes a retirement waiting for viewers
+    /// whose offset was behind the replayed ring start.
+    fn note_exit_tail_catchup_read(&self, pane_id: &str, since_offset: u64) {
+        let catchups = self
+            .exit_tail_catchups
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((ring_start, notify)) = catchups.get(pane_id)
+            && since_offset < *ring_start
+        {
+            notify.notify_one();
+        }
+    }
+
+    /// After a restart tail replay that began at a wrapped ring start, keep the exited record
+    /// readable until gapped viewers caught up: wait for a first catch-up read, then briefly
+    /// for further viewers, never past a hard total deadline. Skipped without viewers.
+    /// Returns `true` when woken by daemon shutdown: the caller must then not retire.
+    async fn wait_for_exit_tail_catchups(
+        &self,
+        pane_id: &str,
+        notify: &tokio::sync::Notify,
+        shutdown_rx: &mut watch::Receiver<bool>,
+    ) -> bool {
+        self.wait_for_exit_tail_catchups_within(
+            pane_id,
+            notify,
+            shutdown_rx,
+            EXIT_TAIL_CATCHUP_FIRST_READ,
+            EXIT_TAIL_CATCHUP_NEXT_READ,
+            EXIT_TAIL_CATCHUP_TOTAL,
+        )
+        .await
+    }
+
+    async fn wait_for_exit_tail_catchups_within(
+        &self,
+        pane_id: &str,
+        notify: &tokio::sync::Notify,
+        shutdown_rx: &mut watch::Receiver<bool>,
+        first_read: std::time::Duration,
+        next_read: std::time::Duration,
+        total: std::time::Duration,
+    ) -> bool {
+        let deadline = tokio::time::Instant::now() + total;
+        let mut window = first_read;
+        let mut shutdown = *shutdown_rx.borrow();
+        while !shutdown && self.active_l1_subscribers.load(Ordering::SeqCst) > 0 {
+            let until = (tokio::time::Instant::now() + window).min(deadline);
+            tokio::select! {
+                _ = notify.notified() => window = next_read,
+                _ = tokio::time::sleep_until(until) => break,
+                changed = shutdown_rx.changed() => {
+                    // A dropped sender is a shutdown too (never spin on it).
+                    shutdown = changed.is_err() || *shutdown_rx.borrow();
+                }
+            }
+            if tokio::time::Instant::now() >= deadline {
+                break;
+            }
+        }
+        self.exit_tail_catchups
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(pane_id);
+        shutdown
+    }
+
+    /// Read and broadcast every byte an exited local pane's runner holds past `cursor`, so
+    /// the pump retires only after the tail was delivered. A first empty read is retried once
+    /// after a short settle for runners whose reader still appends after reporting the exit.
+    /// Tail chunks go out as not-exited; one final empty exited chunk follows them, so
+    /// subscribers never see the exit before the last bytes. Returns the final offset.
+    pub(crate) async fn drain_exited_pane_tail(&self, pane_id: &str, mut cursor: u64) -> u64 {
+        const MAX_READS: usize = 64;
+        let mut settled = false;
+        let mut exit_code = None;
+        for _ in 0..MAX_READS {
+            let ClientResponse::Terminal(mut chunk) = self
+                .handle_read_terminal(pane_id.to_string(), cursor, None, false)
+                .await
+            else {
+                break;
+            };
+            if chunk.exited {
+                exit_code = chunk.exit_code.or(exit_code);
+            }
+            if chunk.data.is_empty() && chunk.next_offset == cursor {
+                if settled {
+                    break;
+                }
+                settled = true;
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                continue;
+            }
+            cursor = chunk.next_offset;
+            if self.active_l1_subscribers.load(Ordering::SeqCst) > 0 {
+                chunk.exited = false;
+                chunk.exit_code = None;
+                let _ = self.pane_output_tx.send(chunk);
+            }
+        }
+        if self.active_l1_subscribers.load(Ordering::SeqCst) > 0 {
+            let _ = self.pane_output_tx.send(tmate_protocol::TerminalChunk {
+                pane_id: pane_id.to_string(),
+                next_offset: cursor,
+                data: Vec::new(),
+                exited: true,
+                exit_code,
+                last_command_exit_code: None,
+                total_history_lines: None,
+                history_oldest_seq: None,
+                history_generation: None,
+            });
+        }
+        cursor
     }
 
     #[cfg(test)]
@@ -1328,6 +1555,11 @@ impl TmatedEngine {
                     "cwd_changed"
                 },
             );
+        }
+        // The pump (started here if missing) retires the pane only after the tail output was
+        // delivered (`finish_exit_retire_after_pump`).
+        if exited_now {
+            self.retire_exited_after_tail_drain(&sess);
         }
     }
 
@@ -1732,6 +1964,8 @@ impl TmatedEngine {
     /// This guarantees zero-loss online `tmated` restarts & upgrades without leaving blank
     /// zombie tabs behind!
     pub async fn reattach_existing_runners(&self) {
+        self.backfill_legacy_self_evolve_markers();
+        let deferred_exits = self.resume_pending_retirements().await;
         let mut live_pane_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
         let runners_dir = self.config.data_dir.join("runners");
         if let Ok(entries) = std::fs::read_dir(&runners_dir) {
@@ -1860,8 +2094,20 @@ impl TmatedEngine {
                         );
                         // Only a still-live pane is re-bound: a pane the user closed (or that
                         // already exited) is final and must not be revived by a leftover runner.
+                        // A runner with a durable terminate intent that is not the record's
+                        // current binding (an uncommitted restore/create generation, or a retired
+                        // runner) is never adopted: it is reclaimed below like any orphan.
+                        let mut intent: Option<handlers::lifecycle::TerminateMarker> = None;
                         let reattached = self.update_local_pane(&desc.pane_id, |cur| {
                             if !cur.status.is_live() {
+                                return false;
+                            }
+                            intent = self
+                                .terminate_marker(&desc.pane_id)
+                                .filter(|m| m.endpoint == desc.endpoint);
+                            if intent.is_some()
+                                && cur.runner_socket.as_deref() != Some(desc.endpoint.as_str())
+                            {
                                 return false;
                             }
                             if !info.running {
@@ -1870,6 +2116,9 @@ impl TmatedEngine {
                                 } else {
                                     PaneStatus::Failed
                                 };
+                                if cur.status == PaneStatus::Completed {
+                                    self.mark_exit_retire_pending(cur, Some(&desc.endpoint));
+                                }
                             } else if cur.status == PaneStatus::Starting {
                                 cur.status = PaneStatus::Running;
                             }
@@ -1878,12 +2127,33 @@ impl TmatedEngine {
                             true
                         });
                         let reattached = match reattached {
-                            PaneUpdate::Updated(sess) => Some(sess),
+                            PaneUpdate::Updated(sess) => {
+                                // The live record already owned this runner (a committed
+                                // create/restore stopped before dropping its spawn intent).
+                                if intent.is_some() {
+                                    self.clear_terminated_runner_markers(
+                                        &desc.pane_id,
+                                        &desc.endpoint,
+                                    );
+                                }
+                                Some(sess)
+                            }
                             PaneUpdate::Failed(err) => {
                                 tracing::warn!(pane_id = %desc.pane_id, error = %err, "failed to persist runner re-attach");
                                 None
                             }
                             PaneUpdate::Unchanged(closed) => {
+                                // A runner whose termination was durably requested (a closed
+                                // Self-Evolve pane, or a close interrupted by a daemon stop)
+                                // is finished, not a conflict.
+                                if self
+                                    .terminate_marker(&desc.pane_id)
+                                    .is_some_and(|m| m.endpoint == desc.endpoint)
+                                {
+                                    self.terminate_retired_runner(&desc.pane_id, &desc.endpoint)
+                                        .await;
+                                    continue;
+                                }
                                 // The record is final but the runner is still alive. A non-live
                                 // record alone is not evidence of an explicit close (a pane can be
                                 // misjudged as exited while its shell keeps running), so the
@@ -1917,7 +2187,37 @@ impl TmatedEngine {
                                 }
                                 None
                             }
-                            PaneUpdate::Missing => None,
+                            PaneUpdate::Missing => {
+                                // A spawn that never committed its record (or a retirement
+                                // whose terminate was not confirmed) left a durable intent.
+                                if self
+                                    .terminate_marker(&desc.pane_id)
+                                    .is_some_and(|m| m.endpoint == desc.endpoint)
+                                {
+                                    self.terminate_retired_runner(&desc.pane_id, &desc.endpoint)
+                                        .await;
+                                    continue;
+                                }
+                                // The owner already retired this pane (close or normal exit)
+                                // but the daemon stopped before its runner was terminated.
+                                if self
+                                    .store
+                                    .has_tombstone_from(
+                                        "pane_deleted",
+                                        &desc.pane_id,
+                                        Some(self.node_id.as_str()),
+                                    )
+                                    .unwrap_or(false)
+                                {
+                                    let _ = send_runner_request(
+                                        &desc.endpoint,
+                                        &RunnerRequest::Terminate,
+                                    )
+                                    .await;
+                                    continue;
+                                }
+                                None
+                            }
                         };
                         if let Some(sess) = &reattached {
                             if info.running {
@@ -1929,6 +2229,15 @@ impl TmatedEngine {
                                 );
                             } else if !sess.status.is_live() {
                                 self.prune_closed_pane_from_teams(&desc.pane_id);
+                                if !sess.workspace_id.is_empty() {
+                                    self.sync_workspace_auto_name_on_owner(
+                                        &sess.workspace_id,
+                                        "lead_exited",
+                                    );
+                                }
+                                if self.retire_exited_after_tail_drain(sess) {
+                                    continue;
+                                }
                             }
                         }
                         self.emit_event(
@@ -1948,6 +2257,17 @@ impl TmatedEngine {
                     }
                     Ok(_) => {}
                 }
+            }
+        }
+
+        // Persisted normal exits interrupted before their retirement: drain the tail through
+        // the L2 pump first, which then retires them.
+        for pane_id in deferred_exits {
+            if let Ok(Some(pane)) = self.store.get_pane(&pane_id)
+                && pane.status == PaneStatus::Completed
+            {
+                self.prune_closed_pane_from_teams(&pane_id);
+                self.retire_exited_after_tail_drain(&pane);
             }
         }
 
@@ -2259,9 +2579,11 @@ impl TmatedEngine {
             }
         };
         let Some(committed) = committed else {
-            let _ = send_runner_request(&spawned.runner_endpoint, &RunnerRequest::Terminate).await;
+            self.terminate_retired_runner(&sess.id, &spawned.runner_endpoint)
+                .await;
             return false;
         };
+        self.clear_terminated_runner_markers(&sess.id, &spawned.runner_endpoint);
         sess = committed;
 
         tracing::info!(
@@ -3044,8 +3366,11 @@ impl TmatedEngine {
                     since_offset,
                     wait_ms,
                 } => {
-                    self.handle_read_terminal(pane_id, since_offset, wait_ms, is_forwarded)
-                        .await
+                    let resp = self
+                        .handle_read_terminal(pane_id.clone(), since_offset, wait_ms, is_forwarded)
+                        .await;
+                    self.note_exit_tail_catchup_read(&pane_id, since_offset);
+                    resp
                 }
                 ClientRequest::ReadTerminalHistory {
                     pane_id,
@@ -3952,6 +4277,7 @@ pub async fn run_daemon(engine: Arc<TmatedEngine>) -> Result<(), ServerError> {
             loop {
                 tokio::select! {
                     _ = ticker.tick() => {
+                        let _ = sync_engine.mesh.retry_dirty_mirror_deletes();
                         let _ = sync_engine.sync_mesh_background().await;
                     }
                     _ = sync_shutdown.changed() => {
@@ -5533,8 +5859,10 @@ pub(crate) mod env_sync_tests {
             }
             other => panic!("expected pane.exited, got {other:?}"),
         }
-        let stored3 = engine.store.get_pane("pane-r3").unwrap().unwrap();
-        assert_eq!(stored3.status, PaneStatus::Completed);
+        assert!(
+            engine.store.get_pane("pane-r3").unwrap().is_none(),
+            "a code-0 exit retires the record"
+        );
 
         drop(client);
         let _ = srv.await;
@@ -5608,7 +5936,9 @@ pub(crate) mod env_sync_tests {
             #[cfg(unix)]
             let _ = &srv_ep;
             let mut read_count = 0u32;
-            for _ in 0..4 {
+            // A real runner outlives its child until `Terminate`: it keeps answering the
+            // tail-settle probes after reporting the exit.
+            for _ in 0..16 {
                 #[cfg(windows)]
                 let mut stream = {
                     use tokio::net::windows::named_pipe::ServerOptions;
@@ -5629,7 +5959,10 @@ pub(crate) mod env_sync_tests {
                         RunnerResponse::Info(test_mock_runner_info("run-r5", "pane-r5", 12345))
                     }
                     RunnerRequest::ReadOutput { wait_ms, .. } => {
-                        observed_waits_srv.lock().unwrap().push(wait_ms);
+                        // Settle probes after the reported exit are not long-polls.
+                        if read_count < 2 {
+                            observed_waits_srv.lock().unwrap().push(wait_ms);
+                        }
                         read_count += 1;
                         if read_count == 1 {
                             RunnerResponse::Output {
@@ -5662,14 +5995,15 @@ pub(crate) mod env_sync_tests {
                             }
                         }
                     }
+                    RunnerRequest::Terminate => {
+                        let _ = write_frame(&mut stream, &RunnerResponse::Ok).await;
+                        break;
+                    }
                     _ => RunnerResponse::Ok,
                 };
                 write_frame(&mut stream, &resp)
                     .await
                     .expect("write runner resp");
-                if read_count >= 2 {
-                    break;
-                }
             }
         });
 
@@ -5736,10 +6070,27 @@ pub(crate) mod env_sync_tests {
             }
         }
 
-        // Verify store reflects both CWD update and exit.
-        let stored = engine.store.get_pane("pane-r5").unwrap().unwrap();
-        assert_eq!(stored.working_dir, next_cwd_str);
-        assert_eq!(stored.status, PaneStatus::Completed);
+        // Verify the replicated exit carried the CWD update, then the code-0 exit retired it.
+        let causal = engine
+            .store
+            .events_missing_for(&tmate_domain::VersionVector::default())
+            .unwrap();
+        let last_state: PaneRecord = causal
+            .iter()
+            .rev()
+            .find(|e| e.entity_type == "pane" && e.entity_id == "pane-r5")
+            .map(|e| serde_json::from_str(&e.payload_json).unwrap())
+            .expect("pane-r5 causal state");
+        assert_eq!(last_state.working_dir, next_cwd_str);
+        assert_eq!(last_state.status, PaneStatus::Completed);
+        // The record is retired once the pump drained the tail (and terminated the runner).
+        let retire_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        while engine.store.get_pane("pane-r5").unwrap().is_some()
+            && tokio::time::Instant::now() < retire_deadline
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(engine.store.get_pane("pane-r5").unwrap().is_none());
 
         // Verify no raw PTY bytes were broadcast while active_l1_subscribers == 0.
         assert!(
@@ -5770,6 +6121,7 @@ pub(crate) mod env_sync_tests {
         );
 
         let _ = engine.shutdown_tx.send(true);
+        mock_runner.abort();
         let _ = mock_runner.await;
     }
 
@@ -7515,9 +7867,21 @@ HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Internet Settings
         engine.apply_runner_output_metadata("pane-idle-ok", None, None, false, true, Some(0));
         engine.apply_runner_output_metadata("pane-idle-err", None, None, false, true, Some(1));
 
-        let stored_ok = engine.store.get_pane("pane-idle-ok").unwrap().unwrap();
-        assert_eq!(stored_ok.status, PaneStatus::Completed);
-        assert!(stored_ok.detected_agent.is_none());
+        // A code-0 exit is confirmed final and retires the record once the output pump drained
+        // the tail; a failure stays visible.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while engine.store.get_pane("pane-idle-ok").unwrap().is_some()
+            && std::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(engine.store.get_pane("pane-idle-ok").unwrap().is_none());
+        assert!(
+            engine
+                .store
+                .has_causal_event("pane_deleted", "pane-idle-ok")
+                .unwrap()
+        );
 
         let stored_err = engine.store.get_pane("pane-idle-err").unwrap().unwrap();
         assert_eq!(stored_err.status, PaneStatus::Failed);

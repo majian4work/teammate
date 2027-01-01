@@ -1391,9 +1391,12 @@ mod tests {
             true
         });
         assert!(
-            eventually(
-                || e.store.get_pane("pane-c").unwrap().unwrap().status == PaneStatus::Completed
-            )
+            eventually(|| {
+                e.store
+                    .get_pane("pane-c")
+                    .unwrap()
+                    .is_none_or(|p| p.status == PaneStatus::Completed)
+            })
             .await,
             "child closes when its parent exits"
         );
@@ -1450,9 +1453,11 @@ mod tests {
 
         // Reconnected peer's authoritative pane list no longer has the parent: clean up.
         e.reconcile_delegation_children(&["node-peer".into()]).await;
-        assert_eq!(
-            e.store.get_pane("pane-c").unwrap().unwrap().status,
-            PaneStatus::Completed
+        assert!(
+            e.store
+                .get_pane("pane-c")
+                .unwrap()
+                .is_none_or(|p| p.status == PaneStatus::Completed)
         );
     }
 
@@ -1521,9 +1526,12 @@ mod tests {
 
         e.on_context_delivered(&["mcp:pane-x".into(), "dispatch:dsp-l".into()]);
         assert!(
-            eventually(
-                || e.store.get_pane("pane-c").unwrap().unwrap().status == PaneStatus::Completed
-            )
+            eventually(|| {
+                e.store
+                    .get_pane("pane-c")
+                    .unwrap()
+                    .is_none_or(|p| p.status == PaneStatus::Completed)
+            })
             .await
         );
     }
@@ -1566,9 +1574,12 @@ mod tests {
         );
         e.on_children_delivered(res.delivery);
         assert!(
-            eventually(
-                || e.store.get_pane("pane-c").unwrap().unwrap().status == PaneStatus::Completed
-            )
+            eventually(|| {
+                e.store
+                    .get_pane("pane-c")
+                    .unwrap()
+                    .is_none_or(|p| p.status == PaneStatus::Completed)
+            })
             .await
         );
     }
@@ -1760,16 +1771,11 @@ mod tests {
             )
             .await;
         assert_eq!(error_code(resp), "unauthorized_parent_pane");
-        let children = e.delegated_children_of("pane-p");
-        assert_eq!(children.len(), 1, "the child was created");
         assert!(
             eventually(|| {
-                !e.store
-                    .get_pane(&children[0].id)
-                    .unwrap()
-                    .unwrap()
-                    .status
-                    .is_live()
+                e.delegated_children_of("pane-p")
+                    .into_iter()
+                    .all(|c| !c.status.is_live())
             })
             .await,
             "no live orphan is left behind"

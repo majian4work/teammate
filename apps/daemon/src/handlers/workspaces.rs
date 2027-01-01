@@ -19,14 +19,41 @@ impl TmatedEngine {
 
     /// Persist a mirrored workspace belonging to a remote peer without emitting a causal event.
     /// Call with [`tmate_storage::Store::lock_server_bindings`] held (Team rebind reads bindings).
+    /// A workspace the owner already deleted is never revived by a late response or snapshot.
     pub(crate) fn persist_remote_workspace_mirror(
         &self,
         ws: &tmate_domain::WorkspaceRecord,
     ) -> Result<(), tmate_storage::StorageError> {
-        self.store.upsert_workspace(ws)?;
-        // A Team that arrived before this mirror still names the peer's key; move it here.
-        self.mesh.rebind_teams_referencing_mirror(None, &ws.id);
+        let owner = self.mirror_owner_node_id(&ws.primary_server_id);
+        self.persist_remote_workspace_mirror_from(ws, owner.as_deref())
+    }
+
+    /// [`Self::persist_remote_workspace_mirror`] with a known owner `NodeId`.
+    pub(crate) fn persist_remote_workspace_mirror_from(
+        &self,
+        ws: &tmate_domain::WorkspaceRecord,
+        owner_node_id: Option<&str>,
+    ) -> Result<(), tmate_storage::StorageError> {
+        if self
+            .store
+            .upsert_mirror_workspace_unless_deleted(ws, owner_node_id)?
+        {
+            // A Team that arrived before this mirror still names the peer's key; move it here.
+            self.mesh.rebind_teams_referencing_mirror(None, &ws.id);
+        }
         Ok(())
+    }
+
+    /// Mesh node that owns records hosted on `server_id`, used to accept only the owner's
+    /// tombstones. `None` when the server is unknown (any origin's tombstone then counts).
+    pub(crate) fn mirror_owner_node_id(&self, server_id: &str) -> Option<String> {
+        self.store
+            .get_server(server_id)
+            .ok()
+            .flatten()
+            .and_then(|s| s.node_id)
+            .map(|n| n.trim().to_string())
+            .filter(|n| !n.is_empty())
     }
 
     /// Delete an owner-local workspace and its panes and emit a `"workspace_deleted"` tombstone.
@@ -363,6 +390,12 @@ impl TmatedEngine {
         name: Option<String>,
     ) -> ClientResponse {
         let server_id = self.canonical_server_id(&server_id);
+        if self.path_is_being_deleted(&root_path) {
+            return ClientResponse::Error {
+                code: "busy".into(),
+                message: format!("{root_path} is inside a worktree being deleted"),
+            };
+        }
         let explicit_name = name
             .as_deref()
             .map(str::trim)
@@ -523,6 +556,12 @@ impl TmatedEngine {
         let ws_name = format!("self-evolve-{}", plan.slug);
         let title = format!("Self-Evolve · {}", plan.slug);
         let worktree_str = prov.worktree_path.to_string_lossy().to_string();
+        let repo_root_owned = prov.repo_root.to_string_lossy().to_string();
+        let repo_root_str = Some((
+            repo_root_owned.as_str(),
+            prov.repo_id.as_str(),
+            prov.worktree_id.as_str(),
+        ));
 
         // Build a concise interactive bootstrap prompt so any supported agent automatically
         // loads AGENTS.md, .agents/skills/self-evolve/SKILL.md, and .tm/self-evolve-brief.md.
@@ -568,6 +607,34 @@ impl TmatedEngine {
         let (effective_runtime, extra_args) =
             tmate_agent_adapters::build_self_improve_launch_args(profile, &bootstrap_prompt, &caps);
 
+        // A local Self-Evolve workspace is created and marked (with its branch and worktree)
+        // before its first pane exists, so a daemon stop or a retirement in between can never
+        // leave it unclassified. A remote owner keeps classifying its own workspaces.
+        let local_server = if self.peer_mesh_addr(&target_server_id).is_none() {
+            self.resolve_server(&target_server_id)
+                .map(|srv| self.canonical_server_id(&srv.id))
+        } else {
+            None
+        };
+        let mut precreated_ws: Option<String> = None;
+        if let Some(server_id) = &local_server {
+            let ws =
+                match self
+                    .store
+                    .create_workspace(server_id, &worktree_str, Some(ws_name.clone()))
+                {
+                    Ok(ws) => ws,
+                    Err(e) => return err_resp("storage", e),
+                };
+            if let Err(e) =
+                self.mark_self_evolve_workspace(&ws.id, &plan.branch, &worktree_str, repo_root_str)
+            {
+                let _ = self.delete_fenced_workspace(&ws.id);
+                return err_resp("storage", e);
+            }
+            precreated_ws = Some(ws.id);
+        }
+
         let sess_resp = self
             .handle_create_pane(
                 target_server_id,
@@ -579,19 +646,35 @@ impl TmatedEngine {
                 vec![],
                 None,
                 extra_args,
+                precreated_ws.clone(),
                 None,
                 None,
                 None,
-                None,
-                true,
+                precreated_ws.is_none(),
                 false,
             )
             .await;
 
         let session = match sess_resp {
             ClientResponse::Pane(s) => s,
-            other => return other,
+            other => {
+                if let Some(ws_id) = &precreated_ws {
+                    // Never leave an empty marked workspace behind a failed launch.
+                    let _ = self.delete_fenced_workspace(ws_id);
+                }
+                return other;
+            }
         };
+        if precreated_ws.is_none()
+            && let Err(e) = self.mark_self_evolve_workspace(
+                &session.workspace_id,
+                &plan.branch,
+                &worktree_str,
+                repo_root_str,
+            )
+        {
+            tracing::warn!(workspace_id = %session.workspace_id, error = %e, "failed to mark Self-Evolve workspace");
+        }
 
         self.emit_event(
             "self_evolve.launched",
@@ -645,12 +728,41 @@ impl TmatedEngine {
             Err(e) => return err_resp("store_error", e),
         };
 
-        let Some(slug) = ws.name.strip_prefix("self-evolve-") else {
+        // Only the branch and worktree recorded at launch are deletion targets; a rename or `cd`
+        // never changes them, and a name or root path alone never grants one (legacy
+        // workspaces are only classified, never given a target).
+        let Some((branch, worktree_path)) = self.self_evolve_metadata(&workspace_id) else {
             return ClientResponse::Error {
                 code: "invalid_workspace".into(),
-                message: format!("workspace '{}' is not a Self-Evolve workspace", ws.name),
+                message: format!(
+                    "workspace '{}' has no recorded Self-Evolve worktree; remove it manually",
+                    ws.name
+                ),
             };
         };
+        let worktree_path = PathBuf::from(worktree_path);
+        let slug = branch
+            .strip_prefix("self-evolve/")
+            .unwrap_or(branch.as_str())
+            .to_string();
+
+        // Fence new `CreatePane` calls for the whole deletion and let creates that reserved the
+        // workspace earlier finish, so the pane set below is complete.
+        let Some(_delete_fence) = self.begin_workspace_delete(&workspace_id) else {
+            return ClientResponse::Error {
+                code: "busy".into(),
+                message: format!("workspace {workspace_id} is already being deleted"),
+            };
+        };
+        if !self
+            .wait_pane_creates_drained(&workspace_id, std::time::Duration::from_secs(60))
+            .await
+        {
+            return ClientResponse::Error {
+                code: "busy".into(),
+                message: format!("a pane is still being created in workspace {workspace_id}"),
+            };
+        }
 
         let panes_in_ws: Vec<PaneRecord> = match self.store.list_panes() {
             Ok(panes) => panes
@@ -668,36 +780,106 @@ impl TmatedEngine {
             };
         }
 
-        let branch = format!("self-evolve/{slug}");
         if let Err(e) = validate_self_evolve_branch(&branch) {
             return err_resp("invalid_branch", e);
         }
 
         let worktrees_root = self.config.data_dir.join("self-evolve-worktrees");
-        let worktree_path = PathBuf::from(&ws.root_path);
         if let Err(e) = validate_self_evolve_worktree_path(&worktrees_root, &worktree_path) {
             return err_resp("invalid_worktree_path", e);
         }
+        // The worktree and branch must belong to this workspace alone: never remove what
+        // another workspace owns or works in (its root, or any live pane's current directory).
+        // The path stays locked against new panes and workspaces until the removal finished.
+        let _path_lock = match self.lock_self_evolve_target(
+            &workspace_id,
+            &branch,
+            &worktree_path.to_string_lossy(),
+        ) {
+            Ok(Ok(lock)) => lock,
+            Ok(Err(conflict)) => {
+                return ClientResponse::Error {
+                    code: "shared_worktree".into(),
+                    message: format!("{conflict}; nothing was deleted"),
+                };
+            }
+            Err(e) => return err_resp("store_error", e),
+        };
 
         // Stop any live panes inside this worktree first so Windows/Unix processes release
-        // open directory handles before `git worktree remove --force`.
+        // open directory handles before `git worktree remove --force`. A failed stop aborts
+        // the deletion with nothing removed.
         let mut stopped_any = false;
         for pane in &panes_in_ws {
             if pane.status.is_live() {
-                let _ = self.handle_stop_pane(pane.id.clone(), false).await;
-                stopped_any = true;
+                match self.handle_stop_pane(pane.id.clone(), false).await {
+                    ClientResponse::Error { code, message } if code != "not_found" => {
+                        return ClientResponse::Error {
+                            code,
+                            message: format!("failed to stop pane {}: {message}", pane.id),
+                        };
+                    }
+                    _ => stopped_any = true,
+                }
             }
+        }
+        // Every runner that may still hold the worktree (bound, or with a pending termination)
+        // must be confirmed gone before anything is removed.
+        match self.workspace_runner_endpoints(&workspace_id) {
+            Ok(runners) => {
+                for (pane_id, endpoint) in runners {
+                    if !self.terminate_retired_runner(&pane_id, &endpoint).await {
+                        return ClientResponse::Error {
+                            code: "runner_alive".into(),
+                            message: format!(
+                                "runner of pane {pane_id} did not confirm termination; nothing was deleted"
+                            ),
+                        };
+                    }
+                    stopped_any = true;
+                }
+            }
+            Err(e) => return err_resp("store_error", e),
         }
         if stopped_any {
             tokio::time::sleep(std::time::Duration::from_millis(120)).await;
         }
+        // Final re-check right before removal: a pane of another workspace may have entered
+        // the worktree (`cd`) after the lock was taken.
+        match self.recheck_locked_self_evolve_target(
+            &workspace_id,
+            &branch,
+            &worktree_path.to_string_lossy(),
+        ) {
+            Ok(None) => {}
+            Ok(Some(conflict)) => {
+                return ClientResponse::Error {
+                    code: "shared_worktree".into(),
+                    message: format!("{conflict}; nothing was deleted"),
+                };
+            }
+            Err(e) => return err_resp("store_error", e),
+        }
 
-        let repo_root = self.resolve_self_evolve_repo_root();
+        // Git cleanup runs only in the repository recorded at launch, and only while it still
+        // carries the identity recorded then, on the worktree instance recorded then:
+        // re-resolving it (e.g. when the worktree directory is gone), or trusting a path
+        // another repository or a re-created worktree took over, could delete a same-named
+        // branch or force-remove someone else's worktree. Otherwise git is skipped and only
+        // the workspace record is cleared.
+        let recorded_repo = self.self_evolve_repo(&workspace_id);
         let branch_for_git = branch.clone();
         let worktree_for_git = worktree_path.clone();
         let git_res = tokio::task::spawn_blocking(move || {
+            let Some((repo_root, repo_id, worktree_id)) = recorded_repo else {
+                return Ok(WorktreeRemoval::Skipped(
+                    "repository root unrecorded".into(),
+                ));
+            };
             remove_worktree_and_branch(
-                &repo_root,
+                std::path::Path::new(&repo_root),
+                &repo_id,
+                &worktree_id,
                 &worktrees_root,
                 &worktree_for_git,
                 &branch_for_git,
@@ -706,19 +888,70 @@ impl TmatedEngine {
         .await;
 
         match git_res {
-            Ok(Ok(())) => {}
+            Ok(Ok(WorktreeRemoval::Removed)) => {}
+            Ok(Ok(WorktreeRemoval::Skipped(reason))) => {
+                tracing::warn!(
+                    workspace_id = %workspace_id,
+                    %reason,
+                    "Self-Evolve git cleanup skipped; clearing the workspace record only"
+                );
+            }
             Ok(Err(e)) => return err_resp("self_evolve_delete", e),
             Err(e) => return err_resp("self_evolve_join", e),
         }
 
-        if let Err(e) = self.delete_local_workspace_and_panes(&workspace_id) {
-            return err_resp("store_error", e);
+        // Re-check under the pane write lock: stop any pane that became live meanwhile, then
+        // delete atomically and terminate every runner still bound to a deleted pane.
+        let mut attempts = 0u8;
+        loop {
+            attempts += 1;
+            match self.delete_fenced_workspace(&workspace_id) {
+                Ok(crate::handlers::lifecycle::FencedDelete::Deleted(runners)) => {
+                    for (pane_id, endpoint) in runners {
+                        self.terminate_retired_runner(&pane_id, &endpoint).await;
+                    }
+                    break;
+                }
+                Ok(crate::handlers::lifecycle::FencedDelete::Busy(live)) if attempts < 5 => {
+                    for pane_id in live {
+                        let _ = self.handle_stop_pane(pane_id, false).await;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+                Ok(crate::handlers::lifecycle::FencedDelete::Busy(live)) => {
+                    return ClientResponse::Error {
+                        code: "busy".into(),
+                        message: format!(
+                            "workspace {workspace_id} still has live panes: {}",
+                            live.join(", ")
+                        ),
+                    };
+                }
+                Ok(crate::handlers::lifecycle::FencedDelete::RunnersPending(runners))
+                    if attempts < 5 =>
+                {
+                    for (pane_id, endpoint) in runners {
+                        self.terminate_retired_runner(&pane_id, &endpoint).await;
+                    }
+                }
+                Ok(crate::handlers::lifecycle::FencedDelete::RunnersPending(runners)) => {
+                    let panes: Vec<String> = runners.into_iter().map(|(p, _)| p).collect();
+                    return ClientResponse::Error {
+                        code: "runner_alive".into(),
+                        message: format!(
+                            "runners of panes {} did not confirm termination",
+                            panes.join(", ")
+                        ),
+                    };
+                }
+                Err(e) => return err_resp("store_error", e),
+            }
         }
 
         let worktree_str = worktree_path.to_string_lossy().to_string();
         self.emit_event(
             "self_evolve.deleted",
-            slug,
+            &slug,
             format!(
                 "Deleted Self-Evolve worktree {} and branch '{}'",
                 worktree_str, branch

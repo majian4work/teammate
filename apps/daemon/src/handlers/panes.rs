@@ -79,6 +79,33 @@ impl RunnerProbeDelta {
     }
 }
 
+/// Whether an exited runner holds nothing past `offset` (probed twice, 100 ms apart). Any
+/// failed or unexpected probe is not proof of a settled tail: the exit is withheld and the
+/// caller's next read reports it (the L2 pump handles a runner that really vanished).
+async fn settle_exit_tail(endpoint: &str, offset: u64) -> bool {
+    for attempt in 0..2 {
+        if attempt > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        match send_runner_request(
+            endpoint,
+            &RunnerRequest::ReadOutput {
+                since_offset: offset,
+                wait_ms: None,
+            },
+        )
+        .await
+        {
+            Ok(RunnerResponse::Output {
+                next_offset, data, ..
+            }) if !data.is_empty() || next_offset != offset => return false,
+            Ok(RunnerResponse::Output { .. }) => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
 /// Strip transient/machine-local runner diagnostic fields so they are neither replicated over
 /// Mesh causal logs nor treated as semantic changes that trigger redundant `pane` events.
 fn strip_pane_transient_fields(p: &PaneRecord) -> PaneRecord {
@@ -112,6 +139,7 @@ impl TmatedEngine {
     /// Prefer [`Self::update_local_pane`] whenever the record was read before an `.await` or the
     /// write only changes a few fields: a whole-record write from a stale snapshot would revert
     /// concurrent updates (turn state, version, unknown `extra` fields).
+    #[cfg(test)]
     pub(crate) fn persist_local_pane(
         &self,
         sess: &PaneRecord,
@@ -157,6 +185,10 @@ impl TmatedEngine {
         if out.exited {
             seen.remove(&cur.id);
         }
+        drop(seen);
+        if out.exited && cur.status == PaneStatus::Completed {
+            self.mark_exit_retire_pending(cur, None);
+        }
         out
     }
 
@@ -190,7 +222,7 @@ impl TmatedEngine {
         }
     }
 
-    fn persist_local_pane_locked(
+    pub(crate) fn persist_local_pane_locked(
         &self,
         sess: &PaneRecord,
     ) -> Result<(), tmate_storage::StorageError> {
@@ -236,14 +268,31 @@ impl TmatedEngine {
 
     /// Persist a mirrored pane belonging to a remote peer without emitting a local causal event.
     /// Call with [`tmate_storage::Store::lock_server_bindings`] held (Team rebind reads bindings).
+    /// A pane (or its workspace) the owner already retired is never revived by a late response
+    /// or snapshot.
     pub(crate) fn persist_remote_pane_mirror(
         &self,
         sess: &PaneRecord,
     ) -> Result<(), tmate_storage::StorageError> {
-        self.store.upsert_pane(sess)?;
-        // A Team that arrived before this mirror still names the peer's key; move it here.
-        self.mesh
-            .rebind_teams_referencing_mirror(Some(&sess.id), &sess.workspace_id);
+        let owner = self.mirror_owner_node_id(&sess.server_id);
+        self.persist_remote_pane_mirror_from(sess, owner.as_deref())
+    }
+
+    /// [`Self::persist_remote_pane_mirror`] with a known owner `NodeId` (`None`: any origin's
+    /// tombstone counts).
+    pub(crate) fn persist_remote_pane_mirror_from(
+        &self,
+        sess: &PaneRecord,
+        owner_node_id: Option<&str>,
+    ) -> Result<(), tmate_storage::StorageError> {
+        if self
+            .store
+            .upsert_mirror_pane_unless_deleted(sess, owner_node_id)?
+        {
+            // A Team that arrived before this mirror still names the peer's key; move it here.
+            self.mesh
+                .rebind_teams_referencing_mirror(Some(&sess.id), &sess.workspace_id);
+        }
         Ok(())
     }
 
@@ -365,6 +414,7 @@ impl TmatedEngine {
                         }
                     }
                 }
+                let mut gone: std::collections::HashSet<usize> = std::collections::HashSet::new();
                 for (idx, sess) in sessions.iter_mut().enumerate() {
                     if let Some(info) = live_infos.remove(&idx) {
                         #[allow(unused_mut)]
@@ -378,6 +428,8 @@ impl TmatedEngine {
                             // `GetInfo` cannot say whether its scan was complete, so only a
                             // positive detection is a fact; absence stays unknown.
                             detected_agent: detected.map(Some),
+                            // The exit is recorded here; the L2 pump (started if missing)
+                            // drains the tail output first and then retires the pane.
                             exited_status: (!info.running).then(|| {
                                 if info.exit_code == Some(0) {
                                     PaneStatus::Completed
@@ -408,9 +460,16 @@ impl TmatedEngine {
                                         "pane_info_refresh",
                                     );
                                 }
+                                // The pump retires only after draining the tail; without a
+                                // runtime the record is retired directly.
+                                if exited_now && self.retire_exited_after_tail_drain(sess) {
+                                    gone.insert(idx);
+                                }
                             }
                             PaneUpdate::Unchanged(latest) => *sess = latest,
-                            PaneUpdate::Missing => {}
+                            PaneUpdate::Missing => {
+                                gone.insert(idx);
+                            }
                             PaneUpdate::Failed(err) => {
                                 tracing::warn!(pane_id = %sess.id, error = %err, "failed to persist runner probe");
                             }
@@ -423,6 +482,14 @@ impl TmatedEngine {
                         sess.runner_started_at = info.started_at;
                         sess.runner_build_mtime = info.build_mtime;
                     }
+                }
+                if !gone.is_empty() {
+                    let mut idx = 0usize;
+                    sessions.retain(|_| {
+                        let keep = !gone.contains(&idx);
+                        idx += 1;
+                        keep
+                    });
                 }
                 ClientResponse::Panes(sessions)
             }
@@ -676,7 +743,16 @@ impl TmatedEngine {
         } else {
             PathBuf::from(trimmed_dir)
         };
+        // A relative directory is resolved once against tmated's cwd, so the deletion fence,
+        // reservation, pane record and runner all see the same absolute path.
+        let work_path = std::path::absolute(&work_path).unwrap_or(work_path);
         let resolved_working_dir = work_path.to_string_lossy().to_string();
+        if self.path_is_being_deleted(&resolved_working_dir) {
+            return ClientResponse::Error {
+                code: "busy".into(),
+                message: format!("{resolved_working_dir} is inside a worktree being deleted"),
+            };
+        }
         if !work_path.exists()
             && let Err(e) = std::fs::create_dir_all(&work_path)
         {
@@ -700,37 +776,62 @@ impl TmatedEngine {
         // 2. `new_workspace == true` -> always allocate a brand-new Workspace (`ws-*`, smallest-free `wN`).
         // 3. Default (neither specified) -> join matching-`root_path` Workspace (preferring most
         //    recently active Lead if >1), otherwise create a new Workspace.
-        let workspace = if let Some(ref selector) = req_ws_id {
-            match self.resolve_workspace_selector(&server_id, selector) {
-                Some(existing) => existing,
-                None => {
-                    let display_server = self.display_server_slug(&server_id);
-                    return ClientResponse::Error {
-                        code: "not_found".into(),
-                        message: format!("workspace '{selector}' not found on {display_server}"),
-                    };
+        // The resolved workspace is reserved before the runner is spawned, so retiring its last
+        // pane meanwhile cannot delete it; a workspace deleted before the reservation is
+        // re-resolved (default/new paths) or reported (explicit selector).
+        let mut resolve_attempts = 0u8;
+        let (workspace, create_reservation) = loop {
+            resolve_attempts += 1;
+            let workspace = if let Some(ref selector) = req_ws_id {
+                match self.resolve_workspace_selector(&server_id, selector) {
+                    Some(existing) => existing,
+                    None => {
+                        let display_server = self.display_server_slug(&server_id);
+                        return ClientResponse::Error {
+                            code: "not_found".into(),
+                            message: format!(
+                                "workspace '{selector}' not found on {display_server}"
+                            ),
+                        };
+                    }
                 }
-            }
-        } else if new_workspace {
-            match self.store.create_workspace(
-                &server_id,
-                &resolved_working_dir,
-                workspace_name.clone(),
-            ) {
-                Ok(ws) => ws,
-                Err(e) => return err_resp("storage", e),
-            }
-        } else {
-            match self.pick_workspace_for_path(&server_id, &resolved_working_dir) {
-                Some(existing) => existing,
-                None => match self.store.create_workspace(
+            } else if new_workspace {
+                match self.store.create_workspace(
                     &server_id,
                     &resolved_working_dir,
                     workspace_name.clone(),
                 ) {
                     Ok(ws) => ws,
                     Err(e) => return err_resp("storage", e),
-                },
+                }
+            } else {
+                match self.pick_workspace_for_path(&server_id, &resolved_working_dir) {
+                    Some(existing) => existing,
+                    None => match self.store.create_workspace(
+                        &server_id,
+                        &resolved_working_dir,
+                        workspace_name.clone(),
+                    ) {
+                        Ok(ws) => ws,
+                        Err(e) => return err_resp("storage", e),
+                    },
+                }
+            };
+            match self.reserve_pane_create_at(&workspace.id, Some(&resolved_working_dir)) {
+                Err(message) => {
+                    return ClientResponse::Error {
+                        code: "busy".into(),
+                        message,
+                    };
+                }
+                Ok(Some(reservation)) => break (workspace, reservation),
+                Ok(None) if req_ws_id.is_none() && resolve_attempts < 3 => continue,
+                Ok(None) => {
+                    return ClientResponse::Error {
+                        code: "not_found".into(),
+                        message: format!("workspace {} was closed", workspace.id),
+                    };
+                }
             }
         };
         let resolved_tab_num = match tab_num.filter(|&n| n > 0) {
@@ -777,6 +878,7 @@ impl TmatedEngine {
             Err((code, message)) => return ClientResponse::Error { code, message },
         };
 
+        let spawned_endpoint = spawned.runner_endpoint.clone();
         let session_title =
             title.unwrap_or_else(|| format!("{} · {}", spawned.agent_label, ws_name));
         let now = Utc::now();
@@ -796,7 +898,7 @@ impl TmatedEngine {
             use_devcontainer,
             status: PaneStatus::Running,
             runner_id: Some(spawned.runner_id),
-            runner_socket: Some(spawned.runner_endpoint),
+            runner_socket: Some(spawned_endpoint.clone()),
             attached_aliases: selected_aliases.into_iter().map(|a| a.name).collect(),
             selected_venv: selected_venv.map(|v| v.name),
             created_at: now,
@@ -815,9 +917,24 @@ impl TmatedEngine {
             extra: Default::default(),
         };
 
-        if let Err(e) = self.persist_local_pane(&session) {
-            return err_resp("storage", e);
+        match self.insert_created_local_pane(&session) {
+            Ok(true) => {}
+            outcome => {
+                // The workspace was deleted explicitly (or by its owner) while the runner was
+                // starting: never leave a runner without a pane record. The spawn marker keeps
+                // the termination durable until it is acknowledged.
+                self.terminate_retired_runner(&session.id, &spawned_endpoint)
+                    .await;
+                return match outcome {
+                    Err(e) => err_resp("storage", e),
+                    _ => ClientResponse::Error {
+                        code: "not_found".into(),
+                        message: format!("workspace {} was closed", session.workspace_id),
+                    },
+                };
+            }
         }
+        drop(create_reservation);
         if let Some(placement) = split_placement {
             self.apply_split_layout_on_owner(
                 &session.workspace_id,
@@ -997,20 +1114,61 @@ impl TmatedEngine {
                 "tmate-runner binary not found next to tmated (build with `cargo build -p tmate-runner` or reinstall Teammate)".to_string(),
             ));
         };
-        // Phase 1: spawn runner in pending mode so it binds its loopback HTTP server & per-runner
-        // token before the agent starts.
-        spawn_detached_runner_pending(
-            runner_bin,
-            &runner_id,
-            pane_id,
-            &runner_endpoint,
-            &descriptor_path,
-            work_path,
-            initial_cols,
-            initial_rows,
-        )
-        .map_err(|e| ("runner_spawn".to_string(), e.to_string()))?;
+        // One terminate intent per pane: an older generation still awaiting termination is
+        // reclaimed before its marker would be overwritten (and so forgotten).
+        if let Some(previous) = self.terminate_marker(pane_id)
+            && previous.endpoint != runner_endpoint
+            && !self.runner_is_current_binding(pane_id, &previous.endpoint)
+            && !self
+                .terminate_retired_runner(pane_id, &previous.endpoint)
+                .await
+        {
+            return Err((
+                "runner_alive".to_string(),
+                format!(
+                    "a previous runner of pane {pane_id} did not confirm termination at {}",
+                    previous.endpoint
+                ),
+            ));
+        }
+        // Record the reclaim intent before the process exists: until the pane record commits
+        // this runner, a daemon stop or a rejected commit leaves it to startup recovery.
+        self.mark_runner_spawn_pending(pane_id, &runner_endpoint, workspace_id)
+            .map_err(|e| ("storage".to_string(), e.to_string()))
+            .and_then(|spawned_at| {
+                // Phase 1: spawn runner in pending mode so it binds its loopback HTTP server &
+                // per-runner token before the agent starts.
+                match spawn_detached_runner_pending(
+                    runner_bin,
+                    &runner_id,
+                    pane_id,
+                    &runner_endpoint,
+                    &descriptor_path,
+                    work_path,
+                    initial_cols,
+                    initial_rows,
+                ) {
+                    Ok(pid) => {
+                        if let Some(pid) = pid {
+                            self.record_runner_spawn_pid(
+                                pane_id,
+                                &runner_endpoint,
+                                spawned_at,
+                                pid,
+                            );
+                        }
+                        Ok(())
+                    }
+                    Err(e) => {
+                        self.clear_runner_terminate_pending(pane_id);
+                        Err(("runner_spawn".to_string(), e.to_string()))
+                    }
+                }
+            })?;
         let Some(runner_caps) = wait_for_runner_ready(&runner_endpoint).await else {
+            // A slow runner may still bind later: its spawn marker keeps it reclaimable, and
+            // the termination waits out the startup grace in the background.
+            self.spawn_runner_terminate(pane_id, Some(runner_endpoint.clone()));
             return Err((
                 "runner_timeout".to_string(),
                 format!("detached tmate-runner failed to become ready at {runner_endpoint}"),
@@ -1071,18 +1229,21 @@ impl TmatedEngine {
         {
             Ok(RunnerResponse::Ok) => {}
             Ok(RunnerResponse::Error { message }) => {
-                let _ = send_runner_request(&runner_endpoint, &RunnerRequest::Terminate).await;
+                self.terminate_retired_runner(pane_id, &runner_endpoint)
+                    .await;
                 return Err(("runner_spawn".to_string(), message));
             }
             Ok(other) => {
-                let _ = send_runner_request(&runner_endpoint, &RunnerRequest::Terminate).await;
+                self.terminate_retired_runner(pane_id, &runner_endpoint)
+                    .await;
                 return Err((
                     "runner_spawn".to_string(),
                     format!("unexpected runner response starting pty: {other:?}"),
                 ));
             }
             Err(e) => {
-                let _ = send_runner_request(&runner_endpoint, &RunnerRequest::Terminate).await;
+                self.terminate_retired_runner(pane_id, &runner_endpoint)
+                    .await;
                 return Err(("runner_spawn".to_string(), e.to_string()));
             }
         }
@@ -1123,6 +1284,16 @@ impl TmatedEngine {
             }
             return remote_resp;
         }
+        use crate::handlers::lifecycle::RetireReason;
+        // The close is confirmed before anything else is written: the durable marker lets a
+        // daemon stopped mid-close resume it on startup.
+        if let Err(e) = self.mark_retire_pending(
+            &pane_id,
+            RetireReason::Closed,
+            sess.runner_socket.as_deref(),
+        ) {
+            return err_resp("storage", e);
+        }
         // Persist Completed + clear runner_socket BEFORE terminating the runner so the always-on
         // L2 pump or ListPanes cannot mistake an explicit user close for a runner crash.
         let mut old_endpoint = None;
@@ -1134,6 +1305,7 @@ impl TmatedEngine {
             // The response carries exactly the persisted, normalized record (no turn/tool).
             PaneUpdate::Updated(updated) | PaneUpdate::Unchanged(updated) => sess = updated,
             PaneUpdate::Missing => {
+                self.clear_retire_pending(&pane_id);
                 return ClientResponse::Error {
                     code: "not_found".into(),
                     message: format!("pane {pane_id} not found"),
@@ -1141,12 +1313,37 @@ impl TmatedEngine {
             }
             // Nothing persisted: keep the runner alive so the pane is not left live in storage
             // with a dead runner, and report the failure instead of a false success.
-            PaneUpdate::Failed(err) => return err_resp("storage", err),
+            PaneUpdate::Failed(err) => {
+                self.clear_retire_pending(&pane_id);
+                return err_resp("storage", err);
+            }
         }
         self.prune_closed_pane_from_teams(&sess.id);
         self.sync_workspace_auto_name_on_owner(&sess.workspace_id, "pane_stopped");
-        if let Some(endpoint) = old_endpoint.as_deref() {
-            let _ = send_runner_request(endpoint, &RunnerRequest::Terminate).await;
+        // Retire the record (and an emptied workspace) atomically; the response still carries
+        // the final record so N-1 callers keep working. A kept record (Self-Evolve) still has
+        // its runner terminated. A failed retirement keeps its `retire_pending` marker (with
+        // the endpoint) for startup recovery and is reported, after stopping the runner.
+        use crate::handlers::lifecycle::RetireOutcome;
+        let (endpoint, retire_err) = match self.try_retire_local_pane(
+            &pane_id,
+            RetireReason::Closed,
+            old_endpoint.clone(),
+        ) {
+            Ok(RetireOutcome::Retired(endpoint)) => (endpoint, None),
+            Ok(RetireOutcome::Kept(endpoint)) => (endpoint, None),
+            Ok(RetireOutcome::Skipped) => {
+                self.clear_retire_pending(&pane_id);
+                (old_endpoint, None)
+            }
+            Err(e) => (old_endpoint, Some(e)),
+        };
+        if let Some(endpoint) = endpoint.as_deref() {
+            self.terminate_retired_runner(&pane_id, endpoint).await;
+        }
+        if let Some(e) = retire_err {
+            tracing::warn!(pane_id = %pane_id, error = %e, "failed to retire closed pane; will resume on startup");
+            return err_resp("storage", e);
         }
         let display_server = self.display_server_slug(&sess.server_id);
         let display_addr = format!(
@@ -1223,6 +1420,11 @@ impl TmatedEngine {
                         history_oldest_seq,
                         history_generation,
                     }) => {
+                        // A runner may report its exit before its reader appended the last
+                        // bytes: report the exit only once nothing follows `next_offset`, so
+                        // a caller (local or a remote Mesh reader) keeps reading the tail.
+                        let exited = exited && settle_exit_tail(endpoint, next_offset).await;
+                        let exit_code = if exited { exit_code } else { None };
                         if data.is_empty()
                             && !exited
                             && !detected_agent_checked
@@ -1946,10 +2148,14 @@ mod fu68_pane_causal_tests {
                 if rel == "lib.rs" && line.contains("pub async fn run_daemon") {
                     lib_saw_late_prod_fn = true;
                 }
-                if line.contains(".upsert_pane(") {
+                if line.contains(".upsert_pane(")
+                    || line.contains(".upsert_mirror_pane_unless_deleted(")
+                {
                     pane_hits.push(format!("{rel}:{line_no}"));
                 }
-                if line.contains(".upsert_workspace(") {
+                if line.contains(".upsert_workspace(")
+                    || line.contains(".upsert_mirror_workspace_unless_deleted(")
+                {
                     ws_hits.push(format!("{rel}:{line_no}"));
                 }
             }
@@ -2002,7 +2208,9 @@ mod fu68_pane_causal_tests {
                 .to_string_lossy()
                 .replace('\\', "/");
             for (line_no, line) in strip_cfg_test_items(&text) {
-                if line.contains(".persist_local_pane(") {
+                if line.contains(".persist_local_pane(")
+                    || line.contains(".insert_created_local_pane(")
+                {
                     hits.push(format!("{rel}:{line_no}"));
                 }
             }
@@ -2011,7 +2219,7 @@ mod fu68_pane_causal_tests {
             hits.len(),
             1,
             "only handle_create_pane may write a whole owner pane record; use \
-             update_local_pane for updates. Found .persist_local_pane( at: {hits:?}"
+             update_local_pane for updates. Found whole-record writes at: {hits:?}"
         );
         assert!(hits[0].starts_with("handlers/panes.rs:"), "{hits:?}");
     }
@@ -2391,10 +2599,16 @@ mod probe_interleave_tests {
         else {
             panic!("stop failed");
         };
-        let stored = engine.store.get_pane(pane_id).unwrap().unwrap();
+        let stored = engine.store.get_pane(pane_id).unwrap();
         assert_eq!(resp.status, PaneStatus::Completed);
         assert!(!resp.agent_turn_active && resp.active_tool.is_none());
-        assert_eq!(resp, stored, "L1 response must equal the persisted record");
+        assert!(stored.is_none(), "a confirmed close retires the record");
+        assert!(
+            engine
+                .store
+                .has_causal_event("pane_deleted", pane_id)
+                .unwrap()
+        );
         let ClientResponse::Error { code, .. } =
             engine.handle_stop_pane("pane-missing".into(), false).await
         else {

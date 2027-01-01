@@ -540,7 +540,7 @@ pub(crate) fn spawn_detached_runner_pending(
     working_dir: &Path,
     cols: u16,
     rows: u16,
-) -> std::io::Result<()> {
+) -> std::io::Result<Option<u32>> {
     let mut cmd = std::process::Command::new(runner_bin);
     cmd.arg("--runner-id")
         .arg(runner_id)
@@ -591,14 +591,15 @@ pub(crate) fn spawn_detached_runner_pending(
 
     #[cfg(unix)]
     {
+        // The double fork leaves no pid of the real runner to report.
         let mut child = cmd.spawn()?;
         let _ = child.wait();
+        Ok(None)
     }
     #[cfg(not(unix))]
     {
-        cmd.spawn()?;
+        Ok(Some(cmd.spawn()?.id()))
     }
-    Ok(())
 }
 
 #[cfg(unix)]

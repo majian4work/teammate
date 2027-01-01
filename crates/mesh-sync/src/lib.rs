@@ -158,6 +158,9 @@ pub struct MeshSyncEngine {
     compatible_peers: Arc<Mutex<HashSet<String>>>,
     upgrade_candidates: Arc<Mutex<Vec<String>>>,
     gossip_cursor: Arc<AtomicUsize>,
+    /// Set when an owner's mirror-deleting tombstone was recorded but deleting the mirror
+    /// failed; cleared by [`Self::retry_dirty_mirror_deletes`].
+    mirror_reconcile_dirty: Arc<AtomicBool>,
     store: Store,
     transport: TlsMeshTransport,
 }
@@ -201,6 +204,7 @@ impl MeshSyncEngine {
             compatible_peers: Arc::new(Mutex::new(HashSet::new())),
             upgrade_candidates: Arc::new(Mutex::new(Vec::new())),
             gossip_cursor: Arc::new(AtomicUsize::new(0)),
+            mirror_reconcile_dirty: Arc::new(AtomicBool::new(false)),
             store,
             transport,
         })
@@ -2980,6 +2984,78 @@ impl MeshSyncEngine {
             }
         }
     }
+
+    /// Re-apply every recorded remote `workspace_deleted` / `pane_deleted` tombstone to the
+    /// mirrors it targets. Recording an inbound tombstone and deleting its mirror are separate
+    /// writes, so a crash in between would otherwise leave a mirror the owner already deleted;
+    /// run at startup. Only the owning origin's tombstone removes a mirror. Returns how many
+    /// mirrors were removed.
+    pub fn reconcile_tombstoned_mirrors(&self) -> usize {
+        let mut removed = 0usize;
+        let mut failed = false;
+        if let Ok(events) = self
+            .store
+            .list_causal_events_of_type_after("workspace_deleted", 0)
+        {
+            for (_, ev) in events {
+                if ev.origin_node_id == self.local_node_id {
+                    continue;
+                }
+                match self.store.get_workspace(&ev.entity_id) {
+                    Ok(Some(ws))
+                        if self.is_origin_owner(&ev.origin_node_id, &ws.primary_server_id) =>
+                    {
+                        match self.store.delete_workspace_and_panes(&ev.entity_id) {
+                            Ok(_) => removed += 1,
+                            Err(_) => failed = true,
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(_) => failed = true,
+                }
+            }
+        } else {
+            failed = true;
+        }
+        if let Ok(events) = self
+            .store
+            .list_causal_events_of_type_after("pane_deleted", 0)
+        {
+            for (_, ev) in events {
+                if ev.origin_node_id == self.local_node_id {
+                    continue;
+                }
+                match self.store.get_pane(&ev.entity_id) {
+                    Ok(Some(pane)) if self.is_origin_owner(&ev.origin_node_id, &pane.server_id) => {
+                        match self.store.delete_pane(&ev.entity_id) {
+                            Ok(true) => removed += 1,
+                            Ok(false) => {}
+                            Err(_) => failed = true,
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(_) => failed = true,
+                }
+            }
+        } else {
+            failed = true;
+        }
+        if failed {
+            self.mirror_reconcile_dirty.store(true, Ordering::SeqCst);
+        }
+        removed
+    }
+
+    /// Retry [`Self::reconcile_tombstoned_mirrors`] when an owner's tombstone was recorded but
+    /// deleting its mirror failed since the last pass (a no-op otherwise). Run periodically so
+    /// a transient storage error never leaves a mirror the owner deleted until the next
+    /// restart. Returns how many mirrors were removed.
+    pub fn retry_dirty_mirror_deletes(&self) -> usize {
+        if !self.mirror_reconcile_dirty.swap(false, Ordering::SeqCst) {
+            return 0;
+        }
+        self.reconcile_tombstoned_mirrors()
+    }
     pub fn apply_causal_batch(&self, events: &[CausalEvent]) -> Result<usize, MeshSyncError> {
         let mut applied = 0usize;
         // Apply `"server_tombstone"` first, then `"server"` events so removals and remote
@@ -3165,8 +3241,14 @@ impl MeshSyncEngine {
                             {
                                 ws.primary_server_id = sid;
                             }
-                            let _ = self.store.upsert_workspace(&ws);
-                            if is_remote {
+                            // Only the owner appends `"workspace"` events, so its own tombstone
+                            // (checked atomically with the write) is final: a late replay or
+                            // snapshot never revives a deleted workspace.
+                            if let Ok(true) = self.store.upsert_mirror_workspace_unless_deleted(
+                                &ws,
+                                Some(stored_ev.origin_node_id.as_str()),
+                            ) && is_remote
+                            {
                                 self.rebind_teams_referencing_mirror(None, &ws.id);
                             }
                         }
@@ -3206,8 +3288,11 @@ impl MeshSyncEngine {
                                     pane.pane_num = existing.pane_num;
                                 }
                             }
-                            let _ = self.store.upsert_pane(&pane);
-                            if is_remote {
+                            if let Ok(true) = self.store.upsert_mirror_pane_unless_deleted(
+                                &pane,
+                                Some(stored_ev.origin_node_id.as_str()),
+                            ) && is_remote
+                            {
                                 self.rebind_teams_referencing_mirror(
                                     Some(&pane.id),
                                     &pane.workspace_id,
@@ -3257,18 +3342,34 @@ impl MeshSyncEngine {
                     }
                     "workspace_deleted" => {
                         let _bindings = self.store.lock_server_bindings();
-                        if let Ok(Some(ws)) = self.store.get_workspace(&ev.entity_id)
-                            && self.is_origin_owner(&ev.origin_node_id, &ws.primary_server_id)
-                        {
-                            let _ = self.store.delete_workspace_and_panes(&ev.entity_id);
+                        // A failed read is as unresolved as a failed delete: retry later.
+                        let failed = match self.store.get_workspace(&ev.entity_id) {
+                            Ok(Some(ws)) => {
+                                self.is_origin_owner(&ev.origin_node_id, &ws.primary_server_id)
+                                    && self
+                                        .store
+                                        .delete_workspace_and_panes(&ev.entity_id)
+                                        .is_err()
+                            }
+                            Ok(None) => false,
+                            Err(_) => true,
+                        };
+                        if failed {
+                            self.mirror_reconcile_dirty.store(true, Ordering::SeqCst);
                         }
                     }
                     "pane_deleted" => {
                         let _bindings = self.store.lock_server_bindings();
-                        if let Ok(Some(pane)) = self.store.get_pane(&ev.entity_id)
-                            && self.is_origin_owner(&ev.origin_node_id, &pane.server_id)
-                        {
-                            let _ = self.store.delete_pane(&ev.entity_id);
+                        let failed = match self.store.get_pane(&ev.entity_id) {
+                            Ok(Some(pane)) => {
+                                self.is_origin_owner(&ev.origin_node_id, &pane.server_id)
+                                    && self.store.delete_pane(&ev.entity_id).is_err()
+                            }
+                            Ok(None) => false,
+                            Err(_) => true,
+                        };
+                        if failed {
+                            self.mirror_reconcile_dirty.store(true, Ordering::SeqCst);
                         }
                     }
                     "team_message" => {
@@ -4876,6 +4977,241 @@ mod tests {
         };
         engine.handle_incoming(gossip2).unwrap();
         assert!(store.get_server("dvt02").unwrap().is_some());
+    }
+
+    #[test]
+    fn late_owner_replay_never_revives_owner_deleted_workspace_or_pane() {
+        let owner_node = "node-owner";
+        let owner = Store::open_in_memory().unwrap();
+        let ws = tmate_domain::WorkspaceRecord {
+            id: "ws-gone".into(),
+            name: "repo".into(),
+            primary_server_id: "owner".into(),
+            workspace_num: 1,
+            ..Default::default()
+        };
+        let pane = tmate_domain::PaneRecord {
+            id: "pane-gone".into(),
+            server_id: "owner".into(),
+            workspace_id: ws.id.clone(),
+            workspace_num: 1,
+            tab_num: 1,
+            pane_num: 1,
+            status: tmate_domain::PaneStatus::Completed,
+            ..Default::default()
+        };
+        let ws_ev = owner
+            .append_local_causal_event(
+                owner_node,
+                "workspace",
+                &ws.id,
+                &serde_json::to_string(&ws).unwrap(),
+            )
+            .unwrap();
+        let pane_ev = owner
+            .append_local_causal_event(
+                owner_node,
+                "pane",
+                &pane.id,
+                &serde_json::to_string(&pane).unwrap(),
+            )
+            .unwrap();
+        let pane_del = owner
+            .append_local_causal_event(owner_node, "pane_deleted", &pane.id, "{}")
+            .unwrap();
+        let ws_del = owner
+            .append_local_causal_event(owner_node, "workspace_deleted", &ws.id, "{}")
+            .unwrap();
+
+        let store = Store::open_in_memory().unwrap();
+        let id = NodeIdentity::generate_ephemeral().unwrap();
+        let engine =
+            MeshSyncEngine::new(id, "local".into(), "0.4.0".into(), store.clone()).unwrap();
+        store
+            .upsert_server(&ServerRecord {
+                id: "owner".into(),
+                node_id: Some(owner_node.into()),
+                display_name: "owner".into(),
+                source: ServerSource::MeshPeer,
+                status: ServerStatus::Online,
+                ..Default::default()
+            })
+            .unwrap();
+        // A non-owner tombstone for the same ids must not block the owner's records.
+        let forged = CausalEvent {
+            origin_node_id: "node-impostor".into(),
+            origin_seq: 1,
+            hlc: tmate_domain::HlcTimestamp::now("node-impostor"),
+            entity_type: "workspace_deleted".into(),
+            entity_id: ws.id.clone(),
+            payload_json: "{}".into(),
+            extra: Default::default(),
+        };
+        engine.apply_causal_batch(&[forged]).unwrap();
+        // Tombstones arrive first (e.g. relayed), the materializations replay late.
+        engine.apply_causal_batch(&[pane_del, ws_del]).unwrap();
+        engine.apply_causal_batch(&[ws_ev, pane_ev]).unwrap();
+        assert!(store.get_workspace(&ws.id).unwrap().is_none());
+        assert!(store.get_pane(&pane.id).unwrap().is_none());
+
+        // Control: without an owner tombstone, the same late events materialize.
+        let other = Store::open_in_memory().unwrap();
+        let id = NodeIdentity::generate_ephemeral().unwrap();
+        let engine =
+            MeshSyncEngine::new(id, "local".into(), "0.4.0".into(), other.clone()).unwrap();
+        let replay = owner
+            .events_missing_for(&Default::default())
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.entity_type == "workspace" || e.entity_type == "pane")
+            .collect::<Vec<_>>();
+        engine.apply_causal_batch(&replay).unwrap();
+        assert!(other.get_workspace(&ws.id).unwrap().is_some());
+        assert!(other.get_pane(&pane.id).unwrap().is_some());
+    }
+
+    #[test]
+    fn recorded_owner_tombstones_are_rematerialized_by_startup_reconcile() {
+        let store = Store::open_in_memory().unwrap();
+        let id = NodeIdentity::generate_ephemeral().unwrap();
+        let engine =
+            MeshSyncEngine::new(id, "local".into(), "0.4.0".into(), store.clone()).unwrap();
+        let owner_node = "node-peer-a";
+        store
+            .upsert_server(&ServerRecord {
+                id: "peer-a".into(),
+                node_id: Some(owner_node.into()),
+                display_name: "peer-a".into(),
+                source: ServerSource::MeshPeer,
+                status: ServerStatus::Online,
+                ..Default::default()
+            })
+            .unwrap();
+        let now = Utc::now();
+        for ws in ["ws-gone", "ws-kept"] {
+            store
+                .upsert_workspace(&tmate_domain::WorkspaceRecord {
+                    id: ws.into(),
+                    name: "repo".into(),
+                    primary_server_id: "peer-a".into(),
+                    workspace_num: 1,
+                    updated_at: now,
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        for (pane, ws) in [("pane-in-gone", "ws-gone"), ("pane-gone", "ws-kept")] {
+            store
+                .upsert_pane(&tmate_domain::PaneRecord {
+                    id: pane.into(),
+                    server_id: "peer-a".into(),
+                    workspace_id: ws.into(),
+                    status: tmate_domain::PaneStatus::Running,
+                    created_at: now,
+                    updated_at: now,
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        let event = |origin: &str, seq: u64, kind: &str, entity: &str| CausalEvent {
+            origin_node_id: origin.into(),
+            origin_seq: seq,
+            hlc: tmate_domain::HlcTimestamp::now(origin),
+            entity_type: kind.into(),
+            entity_id: entity.into(),
+            payload_json: "{}".into(),
+            extra: Default::default(),
+        };
+        // The daemon stopped after recording the inbound events, before deleting the mirrors.
+        let owner_ws = event(owner_node, 1, "workspace_deleted", "ws-gone");
+        let owner_pane = event(owner_node, 2, "pane_deleted", "pane-gone");
+        let forged = event("node-impostor", 1, "workspace_deleted", "ws-kept");
+        for ev in [&owner_ws, &owner_pane, &forged] {
+            assert!(store.apply_remote_causal_event(ev).unwrap());
+        }
+        // A replay is deduplicated and would never materialize the deletion again.
+        assert_eq!(
+            engine
+                .apply_causal_batch(std::slice::from_ref(&owner_ws))
+                .unwrap(),
+            0
+        );
+        assert!(store.get_workspace("ws-gone").unwrap().is_some());
+
+        // The periodic retry only runs after a recorded delete failure.
+        assert_eq!(engine.retry_dirty_mirror_deletes(), 0);
+        assert!(store.get_workspace("ws-gone").unwrap().is_some());
+        engine.mirror_reconcile_dirty.store(true, Ordering::SeqCst);
+        assert_eq!(engine.retry_dirty_mirror_deletes(), 2);
+        assert!(!engine.mirror_reconcile_dirty.load(Ordering::SeqCst));
+        assert!(store.get_workspace("ws-gone").unwrap().is_none());
+        assert!(store.get_pane("pane-in-gone").unwrap().is_none());
+        assert!(store.get_pane("pane-gone").unwrap().is_none());
+        assert!(store.get_workspace("ws-kept").unwrap().is_some());
+        assert_eq!(engine.reconcile_tombstoned_mirrors(), 0);
+    }
+
+    #[test]
+    fn mirror_read_errors_mark_tombstones_for_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("mesh.db");
+        let store = Store::open(&db).unwrap();
+        let id = NodeIdentity::generate_ephemeral().unwrap();
+        let engine =
+            MeshSyncEngine::new(id, "local".into(), "0.4.0".into(), store.clone()).unwrap();
+        let owner_node = "node-peer-a";
+        store
+            .upsert_server(&ServerRecord {
+                id: "peer-a".into(),
+                node_id: Some(owner_node.into()),
+                display_name: "peer-a".into(),
+                source: ServerSource::MeshPeer,
+                status: ServerStatus::Online,
+                ..Default::default()
+            })
+            .unwrap();
+        let now = Utc::now();
+        store
+            .upsert_workspace(&tmate_domain::WorkspaceRecord {
+                id: "ws-gone".into(),
+                name: "repo".into(),
+                primary_server_id: "peer-a".into(),
+                workspace_num: 1,
+                updated_at: now,
+                ..Default::default()
+            })
+            .unwrap();
+        let event = |seq: u64, kind: &str, entity: &str| CausalEvent {
+            origin_node_id: owner_node.into(),
+            origin_seq: seq,
+            hlc: tmate_domain::HlcTimestamp::now(owner_node),
+            entity_type: kind.into(),
+            entity_id: entity.into(),
+            payload_json: "{}".into(),
+            extra: Default::default(),
+        };
+
+        // The mirror cannot even be read while the tombstone is materialized.
+        let side = rusqlite::Connection::open(&db).unwrap();
+        side.execute_batch("ALTER TABLE workspaces RENAME TO workspaces_hidden;")
+            .unwrap();
+        engine
+            .apply_causal_batch(&[event(1, "workspace_deleted", "ws-gone")])
+            .unwrap();
+        assert!(
+            engine.mirror_reconcile_dirty.load(Ordering::SeqCst),
+            "a failed read is retried, not swallowed"
+        );
+        // The startup rescan does not swallow it either.
+        engine.mirror_reconcile_dirty.store(false, Ordering::SeqCst);
+        assert_eq!(engine.reconcile_tombstoned_mirrors(), 0);
+        assert!(engine.mirror_reconcile_dirty.load(Ordering::SeqCst));
+
+        side.execute_batch("ALTER TABLE workspaces_hidden RENAME TO workspaces;")
+            .unwrap();
+        assert_eq!(engine.retry_dirty_mirror_deletes(), 1);
+        assert!(store.get_workspace("ws-gone").unwrap().is_none());
+        assert!(!engine.mirror_reconcile_dirty.load(Ordering::SeqCst));
     }
 
     #[test]

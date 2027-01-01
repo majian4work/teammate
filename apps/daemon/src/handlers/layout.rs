@@ -402,6 +402,8 @@ mod tests {
         let (_dir, engine) = test_engine().await;
         seed_workspace_and_pane(&engine, "ws-1", "pane-a", 1, 1);
         seed_workspace_and_pane(&engine, "ws-1", "pane-b", 1, 2);
+        // A pane in another tab keeps the workspace alive once tab 1 is emptied.
+        seed_workspace_and_pane(&engine, "ws-1", "pane-keep", 2, 1);
 
         // Commit a custom Column split with ratio 320.
         let custom_root = LayoutNode::Split {

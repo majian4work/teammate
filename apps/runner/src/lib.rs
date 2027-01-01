@@ -326,6 +326,36 @@ struct SharedPtyState {
     last_reported_history: Option<(u64, u64, u64)>,
 }
 
+/// Bound on how long the waiter lets the PTY reader drain bytes the child wrote before it
+/// exited. ConPTY may never deliver EOF while the pseudoconsole stays open, so the drain also
+/// ends once the reader has been quiet for [`PTY_TAIL_QUIET`].
+const PTY_TAIL_DRAIN_MAX: std::time::Duration = std::time::Duration::from_millis(1500);
+const PTY_TAIL_QUIET: std::time::Duration = std::time::Duration::from_millis(150);
+
+/// After the child exits, let the reader thread push the remaining PTY output into the ring
+/// before `running` flips to false, so a consumer that stops on `exited` never misses the
+/// tail. Returns when the reader stops (EOF / error), goes quiet, or the bound elapses.
+fn drain_pty_tail(ring_end: impl Fn() -> u64, reader_done: &std::sync::mpsc::Receiver<()>) {
+    let deadline = std::time::Instant::now() + PTY_TAIL_DRAIN_MAX;
+    let mut last_end = ring_end();
+    loop {
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return;
+        }
+        match reader_done.recv_timeout(PTY_TAIL_QUIET.min(deadline - now)) {
+            Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                let end = ring_end();
+                if end == last_end {
+                    return;
+                }
+                last_end = end;
+            }
+        }
+    }
+}
+
 pub struct PtyPaneHost {
     runner_id: String,
     pane_id: String,
@@ -482,9 +512,12 @@ impl PtyPaneHost {
         let reader_notify = Arc::clone(&self.output_notify);
         #[cfg(windows)]
         let reader_writer = Arc::clone(&self.writer);
+        let (reader_done_tx, reader_done_rx) = std::sync::mpsc::channel::<()>();
         std::thread::Builder::new()
             .name(format!("pty-read-{}", self.runner_id))
             .spawn(move || {
+                // Dropped when the reader stops, which wakes the waiter thread.
+                let _reader_done = reader_done_tx;
                 let mut buf = [0u8; 8192];
                 loop {
                     match reader.read(&mut buf) {
@@ -536,6 +569,16 @@ impl PtyPaneHost {
             .name(format!("pty-wait-{}", self.runner_id))
             .spawn(move || {
                 let code = child.wait().ok().map(|status| status.exit_code() as i32);
+                drain_pty_tail(
+                    || {
+                        waiter_state
+                            .lock()
+                            .expect("pty state lock")
+                            .ring
+                            .end_offset()
+                    },
+                    &reader_done_rx,
+                );
                 {
                     let mut st = waiter_state.lock().expect("pty state lock");
                     st.running = false;
@@ -1707,6 +1750,116 @@ mod tests {
             "unexpected pty output: {last_text:?}"
         );
         assert!(last_offset > 0);
+    }
+
+    #[test]
+    fn exit_waits_for_the_reader_to_drain_late_bytes() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        // The reader keeps appending after the child exited, then reaches EOF.
+        let end = Arc::new(AtomicU64::new(10));
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let writer = {
+            let end = Arc::clone(&end);
+            std::thread::spawn(move || {
+                for _ in 0..5 {
+                    std::thread::sleep(Duration::from_millis(60));
+                    end.fetch_add(100, Ordering::SeqCst);
+                }
+                std::thread::sleep(Duration::from_millis(60));
+                end.fetch_add(1, Ordering::SeqCst);
+                drop(tx);
+            })
+        };
+        drain_pty_tail(|| end.load(Ordering::SeqCst), &rx);
+        assert_eq!(
+            end.load(Ordering::SeqCst),
+            511,
+            "returned before reader EOF"
+        );
+        writer.join().unwrap();
+
+        // A reader that stays open (ConPTY) but quiet ends the drain without the full bound.
+        let (_tx, rx) = std::sync::mpsc::channel::<()>();
+        let started = std::time::Instant::now();
+        drain_pty_tail(|| 7, &rx);
+        assert!(started.elapsed() < PTY_TAIL_DRAIN_MAX);
+    }
+
+    /// The frame that first reports `exited` must already cover the child's last output, so a
+    /// consumer that stops reading on exit never loses the tail.
+    #[tokio::test]
+    async fn exit_is_reported_only_after_the_final_output_reached_the_ring() {
+        let dir = tempdir().unwrap();
+        let (program, args) = if cfg!(windows) {
+            ("cmd.exe".to_string(), vec!["/Q".into()])
+        } else {
+            (
+                "/bin/sh".to_string(),
+                vec![
+                    "-c".into(),
+                    "i=0; while [ $i -lt 2000 ]; do echo line-$i; i=$((i+1)); done; echo tail-$((40+2))"
+                        .into(),
+                ],
+            )
+        };
+        let marker = if cfg!(windows) {
+            "tail-Windows_NT"
+        } else {
+            "tail-42"
+        };
+        let host = PtyPaneHost::spawn(SpawnSpec {
+            runner_id: "run-tail".into(),
+            pane_id: "pane-tail".into(),
+            program,
+            args,
+            working_dir: dir.path().to_path_buf(),
+            env: BTreeMap::new(),
+            cols: 120,
+            rows: 24,
+            scrollback_lines: None,
+        })
+        .unwrap();
+        if cfg!(windows) {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            // The input echo shows `%OS%` literally; only the command output expands it.
+            let _ = host.write_input(
+                b"for /L %i in (1,1,400) do @echo line-%i\r\necho tail-%OS%\r\nexit\r\n",
+            );
+        }
+
+        let mut seen = Vec::new();
+        let mut cursor = 0u64;
+        let mut exited = false;
+        for _ in 0..400 {
+            match host.read_output(cursor) {
+                RunnerResponse::Output {
+                    data,
+                    next_offset,
+                    exited: done,
+                    ..
+                } => {
+                    seen.extend_from_slice(&data);
+                    if String::from_utf8_lossy(&data).contains("\x1b[6n") {
+                        let _ = host.write_input(b"\x1b[1;1R");
+                    }
+                    cursor = next_offset;
+                    if done {
+                        exited = true;
+                        break;
+                    }
+                }
+                other => panic!("unexpected response: {other:?}"),
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        host.terminate();
+        assert!(exited, "child did not exit");
+        let text = String::from_utf8_lossy(&seen);
+        assert!(
+            text.contains(marker),
+            "tail missing from output read up to the exit frame: {:?}",
+            &text[text.len().saturating_sub(400)..]
+        );
     }
 
     /// Review round 3 (P3): a trailing probe whose agent scan is incomplete still reports the

@@ -120,7 +120,8 @@ async fn two_node_mesh_remote_pty_and_workspace_inspector() {
             "-NoLogo".into(),
             "-NoProfile".into(),
             "-Command".into(),
-            "Write-Output MESH_REMOTE_PTY_VERIFIED; $line = Read-Host; Write-Output $line".into(),
+            // Stay alive after the echo: a normal exit now retires the pane and its runner.
+            "Write-Output MESH_REMOTE_PTY_VERIFIED; $line = Read-Host; Write-Output $line; $null = Read-Host".into(),
         ]
     } else {
         vec!["-c".into(), "echo MESH_REMOTE_PTY_VERIFIED && cat".into()]

@@ -132,6 +132,14 @@ impl ApprovalResolution {
 
 type RecentAllocsMap = std::collections::HashMap<String, Vec<(u32, std::time::Instant)>>;
 
+/// Result of [`Store::retire_pane`]: the removed pane and, if it was the last pane of its
+/// workspace and closing was requested, the removed workspace.
+#[derive(Debug, Clone)]
+pub struct RetiredPane {
+    pub pane: PaneRecord,
+    pub workspace: Option<WorkspaceRecord>,
+}
+
 #[derive(Clone)]
 pub struct Store {
     conn: Arc<Mutex<Connection>>,
@@ -1692,6 +1700,324 @@ impl Store {
         Ok(deleted)
     }
 
+    fn release_pane_allocs(&self, pane: &PaneRecord) {
+        self.release_recent_alloc(&format!("t:{}", pane.workspace_id), pane.tab_num);
+        self.release_recent_alloc(
+            &format!("p:{}:{}", pane.workspace_id, pane.tab_num),
+            pane.pane_num,
+        );
+        self.release_recent_alloc(&format!("w:{}", pane.server_id), pane.workspace_num);
+    }
+
+    fn release_workspace_allocs(&self, ws: &WorkspaceRecord) {
+        self.release_recent_alloc(&format!("w:{}", ws.primary_server_id), ws.workspace_num);
+        let mut recent = self
+            .recent_allocs
+            .lock()
+            .expect("recent_allocs mutex poisoned");
+        recent.remove(&format!("t:{}", ws.id));
+        let p_prefix = format!("p:{}:", ws.id);
+        recent.retain(|k, _| !k.starts_with(&p_prefix));
+    }
+
+    /// Whether a `entity_type` tombstone for `entity_id` was recorded by `owner_node_id`
+    /// (any origin when `None`, i.e. when the owner node is unknown).
+    fn has_tombstone_locked(
+        conn: &Connection,
+        entity_type: &str,
+        entity_id: &str,
+        owner_node_id: Option<&str>,
+    ) -> Result<bool, StorageError> {
+        let found = match owner_node_id {
+            Some(owner) => conn
+                .query_row(
+                    "SELECT 1 FROM causal_events
+                     WHERE entity_type = ?1 AND entity_id = ?2 AND origin_node_id = ?3 LIMIT 1",
+                    params![entity_type, entity_id, owner],
+                    |_| Ok(()),
+                )
+                .optional()?,
+            None => conn
+                .query_row(
+                    "SELECT 1 FROM causal_events WHERE entity_type = ?1 AND entity_id = ?2 LIMIT 1",
+                    params![entity_type, entity_id],
+                    |_| Ok(()),
+                )
+                .optional()?,
+        };
+        Ok(found.is_some())
+    }
+
+    /// Whether `owner_node_id` (any origin when `None`) recorded an `entity_type` tombstone
+    /// for `entity_id`.
+    pub fn has_tombstone_from(
+        &self,
+        entity_type: &str,
+        entity_id: &str,
+        owner_node_id: Option<&str>,
+    ) -> Result<bool, StorageError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        Self::has_tombstone_locked(&conn, entity_type, entity_id, owner_node_id)
+    }
+
+    /// Materialize a pane mirrored from its owner unless that owner (`owner_node_id`; any
+    /// origin when unknown) already recorded a `pane_deleted` tombstone for it or a
+    /// `workspace_deleted` tombstone for its workspace. The tombstone check and the write
+    /// happen under one connection lock, so a concurrently applied tombstone either blocks
+    /// this write or deletes its result. Returns whether the record was written.
+    pub fn upsert_mirror_pane_unless_deleted(
+        &self,
+        pane: &PaneRecord,
+        owner_node_id: Option<&str>,
+    ) -> Result<bool, StorageError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        if Self::has_tombstone_locked(&conn, "pane_deleted", &pane.id, owner_node_id)?
+            || (!pane.workspace_id.is_empty()
+                && Self::has_tombstone_locked(
+                    &conn,
+                    "workspace_deleted",
+                    &pane.workspace_id,
+                    owner_node_id,
+                )?)
+        {
+            return Ok(false);
+        }
+        // Snapshots from an older owner drop fields it does not know; keep unknown L3 fields
+        // the existing mirror already carries.
+        let mut merged = pane.clone();
+        if let Some(existing) = Self::load_payload_locked::<PaneRecord>(&conn, "panes", &pane.id)? {
+            merge_missing_extra(&mut merged.extra, existing.extra);
+        }
+        let json = serde_json::to_string(&merged)?;
+        conn.execute(
+            "INSERT OR REPLACE INTO panes (id, payload_json, updated_at) VALUES (?1, ?2, ?3)",
+            params![pane.id, json, pane.updated_at.to_rfc3339()],
+        )?;
+        drop(conn);
+        if !pane.status.is_live() {
+            self.release_pane_allocs(pane);
+        }
+        Ok(true)
+    }
+
+    /// Workspace counterpart of [`Self::upsert_mirror_pane_unless_deleted`].
+    pub fn upsert_mirror_workspace_unless_deleted(
+        &self,
+        ws: &WorkspaceRecord,
+        owner_node_id: Option<&str>,
+    ) -> Result<bool, StorageError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        if Self::has_tombstone_locked(&conn, "workspace_deleted", &ws.id, owner_node_id)? {
+            return Ok(false);
+        }
+        let mut merged = ws.clone();
+        if let Some(existing) =
+            Self::load_payload_locked::<WorkspaceRecord>(&conn, "workspaces", &ws.id)?
+        {
+            merge_missing_extra(&mut merged.extra, existing.extra);
+        }
+        let json = serde_json::to_string(&merged)?;
+        conn.execute(
+            "INSERT OR REPLACE INTO workspaces (id, payload_json, updated_at) VALUES (?1, ?2, ?3)",
+            params![ws.id, json, ws.updated_at.to_rfc3339()],
+        )?;
+        Ok(true)
+    }
+
+    /// Decode the `payload_json` of row `id` in `table` (`panes` / `workspaces`).
+    fn load_payload_locked<T: serde::de::DeserializeOwned>(
+        conn: &Connection,
+        table: &str,
+        id: &str,
+    ) -> Result<Option<T>, StorageError> {
+        let payload: Option<String> = conn
+            .query_row(
+                &format!("SELECT payload_json FROM {table} WHERE id = ?1"),
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(payload.and_then(|p| serde_json::from_str(&p).ok()))
+    }
+
+    /// Delete `workspace_id` and its hierarchy counters inside `tx` if no pane row references
+    /// it, appending a `"workspace_deleted"` tombstone. Returns the deleted record.
+    fn delete_empty_workspace_in_tx(
+        tx: &Connection,
+        origin_node_id: &str,
+        workspace_id: &str,
+    ) -> Result<Option<WorkspaceRecord>, StorageError> {
+        let referenced = tx
+            .query_row(
+                "SELECT 1 FROM panes WHERE json_extract(payload_json, '$.workspace_id') = ?1 LIMIT 1",
+                params![workspace_id],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some();
+        if referenced {
+            return Ok(None);
+        }
+        let Some(raw) = tx
+            .query_row(
+                "SELECT payload_json FROM workspaces WHERE id = ?1",
+                params![workspace_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+        else {
+            return Ok(None);
+        };
+        let ws: WorkspaceRecord = serde_json::from_str(&raw)?;
+        tx.execute(
+            "DELETE FROM workspaces WHERE id = ?1",
+            params![workspace_id],
+        )?;
+        tx.execute(
+            "DELETE FROM meta WHERE key = ?1 OR key LIKE ?2",
+            params![
+                format!("next_num:t:{workspace_id}"),
+                format!("next_num:p:{workspace_id}:%"),
+            ],
+        )?;
+        Self::append_local_causal_event_locked(
+            tx,
+            origin_node_id,
+            "workspace_deleted",
+            workspace_id,
+            "{}",
+        )?;
+        Ok(Some(ws))
+    }
+
+    /// Atomically delete `workspace_id` when no pane references it, with its
+    /// `"workspace_deleted"` tombstone, and remove the `clear_meta` keys in the same
+    /// transaction whether or not the workspace was deleted. Returns the deleted record
+    /// (`None` = kept).
+    pub fn delete_workspace_if_empty(
+        &self,
+        origin_node_id: &str,
+        workspace_id: &str,
+        clear_meta: &[String],
+    ) -> Result<Option<WorkspaceRecord>, StorageError> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction()?;
+        let deleted = Self::delete_empty_workspace_in_tx(&tx, origin_node_id, workspace_id)?;
+        for key in clear_meta {
+            tx.execute("DELETE FROM meta WHERE key = ?1", params![key])?;
+        }
+        tx.commit()?;
+        drop(conn);
+        if let Some(ws) = &deleted {
+            self.release_workspace_allocs(ws);
+        }
+        Ok(deleted)
+    }
+
+    /// Retire one owner pane in a single transaction: delete its row, append the
+    /// `"pane_deleted"` tombstone, apply `meta_updates` (`Some` = set, `None` = delete), and —
+    /// when `close_empty_workspace` and no other pane references its workspace — delete that
+    /// workspace with a `"workspace_deleted"` tombstone. Nothing is written when the pane row
+    /// is already gone (`Ok(None)`).
+    pub fn retire_pane(
+        &self,
+        origin_node_id: &str,
+        pane_id: &str,
+        close_empty_workspace: bool,
+        meta_updates: &[(String, Option<String>)],
+    ) -> Result<Option<RetiredPane>, StorageError> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction()?;
+        let Some(raw) = tx
+            .query_row(
+                "SELECT payload_json FROM panes WHERE id = ?1",
+                params![pane_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+        else {
+            return Ok(None);
+        };
+        let pane: PaneRecord = serde_json::from_str(&raw)?;
+        tx.execute("DELETE FROM panes WHERE id = ?1", params![pane_id])?;
+        Self::append_local_causal_event_locked(&tx, origin_node_id, "pane_deleted", pane_id, "{}")?;
+        for (key, value) in meta_updates {
+            match value {
+                Some(v) => tx.execute(
+                    "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+                    params![key, v],
+                )?,
+                None => tx.execute("DELETE FROM meta WHERE key = ?1", params![key])?,
+            };
+        }
+        let workspace = if close_empty_workspace && !pane.workspace_id.is_empty() {
+            Self::delete_empty_workspace_in_tx(&tx, origin_node_id, &pane.workspace_id)?
+        } else {
+            None
+        };
+        tx.commit()?;
+        drop(conn);
+        self.release_pane_allocs(&pane);
+        if let Some(ws) = &workspace {
+            self.release_workspace_allocs(ws);
+        }
+        Ok(Some(RetiredPane { pane, workspace }))
+    }
+
+    pub fn delete_meta(&self, key: &str) -> Result<(), StorageError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute("DELETE FROM meta WHERE key = ?1", params![key])?;
+        Ok(())
+    }
+
+    /// Apply meta writes (`Some`: insert or replace, `None`: delete) in one transaction.
+    pub fn apply_meta_updates(
+        &self,
+        updates: &[(String, Option<String>)],
+    ) -> Result<(), StorageError> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction()?;
+        for (key, value) in updates {
+            match value {
+                Some(v) => tx.execute(
+                    "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+                    params![key, v],
+                )?,
+                None => tx.execute("DELETE FROM meta WHERE key = ?1", params![key])?,
+            };
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Delete meta `key` only while it still holds `value`. Returns whether a row was deleted.
+    pub fn delete_meta_if_value(&self, key: &str, value: &str) -> Result<bool, StorageError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let n = conn.execute(
+            "DELETE FROM meta WHERE key = ?1 AND value = ?2",
+            params![key, value],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// All `(key, value)` meta rows whose key starts with `prefix`, ordered by key.
+    pub fn list_meta_with_prefix(
+        &self,
+        prefix: &str,
+    ) -> Result<Vec<(String, String)>, StorageError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let mut stmt =
+            conn.prepare("SELECT key, value FROM meta WHERE substr(key, 1, ?1) = ?2 ORDER BY key")?;
+        let rows = stmt.query_map(params![prefix.len() as i64, prefix], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
     pub fn get_pane(&self, id: &str) -> Result<Option<PaneRecord>, StorageError> {
         let conn = self.conn.lock().expect("store mutex poisoned");
         let raw: Option<String> = conn
@@ -3235,6 +3561,16 @@ impl Store {
     }
 }
 
+/// Copy unknown L3 fields from `existing` that `incoming` does not carry.
+fn merge_missing_extra(
+    incoming: &mut serde_json::Map<String, serde_json::Value>,
+    existing: serde_json::Map<String, serde_json::Value>,
+) {
+    for (k, v) in existing {
+        incoming.entry(k).or_insert(v);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3744,6 +4080,25 @@ mod tests {
             store.get_dispatch_full_payload("dsp-1").unwrap().as_deref(),
             Some("task")
         );
+    }
+
+    #[test]
+    fn meta_batch_updates_and_compare_and_delete() {
+        let store = Store::open_in_memory().unwrap();
+        store.set_meta("gone", "x").unwrap();
+        store
+            .apply_meta_updates(&[
+                ("a".to_string(), Some("1".to_string())),
+                ("gone".to_string(), None),
+            ])
+            .unwrap();
+        assert_eq!(store.get_meta("a").unwrap().as_deref(), Some("1"));
+        assert!(store.get_meta("gone").unwrap().is_none());
+
+        assert!(!store.delete_meta_if_value("a", "2").unwrap());
+        assert_eq!(store.get_meta("a").unwrap().as_deref(), Some("1"));
+        assert!(store.delete_meta_if_value("a", "1").unwrap());
+        assert!(store.get_meta("a").unwrap().is_none());
     }
 
     #[test]
@@ -5099,5 +5454,176 @@ mod tests {
             exported[1].extra.get("future_env_key"),
             Some(&serde_json::json!(42))
         );
+    }
+
+    fn lifecycle_ws(id: &str) -> WorkspaceRecord {
+        WorkspaceRecord {
+            id: id.into(),
+            workspace_num: 1,
+            name: "proj".into(),
+            primary_server_id: "owner".into(),
+            ..WorkspaceRecord::default()
+        }
+    }
+
+    fn lifecycle_pane(id: &str, ws: &str) -> PaneRecord {
+        PaneRecord {
+            id: id.into(),
+            workspace_id: ws.into(),
+            status: PaneStatus::Completed,
+            ..PaneRecord::default()
+        }
+    }
+
+    #[test]
+    fn retire_pane_deletes_record_tombstone_meta_and_emptied_workspace_atomically() {
+        let store = Store::open_in_memory().unwrap();
+        store.upsert_workspace(&lifecycle_ws("ws-1")).unwrap();
+        store
+            .upsert_pane(&lifecycle_pane("pane-1", "ws-1"))
+            .unwrap();
+        store
+            .upsert_pane(&lifecycle_pane("pane-2", "ws-1"))
+            .unwrap();
+        store.set_meta("retire_pending:pane-1", "{}").unwrap();
+
+        let updates = vec![
+            ("retire_pending:pane-1".to_string(), None),
+            (
+                "runner_terminate_pending:pane-1".to_string(),
+                Some("ep".into()),
+            ),
+        ];
+        let retired = store
+            .retire_pane("owner", "pane-1", true, &updates)
+            .unwrap()
+            .unwrap();
+        assert!(retired.workspace.is_none(), "pane-2 keeps the workspace");
+        assert!(store.get_pane("pane-1").unwrap().is_none());
+        assert!(store.has_causal_event("pane_deleted", "pane-1").unwrap());
+        assert!(store.get_meta("retire_pending:pane-1").unwrap().is_none());
+        assert_eq!(
+            store
+                .list_meta_with_prefix("runner_terminate_pending:")
+                .unwrap(),
+            vec![(
+                "runner_terminate_pending:pane-1".to_string(),
+                "ep".to_string()
+            )]
+        );
+        assert!(
+            store
+                .retire_pane("owner", "pane-1", true, &[])
+                .unwrap()
+                .is_none()
+        );
+
+        // Deferred close (a pane is being created): the workspace is kept, then closed later.
+        let retired = store
+            .retire_pane("owner", "pane-2", false, &[])
+            .unwrap()
+            .unwrap();
+        assert!(retired.workspace.is_none());
+        assert!(store.get_workspace("ws-1").unwrap().is_some());
+        store
+            .upsert_pane(&lifecycle_pane("pane-3", "ws-1"))
+            .unwrap();
+        assert!(
+            store
+                .delete_workspace_if_empty("owner", "ws-1", &[])
+                .unwrap()
+                .is_none()
+        );
+        store.delete_pane("pane-3").unwrap();
+        assert_eq!(
+            store
+                .delete_workspace_if_empty("owner", "ws-1", &[])
+                .unwrap()
+                .map(|w| w.id),
+            Some("ws-1".to_string())
+        );
+        assert!(store.has_causal_event("workspace_deleted", "ws-1").unwrap());
+    }
+
+    #[test]
+    fn mirror_upserts_keep_unknown_fields_an_older_snapshot_lacks() {
+        let store = Store::open_in_memory().unwrap();
+        let mut newer = lifecycle_pane("pane-1", "ws-1");
+        newer
+            .extra
+            .insert("future_field".into(), serde_json::json!({"v": 2}));
+        assert!(
+            store
+                .upsert_mirror_pane_unless_deleted(&newer, Some("owner"))
+                .unwrap()
+        );
+        let mut ws = lifecycle_ws("ws-1");
+        ws.extra.insert("future_ws".into(), serde_json::json!(true));
+        assert!(
+            store
+                .upsert_mirror_workspace_unless_deleted(&ws, Some("owner"))
+                .unwrap()
+        );
+
+        // A late snapshot from an older owner build carries no unknown fields.
+        let mut older = lifecycle_pane("pane-1", "ws-1");
+        older.title = "renamed".into();
+        older.extra.insert("other".into(), serde_json::json!(1));
+        assert!(
+            store
+                .upsert_mirror_pane_unless_deleted(&older, Some("owner"))
+                .unwrap()
+        );
+        assert!(
+            store
+                .upsert_mirror_workspace_unless_deleted(&lifecycle_ws("ws-1"), Some("owner"))
+                .unwrap()
+        );
+
+        let pane = store.get_pane("pane-1").unwrap().unwrap();
+        assert_eq!(pane.title, "renamed");
+        assert_eq!(
+            pane.extra.get("future_field"),
+            Some(&serde_json::json!({"v": 2}))
+        );
+        assert_eq!(pane.extra.get("other"), Some(&serde_json::json!(1)));
+        let ws = store.get_workspace("ws-1").unwrap().unwrap();
+        assert_eq!(ws.extra.get("future_ws"), Some(&serde_json::json!(true)));
+    }
+
+    #[test]
+    fn mirror_upserts_respect_only_owner_tombstones() {
+        let store = Store::open_in_memory().unwrap();
+        store
+            .append_local_causal_event("intruder", "pane_deleted", "pane-1", "{}")
+            .unwrap();
+        // A tombstone from a non-owner never hides the owner's record.
+        assert!(
+            store
+                .upsert_mirror_pane_unless_deleted(&lifecycle_pane("pane-1", "ws-1"), Some("owner"))
+                .unwrap()
+        );
+        store
+            .append_local_causal_event("owner", "workspace_deleted", "ws-1", "{}")
+            .unwrap();
+        store.delete_pane("pane-1").unwrap();
+        // The owner deleted the workspace: no late pane or workspace replay revives it.
+        assert!(
+            !store
+                .upsert_mirror_pane_unless_deleted(&lifecycle_pane("pane-1", "ws-1"), Some("owner"))
+                .unwrap()
+        );
+        assert!(
+            !store
+                .upsert_mirror_workspace_unless_deleted(&lifecycle_ws("ws-1"), Some("owner"))
+                .unwrap()
+        );
+        assert!(
+            !store
+                .upsert_mirror_pane_unless_deleted(&lifecycle_pane("pane-2", "ws-1"), None)
+                .unwrap()
+        );
+        assert!(store.get_pane("pane-1").unwrap().is_none());
+        assert!(store.get_workspace("ws-1").unwrap().is_none());
     }
 }

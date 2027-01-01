@@ -29,6 +29,30 @@ pub struct WorktreeProvisionResult {
     pub branch: String,
     pub brief_path: PathBuf,
     pub created_new: bool,
+    /// Canonical top-level directory of the repository the worktree was added to.
+    #[serde(default)]
+    pub repo_root: PathBuf,
+    /// Random identity stored in that repository's git common dir (see
+    /// [`ensure_repo_identity`]); proves at deletion time that `repo_root` is still the same
+    /// repository and not an independent one that took over its path. Empty when unavailable.
+    #[serde(default)]
+    pub repo_id: String,
+    /// Random identity of this worktree instance, stored in its private git dir
+    /// (`<common-dir>/worktrees/<name>`, see [`ensure_worktree_identity`]); a worktree later
+    /// re-created at the same path — even on the same branch — has no token or another one.
+    /// Empty when unavailable.
+    #[serde(default)]
+    pub worktree_id: String,
+}
+
+/// Outcome of [`remove_worktree_and_branch`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorktreeRemoval {
+    /// The worktree (if present) and the branch were removed.
+    Removed,
+    /// Nothing destructive ran: the recorded repository or worktree no longer matches what
+    /// Self-Evolve created, so user files and branches are left untouched.
+    Skipped(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -218,7 +242,182 @@ pub fn materialize_worktree(
         branch: plan.branch.clone(),
         brief_path,
         created_new,
+        repo_id: ensure_repo_identity(&git_root).unwrap_or_default(),
+        worktree_id: ensure_worktree_identity(&plan.worktree_path).unwrap_or_default(),
+        repo_root: std::fs::canonicalize(&git_root).unwrap_or(git_root),
     })
+}
+
+const REPO_IDENTITY_FILE: &str = "tmate-self-evolve-repo-id";
+const WORKTREE_IDENTITY_FILE: &str = "tmate-self-evolve-wt-id";
+
+/// Absolute git common dir (shared by all worktrees) of the repository at `repo_root`.
+fn git_common_dir(repo_root: &Path) -> Option<PathBuf> {
+    let out = git_cmd()
+        .arg("-C")
+        .arg(repo_root)
+        .args(["rev-parse", "--git-common-dir"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let raw = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+    let abs = if raw.is_absolute() {
+        raw
+    } else {
+        repo_root.join(raw)
+    };
+    Some(std::fs::canonicalize(&abs).unwrap_or(abs))
+}
+
+fn new_repo_identity() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    (0..2u8)
+        .map(|salt| {
+            let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+            h.write_u8(salt);
+            h.write_u128(nanos);
+            h.write_u32(std::process::id());
+            format!("{:016x}", h.finish())
+        })
+        .collect()
+}
+
+/// Identity of the repository at `repo_root`: a random token kept in its git common dir
+/// (never in the working tree or git config), created on first use. A different repository
+/// later placed at the same path has no token or another one.
+pub fn ensure_repo_identity(repo_root: &Path) -> Result<String, SelfEvolveError> {
+    let common = git_common_dir(repo_root)
+        .ok_or_else(|| SelfEvolveError::NotAGitRepo(repo_root.display().to_string()))?;
+    ensure_identity_file(&common.join(REPO_IDENTITY_FILE))
+}
+
+/// Identity of the worktree instance at `worktree_path`: a random token kept in its private
+/// git dir (`git rev-parse --absolute-git-dir`; never in the working tree or git config),
+/// created on first use. Removing the worktree drops that dir, so a worktree re-created at
+/// the same path on the same branch gets a different identity.
+pub fn ensure_worktree_identity(worktree_path: &Path) -> Result<String, SelfEvolveError> {
+    let out = git_cmd()
+        .arg("-C")
+        .arg(worktree_path)
+        .args(["rev-parse", "--absolute-git-dir"])
+        .output()?;
+    if !out.status.success() {
+        return Err(SelfEvolveError::NotAGitRepo(
+            worktree_path.display().to_string(),
+        ));
+    }
+    let git_dir = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+    ensure_identity_file(&git_dir.join(WORKTREE_IDENTITY_FILE))
+}
+
+fn ensure_identity_file(file: &Path) -> Result<String, SelfEvolveError> {
+    if let Some(id) = read_identity_file(file) {
+        return Ok(id);
+    }
+    let id = new_repo_identity();
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(file)
+    {
+        Ok(mut f) => {
+            use std::io::Write;
+            f.write_all(id.as_bytes())?;
+            Ok(id)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => read_identity_file(file)
+            .ok_or_else(|| SelfEvolveError::GitFailed("empty repository identity".into())),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Existing identity of the repository at `repo_root`; never creates one.
+pub fn read_repo_identity(repo_root: &Path) -> Option<String> {
+    read_identity_file(&git_common_dir(repo_root)?.join(REPO_IDENTITY_FILE))
+}
+
+fn read_identity_file(file: &Path) -> Option<String> {
+    let id = std::fs::read_to_string(file).ok()?.trim().to_string();
+    (!id.is_empty()).then_some(id)
+}
+
+/// `path` canonicalized, or — when it no longer exists — its canonical parent joined with its
+/// file name, so a vanished worktree still compares equal to its recorded location.
+fn canonical_lossy(path: &Path) -> PathBuf {
+    if let Ok(c) = std::fs::canonicalize(path) {
+        return c;
+    }
+    match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) => std::fs::canonicalize(parent)
+            .map(|p| p.join(name))
+            .unwrap_or_else(|_| path.to_path_buf()),
+        _ => path.to_path_buf(),
+    }
+}
+
+/// Private git dir (`<common-dir>/worktrees/<name>`) registering a worktree at `path`, found
+/// through its `gitdir` back-pointer so it resolves even when the worktree directory is gone.
+fn worktree_admin_dir(common_dir: &Path, path: &Path) -> Option<PathBuf> {
+    let target = canonical_lossy(path);
+    std::fs::read_dir(common_dir.join("worktrees"))
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .find(|admin| {
+            // `worktree.useRelativePaths` stores this pointer relative to the admin dir.
+            std::fs::read_to_string(admin.join("gitdir")).is_ok_and(|raw| {
+                admin
+                    .join(raw.trim())
+                    .parent()
+                    .is_some_and(|wt| canonical_lossy(wt) == target)
+            })
+        })
+}
+
+/// Whether `dir` is a linked worktree whose `.git` file points at exactly `admin`
+/// (a relative pointer resolves against `dir`).
+fn worktree_dir_points_to(dir: &Path, admin: &Path) -> bool {
+    let Ok(raw) = std::fs::read_to_string(dir.join(".git")) else {
+        return false;
+    };
+    let Some(target) = raw.trim().strip_prefix("gitdir:") else {
+        return false;
+    };
+    let resolved = dir.join(target.trim());
+    matches!(
+        (std::fs::canonicalize(resolved), std::fs::canonicalize(admin)),
+        (Ok(a), Ok(b)) if a == b
+    )
+}
+/// Canonical top-level directory of the git repository containing `repo_root`.
+fn canonical_git_root(repo_root: &Path) -> Result<PathBuf, SelfEvolveError> {
+    let top = git_cmd()
+        .arg("-C")
+        .arg(repo_root)
+        .args(["rev-parse", "--show-toplevel"])
+        .output()?;
+    if !top.status.success() {
+        return Err(SelfEvolveError::NotAGitRepo(
+            repo_root.display().to_string(),
+        ));
+    }
+    let raw = PathBuf::from(String::from_utf8_lossy(&top.stdout).trim());
+    Ok(std::fs::canonicalize(&raw).unwrap_or(raw))
+}
+
+/// Whether `recorded_root` (a repository root recorded at launch) is still the top level of
+/// a git repository. Deletion only ever touches a verified recorded root.
+pub fn is_verified_git_root(recorded_root: &Path) -> bool {
+    let Ok(canon_recorded) = std::fs::canonicalize(recorded_root) else {
+        return false;
+    };
+    canonical_git_root(&canon_recorded).is_ok_and(|root| root == canon_recorded)
 }
 
 /// Inspect actual modified/untracked files inside a Self-Evolve worktree to determine the
@@ -345,29 +544,114 @@ fn git_cmd() -> Command {
 /// Safely remove a Self-Evolve worktree and its `self-evolve/<slug>` git branch.
 ///
 /// Enforces both [`validate_self_evolve_branch`] and [`validate_self_evolve_worktree_path`]
-/// and additionally verifies that the target path is neither the main repository root nor
-/// an ancestor of it before invoking `git worktree remove --force` and `git branch -D`.
+/// and verifies that the target path is neither the repository root nor an ancestor of it.
+/// Destructive git commands run only when `repo_root` (recorded at launch — never a
+/// re-resolved guess) is still a repository top level carrying the recorded `repo_id`, and
+/// the worktree registered at the path is the instance recorded as `worktree_id` on exactly
+/// `branch`. An existing directory is first moved aside atomically and re-verified, so a
+/// concurrent re-creation at the same path is never deleted;
+/// otherwise nothing is touched and [`WorktreeRemoval::Skipped`] is returned.
 pub fn remove_worktree_and_branch(
     repo_root: &Path,
+    repo_id: &str,
+    worktree_id: &str,
     worktrees_root: &Path,
     worktree_path: &Path,
     branch: &str,
-) -> Result<(), SelfEvolveError> {
+) -> Result<WorktreeRemoval, SelfEvolveError> {
+    remove_worktree_and_branch_with(
+        repo_root,
+        repo_id,
+        worktree_id,
+        worktrees_root,
+        worktree_path,
+        branch,
+        |_, _| {},
+    )
+}
+
+/// Points inside [`remove_worktree_and_branch_with`] where tests race concurrent git runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RemovalStep {
+    /// Identity verified; the worktree lock is not claimed yet.
+    BeforeClaim,
+    /// Lock claimed and the directory moved aside; nothing deleted yet.
+    Claimed,
+}
+
+/// The `admin/locked` file this removal created with `create_new`. While it exists,
+/// `git worktree lock`, `remove` and `prune` leave the worktree alone. Dropping it removes the
+/// file only if it still holds this removal's token, so a lock someone else wrote is kept.
+struct ClaimedWorktreeLock {
+    path: PathBuf,
+    token: String,
+}
+
+impl ClaimedWorktreeLock {
+    /// `Ok(None)` when the worktree is already locked (by the user or git).
+    fn claim(admin: &Path) -> std::io::Result<Option<Self>> {
+        use std::io::Write as _;
+        let path = admin.join("locked");
+        let token = format!("tmate-deleting {}\n", new_repo_identity());
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(mut file) => {
+                let lock = Self { path, token };
+                if let Err(e) = file.write_all(lock.token.as_bytes()) {
+                    drop(file);
+                    let _ = std::fs::remove_file(&lock.path);
+                    return Err(e);
+                }
+                Ok(Some(lock))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn still_ours(&self) -> bool {
+        std::fs::read_to_string(&self.path).is_ok_and(|content| content == self.token)
+    }
+}
+
+impl Drop for ClaimedWorktreeLock {
+    fn drop(&mut self) {
+        if self.still_ours() {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// [`remove_worktree_and_branch`] with a hook run at each [`RemovalStep`] (tests use it to
+/// race concurrent re-creation and locking).
+fn remove_worktree_and_branch_with(
+    repo_root: &Path,
+    repo_id: &str,
+    worktree_id: &str,
+    worktrees_root: &Path,
+    worktree_path: &Path,
+    branch: &str,
+    mut at_step: impl FnMut(RemovalStep, &Path),
+) -> Result<WorktreeRemoval, SelfEvolveError> {
     validate_self_evolve_branch(branch)?;
     let validated_path = validate_self_evolve_worktree_path(worktrees_root, worktree_path)?;
 
-    let top = git_cmd()
-        .arg("-C")
-        .arg(repo_root)
-        .args(["rev-parse", "--show-toplevel"])
-        .output()?;
-    if !top.status.success() {
-        return Err(SelfEvolveError::NotAGitRepo(
-            repo_root.display().to_string(),
-        ));
+    if !is_verified_git_root(repo_root) {
+        return Ok(WorktreeRemoval::Skipped(format!(
+            "recorded repository {} is no longer a git repository root",
+            repo_root.display()
+        )));
     }
-    let git_root_raw = PathBuf::from(String::from_utf8_lossy(&top.stdout).trim());
-    let canon_git_root = std::fs::canonicalize(&git_root_raw).unwrap_or(git_root_raw);
+    let canon_git_root = canonical_git_root(repo_root)?;
+    if repo_id.is_empty() || read_repo_identity(&canon_git_root).as_deref() != Some(repo_id) {
+        return Ok(WorktreeRemoval::Skipped(format!(
+            "repository at {} is not the one recorded at launch",
+            canon_git_root.display()
+        )));
+    }
     if validated_path == canon_git_root || canon_git_root.starts_with(&validated_path) {
         return Err(SelfEvolveError::InvalidWorktreePath(format!(
             "refusing to delete main repository root {}",
@@ -375,26 +659,96 @@ pub fn remove_worktree_and_branch(
         )));
     }
 
-    if validated_path.exists() {
-        let rm = git_cmd()
-            .arg("-C")
-            .arg(&canon_git_root)
-            .args(["worktree", "remove", "--force"])
-            .arg(&validated_path)
-            .output()?;
-        if !rm.status.success() {
-            return Err(SelfEvolveError::GitFailed(
-                String::from_utf8_lossy(&rm.stderr).trim().to_string(),
-            ));
-        }
+    // Only the worktree instance created at launch may be removed: one re-created at the same
+    // path (even on the same branch), an ordinary directory now sitting there, or an already
+    // pruned registration carries no matching token, and is left alone with its branch.
+    let Some(admin) = git_common_dir(&canon_git_root)
+        .and_then(|common| worktree_admin_dir(&common, &validated_path))
+    else {
+        return Ok(WorktreeRemoval::Skipped(format!(
+            "{} is no longer registered in {}",
+            validated_path.display(),
+            canon_git_root.display()
+        )));
+    };
+    let expected_head = format!("ref: refs/heads/{branch}");
+    let admin_is_ours = || {
+        !worktree_id.is_empty()
+            && read_identity_file(&admin.join(WORKTREE_IDENTITY_FILE)).as_deref()
+                == Some(worktree_id)
+            && std::fs::read_to_string(admin.join("HEAD"))
+                .is_ok_and(|head| head.trim() == expected_head)
+    };
+    let not_ours = || {
+        Ok(WorktreeRemoval::Skipped(format!(
+            "{} is not the worktree instance created at launch on {branch}",
+            validated_path.display()
+        )))
+    };
+    if !admin_is_ours() {
+        return not_ours();
     }
+    // `git worktree lock` protects a worktree from removal; honour it like git does. The lock
+    // is claimed with an atomic `create_new` on the same `admin/locked` file git uses, so from
+    // here on a concurrent `git worktree lock` is refused by git ("already locked") instead of
+    // racing the irreversible delete below.
+    let locked_error = || {
+        SelfEvolveError::GitFailed(format!(
+            "{} is locked (git worktree lock); unlock it before deleting",
+            validated_path.display()
+        ))
+    };
+    at_step(RemovalStep::BeforeClaim, &validated_path);
+    let claimed = match ClaimedWorktreeLock::claim(&admin) {
+        Ok(Some(claimed)) => claimed,
+        Ok(None) => return Err(locked_error()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return not_ours(),
+        Err(e) => return Err(e.into()),
+    };
+    if !admin_is_ours() {
+        return not_ours();
+    }
+
+    if std::fs::symlink_metadata(&validated_path).is_ok() {
+        if !worktree_dir_points_to(&validated_path, &admin) {
+            return not_ours();
+        }
+        // Move the directory aside atomically, then re-verify what was actually moved: a
+        // concurrent git run may have re-created the worktree at this path between the check
+        // above and the rename. Anything that fails the re-check is moved back untouched.
+        let quarantine =
+            validated_path.with_file_name(format!(".tmate-deleting-{}", new_repo_identity()));
+        std::fs::rename(&validated_path, &quarantine)?;
+        at_step(RemovalStep::Claimed, &validated_path);
+        let move_back = |reason: &str| match std::fs::rename(&quarantine, &validated_path) {
+            Ok(()) => format!("{} {reason}; left in place", validated_path.display()),
+            Err(e) => format!(
+                "{} {reason}; kept at {} ({e})",
+                validated_path.display(),
+                quarantine.display()
+            ),
+        };
+        // git itself checks for `locked` before writing it, so a lock that slipped in between
+        // that check and our claim shows up as a foreign token.
+        if !claimed.still_ours() {
+            return Err(SelfEvolveError::GitFailed(move_back(
+                "was locked while being removed",
+            )));
+        }
+        if !(worktree_dir_points_to(&quarantine, &admin) && admin_is_ours()) {
+            return Ok(WorktreeRemoval::Skipped(move_back(
+                "changed while being removed",
+            )));
+        }
+        std::fs::remove_dir_all(&quarantine)?;
+    }
+    drop(claimed);
 
     let _ = git_cmd()
         .arg("-C")
         .arg(&canon_git_root)
         .args(["worktree", "prune"])
         .output();
-
     let branch_ref = format!("refs/heads/{branch}");
     let has_branch = git_cmd()
         .arg("-C")
@@ -415,7 +769,7 @@ pub fn remove_worktree_and_branch(
         }
     }
 
-    Ok(())
+    Ok(WorktreeRemoval::Removed)
 }
 
 #[cfg(test)]
@@ -512,8 +866,19 @@ mod tests {
         assert_eq!(String::from_utf8_lossy(&main_branch.stdout).trim(), "main");
 
         // Remove the isolated worktree and its self-evolve/* branch cleanly.
-        remove_worktree_and_branch(&repo, &worktrees, &provisioned.worktree_path, &plan.branch)
-            .unwrap();
+        assert!(!provisioned.repo_id.is_empty());
+        assert_eq!(
+            remove_worktree_and_branch(
+                &repo,
+                &provisioned.repo_id,
+                &provisioned.worktree_id,
+                &worktrees,
+                &provisioned.worktree_path,
+                &plan.branch
+            )
+            .unwrap(),
+            WorktreeRemoval::Removed
+        );
         assert!(!provisioned.worktree_path.exists());
         let branch_exists = Command::new("git")
             .arg("-C")
@@ -531,6 +896,307 @@ mod tests {
         assert!(repo.join(".git").exists(), "main repo must remain intact");
     }
 
+    fn git_ok(dir: &Path, args: &[&str]) {
+        let ok = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok, "git {args:?} failed");
+    }
+
+    fn has_branch(repo: &Path, branch: &str) -> bool {
+        Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(["show-ref", "--verify", "--quiet"])
+            .arg(format!("refs/heads/{branch}"))
+            .status()
+            .unwrap()
+            .success()
+    }
+
+    /// A repository with one launched Self-Evolve worktree:
+    /// `(repo, worktrees_root, provisioned)`.
+    fn launched_worktree(tmp: &Path, slug: &str) -> (PathBuf, PathBuf, WorktreeProvisionResult) {
+        let repo = tmp.join("repo");
+        let worktrees = tmp.join("worktrees");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(repo.join("AGENTS.md"), "x").unwrap();
+        git_ok(&repo, &["init", "-q", "-b", "main"]);
+        git_ok(&repo, &["config", "user.email", "t@example.com"]);
+        git_ok(&repo, &["config", "user.name", "t"]);
+        git_ok(&repo, &["add", "."]);
+        git_ok(&repo, &["commit", "-qm", "init"]);
+        let plan = build_self_evolve_plan(&repo, slug, &worktrees);
+        let prov = materialize_worktree(&repo, &plan).unwrap();
+        assert!(!prov.worktree_id.is_empty());
+        (repo, worktrees, prov)
+    }
+
+    /// Review P1: git re-creates the worktree at the same path on the same branch right
+    /// before it is moved aside; the re-check after the atomic move sees the new instance,
+    /// moves it back and skips — its untracked files and the branch survive.
+    #[test]
+    fn concurrent_recreation_before_the_move_is_moved_back_untouched() {
+        let tmp = tempdir().unwrap();
+        let (repo, worktrees, prov) = launched_worktree(tmp.path(), "race");
+        let wt = prov.worktree_path.clone();
+        let wt_s = wt.to_string_lossy().into_owned();
+        let untracked = wt.join("notes.txt");
+        let out = remove_worktree_and_branch_with(
+            &repo,
+            &prov.repo_id,
+            &prov.worktree_id,
+            &worktrees,
+            &wt,
+            &prov.branch,
+            |step, _| {
+                if step == RemovalStep::BeforeClaim {
+                    git_ok(&repo, &["worktree", "remove", "--force", &wt_s]);
+                    git_ok(&repo, &["worktree", "add", "-q", &wt_s, &prov.branch]);
+                    std::fs::write(&untracked, "new instance work").unwrap();
+                }
+            },
+        )
+        .unwrap();
+        assert!(matches!(out, WorktreeRemoval::Skipped(_)), "{out:?}");
+        assert!(untracked.is_file(), "the new instance stays at its path");
+        assert!(has_branch(&repo, &prov.branch));
+        let leftovers = std::fs::read_dir(&worktrees)
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(".tmate-deleting-")
+            })
+            .count();
+        assert_eq!(leftovers, 0, "nothing is left in quarantine");
+    }
+
+    /// Review P2: with `worktree.useRelativePaths` (newer Git) both pointers are relative —
+    /// the registration's `gitdir` to its admin dir, the worktree's `.git` to the worktree —
+    /// not to the daemon's cwd; the launched worktree is still found and removed. The
+    /// pointers are written by hand so older Git (which ignores that setting) covers it too.
+    #[test]
+    fn relative_path_worktrees_are_still_removed() {
+        let tmp = tempdir().unwrap();
+        let (repo, worktrees, prov) = launched_worktree(tmp.path(), "relative");
+        let wt_name = prov.worktree_path.file_name().unwrap().to_string_lossy();
+        let admins: Vec<PathBuf> = std::fs::read_dir(repo.join(".git").join("worktrees"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .collect();
+        let [admin] = admins.as_slice() else {
+            panic!("expected one registration: {admins:?}");
+        };
+        let admin_name = admin.file_name().unwrap().to_string_lossy();
+        // tmp/repo/.git/worktrees/<admin> <-> tmp/worktrees/<wt>
+        std::fs::write(
+            admin.join("gitdir"),
+            format!("../../../../worktrees/{wt_name}/.git\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            prov.worktree_path.join(".git"),
+            format!("gitdir: ../../repo/.git/worktrees/{admin_name}\n"),
+        )
+        .unwrap();
+        assert_eq!(
+            remove_worktree_and_branch(
+                &repo,
+                &prov.repo_id,
+                &prov.worktree_id,
+                &worktrees,
+                &prov.worktree_path,
+                &prov.branch,
+            )
+            .unwrap(),
+            WorktreeRemoval::Removed
+        );
+        assert!(!prov.worktree_path.exists());
+        assert!(!has_branch(&repo, &prov.branch));
+    }
+
+    /// Review P1: a worktree locked with `git worktree lock` — before the check, or right
+    /// before this removal claims the lock — is never deleted: removal fails and the directory, its
+    /// untracked files and the branch stay in place.
+    #[test]
+    fn locked_worktree_is_refused_and_kept() {
+        for lock_during_move in [false, true] {
+            let tmp = tempdir().unwrap();
+            let (repo, worktrees, prov) = launched_worktree(tmp.path(), "locked");
+            let wt = prov.worktree_path.clone();
+            let wt_s = wt.to_string_lossy().into_owned();
+            let keep = wt.join("keep.txt");
+            std::fs::write(&keep, "untracked work").unwrap();
+            if !lock_during_move {
+                git_ok(&repo, &["worktree", "lock", &wt_s]);
+            }
+            let out = remove_worktree_and_branch_with(
+                &repo,
+                &prov.repo_id,
+                &prov.worktree_id,
+                &worktrees,
+                &wt,
+                &prov.branch,
+                |step, _| {
+                    if lock_during_move && step == RemovalStep::BeforeClaim {
+                        git_ok(&repo, &["worktree", "lock", &wt_s]);
+                    }
+                },
+            );
+            assert!(
+                matches!(out, Err(SelfEvolveError::GitFailed(_))),
+                "lock_during_move={lock_during_move}: {out:?}"
+            );
+            assert!(keep.is_file(), "untracked files survive");
+            assert!(has_branch(&repo, &prov.branch));
+            let leftovers = std::fs::read_dir(&worktrees)
+                .unwrap()
+                .flatten()
+                .filter(|e| {
+                    e.file_name()
+                        .to_string_lossy()
+                        .starts_with(".tmate-deleting-")
+                })
+                .count();
+            assert_eq!(leftovers, 0, "nothing is left in quarantine");
+        }
+    }
+
+    fn quarantine_leftovers(worktrees: &Path) -> usize {
+        std::fs::read_dir(worktrees)
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(".tmate-deleting-")
+            })
+            .count()
+    }
+
+    /// Review P1: once the removal holds the worktree lock, a concurrent `git worktree lock`
+    /// is refused by git itself, the removal completes, and no registration, lock or branch
+    /// is left behind.
+    #[test]
+    fn git_lock_after_the_claim_is_refused_and_removal_completes() {
+        let tmp = tempdir().unwrap();
+        let (repo, worktrees, prov) = launched_worktree(tmp.path(), "claimed");
+        let wt = prov.worktree_path.clone();
+        let wt_s = wt.to_string_lossy().into_owned();
+        let mut external_lock_ok = None;
+        let out = remove_worktree_and_branch_with(
+            &repo,
+            &prov.repo_id,
+            &prov.worktree_id,
+            &worktrees,
+            &wt,
+            &prov.branch,
+            |step, _| {
+                if step == RemovalStep::Claimed {
+                    external_lock_ok = Some(
+                        Command::new("git")
+                            .arg("-C")
+                            .arg(&repo)
+                            .args(["worktree", "lock", "--reason", "user", &wt_s])
+                            .output()
+                            .unwrap()
+                            .status
+                            .success(),
+                    );
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(external_lock_ok, Some(false), "git must refuse the lock");
+        assert_eq!(out, WorktreeRemoval::Removed);
+        assert!(!wt.exists());
+        assert!(!has_branch(&repo, &prov.branch));
+        let registrations = std::fs::read_dir(repo.join(".git").join("worktrees"))
+            .map(|entries| entries.count())
+            .unwrap_or(0);
+        assert_eq!(registrations, 0, "no stale registration or lock remains");
+        assert_eq!(quarantine_leftovers(&worktrees), 0);
+    }
+
+    /// git checks for `admin/locked` before writing it, so its write can land just after our
+    /// claim and overwrite it; the foreign lock is detected before deleting, the directory
+    /// and its untracked files are moved back, and the user's lock is kept.
+    #[test]
+    fn lock_overwritten_after_the_claim_aborts_and_keeps_everything() {
+        let tmp = tempdir().unwrap();
+        let (repo, worktrees, prov) = launched_worktree(tmp.path(), "overwrite");
+        let wt = prov.worktree_path.clone();
+        let keep = wt.join("keep.txt");
+        std::fs::write(&keep, "untracked work").unwrap();
+        let mut lock_file = None;
+        let out = remove_worktree_and_branch_with(
+            &repo,
+            &prov.repo_id,
+            &prov.worktree_id,
+            &worktrees,
+            &wt,
+            &prov.branch,
+            |step, _| {
+                if step == RemovalStep::Claimed {
+                    let admin = git_common_dir(&repo)
+                        .and_then(|common| {
+                            std::fs::read_dir(common.join("worktrees"))
+                                .ok()?
+                                .flatten()
+                                .next()
+                        })
+                        .unwrap()
+                        .path();
+                    let path = admin.join("locked");
+                    std::fs::write(&path, "user reason\n").unwrap();
+                    lock_file = Some(path);
+                }
+            },
+        );
+        assert!(matches!(out, Err(SelfEvolveError::GitFailed(_))), "{out:?}");
+        assert!(keep.is_file(), "untracked files survive");
+        assert!(has_branch(&repo, &prov.branch));
+        let lock_file = lock_file.expect("hook ran");
+        assert_eq!(
+            std::fs::read_to_string(&lock_file).unwrap(),
+            "user reason\n",
+            "the user's lock is kept"
+        );
+        assert_eq!(quarantine_leftovers(&worktrees), 0);
+    }
+
+    /// Review P2: the launched worktree's directory was replaced by an ordinary directory
+    /// while its registration survived; removal skips (no git failure) and keeps both the
+    /// directory and the branch.
+    #[test]
+    fn ordinary_directory_at_the_recorded_path_is_skipped_and_kept() {
+        let tmp = tempdir().unwrap();
+        let (repo, worktrees, prov) = launched_worktree(tmp.path(), "plain");
+        let wt = prov.worktree_path.clone();
+        std::fs::remove_dir_all(&wt).unwrap();
+        std::fs::create_dir_all(&wt).unwrap();
+        let file = wt.join("keep.txt");
+        std::fs::write(&file, "ordinary").unwrap();
+        let out = remove_worktree_and_branch(
+            &repo,
+            &prov.repo_id,
+            &prov.worktree_id,
+            &worktrees,
+            &wt,
+            &prov.branch,
+        )
+        .unwrap();
+        assert!(matches!(out, WorktreeRemoval::Skipped(_)), "{out:?}");
+        assert!(file.is_file());
+        assert!(has_branch(&repo, &prov.branch));
+    }
     #[test]
     fn path_guard_rejects_outside_root_and_main_repo() {
         let tmp = tempdir().unwrap();

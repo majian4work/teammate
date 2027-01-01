@@ -410,15 +410,19 @@ async fn full_ipc_workflow_workspaces_creds_bots_and_self_evolve() {
     let _ = client.stop_pane(launched.pane.id).await;
 
     // 8. Launch a real Login Shell session with local alias projected into `.tm/models`
+    // Stay alive after listing: a normal exit retires the pane and its output with it.
     let alias_shell_args: Vec<String> = if cfg!(windows) {
         vec![
             "-NoLogo".into(),
             "-NoProfile".into(),
             "-Command".into(),
-            "Write-Output SHELL_ALIAS_OK; Get-ChildItem .tm\\models".into(),
+            "Write-Output SHELL_ALIAS_OK; Get-ChildItem .tm\\models; $null = Read-Host".into(),
         ]
     } else {
-        vec!["-c".into(), "echo SHELL_ALIAS_OK && ls .tm/models".into()]
+        vec![
+            "-c".into(),
+            "echo SHELL_ALIAS_OK && ls .tm/models && cat".into(),
+        ]
     };
     let sess = client
         .create_pane(
@@ -1079,17 +1083,16 @@ async fn auto_restores_orphaned_sessions_after_reboot_but_not_user_closed() {
         .iter()
         .find(|s| s.id == live_sess.id)
         .expect("orphaned Running session must still exist");
-    let closed = sessions
-        .iter()
-        .find(|s| s.id == closed_sess_id)
-        .expect("user-closed session must still exist");
     let gone = sessions
         .iter()
         .find(|s| s.id == gone_sess_id)
         .expect("deleted-dir session must still exist");
 
-    // 1. User-closed session MUST remain Completed and NEVER auto-restore.
-    assert_eq!(closed.status, tmate_domain::PaneStatus::Completed);
+    // 1. A user-closed session was retired by the close and MUST NOT come back after reboot.
+    assert!(
+        sessions.iter().all(|s| s.id != closed_sess_id),
+        "user-closed session resurfaced"
+    );
 
     // 2. Deleted-directory session MUST transition to Completed without recreating the dir.
     assert_eq!(gone.status, tmate_domain::PaneStatus::Completed);
@@ -1357,7 +1360,6 @@ async fn p0_2_r6_normal_shell_exit_does_not_trigger_restore() {
         .await
         .unwrap();
     let pane_id = created.id.clone();
-    let orig_runner_id = created.runner_id.clone();
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     let mut saw_exited = false;
@@ -1395,9 +1397,37 @@ async fn p0_2_r6_normal_shell_exit_does_not_trigger_restore() {
         }
     }
 
-    let final_pane = engine.store.get_pane(&pane_id).unwrap().unwrap();
-    assert_eq!(final_pane.status, tmate_domain::PaneStatus::Completed);
-    assert_eq!(final_pane.runner_id, orig_runner_id);
+    // A normal (code 0) exit is final: the owner retires the record instead of restoring it,
+    // after the output pump drained the tail.
+    let retire_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while engine.store.get_pane(&pane_id).unwrap().is_some() {
+        assert!(
+            tokio::time::Instant::now() < retire_deadline,
+            "normal exit was not retired"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        engine
+            .store
+            .has_causal_event("pane_deleted", &pane_id)
+            .unwrap()
+    );
+
+    // Retiring also terminates the runner that only stayed up to serve the final output.
+    if let Some(sock) = created.runner_socket.as_deref() {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tmate_protocol::send_runner_request(sock, &tmate_protocol::RunnerRequest::GetInfo)
+            .await
+            .is_ok()
+        {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "retired pane's runner is still serving"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
 
     // Clean up the exited runner process so the test never leaks a live `tmate-runner`.
     if let Some(sock) = created.runner_socket.as_deref() {

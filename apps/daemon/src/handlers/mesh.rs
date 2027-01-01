@@ -957,6 +957,20 @@ impl TmatedEngine {
         if !self.peer_binding_is_current(peer_server_id, peer_node_id) {
             return (0, 0);
         }
+        // The snapshot came from `peer_node_id` itself: only that node's tombstones count.
+        let owner = peer_node_id
+            .map(str::to_string)
+            .or_else(|| self.mirror_owner_node_id(peer_server_id));
+        let Some(owner) = owner else {
+            // Without the owner's identity its tombstones cannot be honored: a late snapshot
+            // could resurrect deleted panes. Keep the current mirrors until it is known.
+            tracing::warn!(
+                peer_server_id,
+                "skipping pane snapshot from a peer with unknown node id"
+            );
+            return (0, 0);
+        };
+        let owner = Some(owner);
         let mut authoritative_ids = std::collections::HashSet::new();
         let mut upserted = 0usize;
         for mut pane in remote_panes {
@@ -966,7 +980,10 @@ impl TmatedEngine {
             pane.server_id = peer_server_id.to_string();
             pane.runner_socket = None;
             authoritative_ids.insert(pane.id.clone());
-            if self.persist_remote_pane_mirror(&pane).is_ok() {
+            if self
+                .persist_remote_pane_mirror_from(&pane, owner.as_deref())
+                .is_ok()
+            {
                 upserted += 1;
             }
         }
@@ -1004,6 +1021,17 @@ impl TmatedEngine {
         if !self.peer_binding_is_current(peer_server_id, peer_node_id) {
             return (0, 0);
         }
+        let owner = peer_node_id
+            .map(str::to_string)
+            .or_else(|| self.mirror_owner_node_id(peer_server_id));
+        let Some(owner) = owner else {
+            tracing::warn!(
+                peer_server_id,
+                "skipping workspace snapshot from a peer with unknown node id"
+            );
+            return (0, 0);
+        };
+        let owner = Some(owner);
         let mut authoritative_ids = std::collections::HashSet::new();
         let mut upserted = 0usize;
         for mut ws in remote_workspaces {
@@ -1012,7 +1040,10 @@ impl TmatedEngine {
             }
             ws.primary_server_id = peer_server_id.to_string();
             authoritative_ids.insert(ws.id.clone());
-            if self.persist_remote_workspace_mirror(&ws).is_ok() {
+            if self
+                .persist_remote_workspace_mirror_from(&ws, owner.as_deref())
+                .is_ok()
+            {
                 upserted += 1;
             }
         }
@@ -1883,6 +1914,30 @@ mod authz_guard_tests {
         assert!(engine.store.get_workspace("ws-b-forged").unwrap().is_none());
         assert!(engine.store.get_workspace("ws-local").unwrap().is_some());
         assert!(engine.store.get_workspace("ws-b-keep").unwrap().is_some());
+
+        // A peer whose node id is unknown cannot have its tombstones checked: its snapshot is
+        // skipped instead of pruning (or resurrecting) mirrors.
+        engine
+            .persist_remote_pane_mirror(&mk_pane("p-z", "peer-z", "ws-z", PaneStatus::Running))
+            .unwrap();
+        engine
+            .persist_remote_workspace_mirror(&mk_ws("ws-z", "peer-z"))
+            .unwrap();
+        assert_eq!(
+            engine.apply_authoritative_peer_panes(
+                "peer-z",
+                None,
+                vec![mk_pane("p-z-new", "peer-z", "ws-z", PaneStatus::Running)],
+            ),
+            (0, 0)
+        );
+        assert_eq!(
+            engine.apply_authoritative_peer_workspaces("peer-z", None, Vec::new()),
+            (0, 0)
+        );
+        assert!(engine.store.get_pane("p-z").unwrap().is_some());
+        assert!(engine.store.get_pane("p-z-new").unwrap().is_none());
+        assert!(engine.store.get_workspace("ws-z").unwrap().is_some());
     }
 
     #[tokio::test]
