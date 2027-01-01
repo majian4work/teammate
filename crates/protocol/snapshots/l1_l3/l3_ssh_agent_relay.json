@@ -1,0 +1,8 @@
+{
+  "type": "ssh_agent_relay",
+  "conn_id": "sshc-1",
+  "seq": 3,
+  "msg": [
+    11
+  ]
+}

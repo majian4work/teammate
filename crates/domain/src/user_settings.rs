@@ -79,14 +79,64 @@ pub enum EnvOverrideValue {
     Inherit,
 }
 
-/// Mesh-wide toggle & explicit source node for a dynamic credential (`GH_TOKEN`, `SSH Agent`).
-/// Contains ZERO secret material.
+/// Mesh-wide toggle & pinned preferred provider for a dynamic credential (`GH_TOKEN`,
+/// `SSH Agent`). Contains ZERO secret material.
+///
+/// The switch only means "enabled across the Mesh"; each node picks its provider
+/// deterministically (local → `preferred_node_id` → other online available nodes by node id).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DynamicCredSetting {
     pub enabled: bool,
+    // COMPAT(sunset: v0.6.0, scope: l3, reason: N-1 peers still read/write the single source node; new nodes read it as the initial preferred_node_id and mirror preferred_node_id into it)
     pub source_node_id: Option<String>,
     pub source_label: Option<String>,
+    /// Pinned preferred provider node (user-selectable; defaults to the first available node).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferred_node_id: Option<String>,
+    #[serde(flatten, default, skip_serializing_if = "serde_json::Map::is_empty")]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+impl DynamicCredSetting {
+    /// Effective preferred provider: `preferred_node_id`, falling back to the legacy
+    /// `source_node_id` written by N-1 peers.
+    pub fn effective_preferred(&self) -> Option<&str> {
+        self.preferred_node_id
+            .as_deref()
+            .or(self.source_node_id.as_deref())
+            .filter(|s| !s.is_empty())
+    }
+}
+
+/// One `~/.ssh/config` host → public-key mapping published by an SSH agent provider.
+/// Public data only: the host pattern and an OpenSSH one-line public key (`<type> <base64> [comment]`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SshHostKeyMapping {
+    pub host_pattern: String,
+    pub public_key: String,
+    #[serde(flatten, default, skip_serializing_if = "serde_json::Map::is_empty")]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// Per-node dynamic credential presence (L3 presence-style state written only by that node):
+/// whether each credential is available locally, plus the SSH host → public key mapping.
+/// Never carries key or token material.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NodeCredPresence {
+    pub available: BTreeMap<DynamicCredentialKind, bool>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub ssh_host_keys: Vec<SshHostKeyMapping>,
+    #[serde(flatten, default, skip_serializing_if = "serde_json::Map::is_empty")]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+impl NodeCredPresence {
+    pub fn is_available(&self, kind: DynamicCredentialKind) -> bool {
+        self.available.get(&kind).copied().unwrap_or(false)
+    }
 }
 
 /// Availability status of `SharedUserSettingsDoc` on the local daemon.
@@ -112,6 +162,10 @@ pub struct SharedUserSettingsDoc {
     pub server_overrides: BTreeMap<String, BTreeMap<String, LwwEntry<EnvOverrideValue>>>,
     pub server_disabled: BTreeMap<String, LwwEntry<bool>>,
     pub dynamic_creds: BTreeMap<DynamicCredentialKind, LwwEntry<DynamicCredSetting>>,
+    /// Per-node credential presence keyed by node id. Only entries stamped by the keyed node
+    /// itself are accepted on merge. Presence is not a user-authored setting.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub node_creds: BTreeMap<String, LwwEntry<NodeCredPresence>>,
     /// Local monotonic view counter (not compared across nodes during merge).
     pub revision: u64,
 }
@@ -249,6 +303,9 @@ impl SharedUserSettingsDoc {
         for e in self.dynamic_creds.values() {
             consider(&mut best, &e.stamp.hlc);
         }
+        for e in self.node_creds.values() {
+            consider(&mut best, &e.stamp.hlc);
+        }
         best.cloned()
     }
 
@@ -273,6 +330,89 @@ impl SharedUserSettingsDoc {
             .map(|e| &e.value)
     }
 
+    /// Presence published by `node_id`, if any.
+    pub fn node_presence(&self, node_id: &str) -> Option<&NodeCredPresence> {
+        self.node_creds
+            .get(node_id)
+            .filter(|e| !e.deleted)
+            .map(|e| &e.value)
+    }
+
+    /// Publish this node's own presence. Returns `true` when the value changed (only then is the
+    /// stamp applied, so republishing identical presence never churns the document).
+    pub fn set_node_presence(&mut self, presence: NodeCredPresence, stamp: LwwStamp) -> bool {
+        let node_id = stamp.node_id.clone();
+        if self
+            .node_creds
+            .get(&node_id)
+            .is_some_and(|e| !e.deleted && e.value == presence)
+        {
+            return false;
+        }
+        self.node_creds
+            .insert(node_id, LwwEntry::set(presence, stamp));
+        self.revision += 1;
+        true
+    }
+
+    /// Whether `node_id` advertises `kind` as locally available. A node that never published
+    /// presence (N-1 peer) counts as available only when it is the legacy `source_node_id`.
+    pub fn node_cred_available(&self, node_id: &str, kind: DynamicCredentialKind) -> bool {
+        match self.node_presence(node_id) {
+            Some(p) => p.is_available(kind),
+            // COMPAT(sunset: v0.6.0, scope: l3, reason: N-1 peers publish no presence; trust their legacy source_node_id)
+            None => {
+                self.dynamic_cred(kind)
+                    .and_then(|s| s.source_node_id.as_deref())
+                    == Some(node_id)
+            }
+        }
+    }
+
+    /// Remote providers for `kind` as seen by `consumer_node_id`, in deterministic order:
+    /// the preferred node first, then other available nodes by ascending node id. Excludes the
+    /// consumer itself and nodes for which `is_online` is false. Empty when the switch is off.
+    pub fn ordered_remote_providers(
+        &self,
+        kind: DynamicCredentialKind,
+        consumer_node_id: &str,
+        is_online: impl Fn(&str) -> bool,
+    ) -> Vec<String> {
+        let Some(setting) = self.dynamic_cred(kind).filter(|s| s.enabled) else {
+            return Vec::new();
+        };
+        let mut candidates: BTreeSet<String> = self
+            .node_creds
+            .keys()
+            .filter(|n| self.node_cred_available(n, kind))
+            .cloned()
+            .collect();
+        if let Some(src) = setting.source_node_id.as_deref()
+            && self.node_cred_available(src, kind)
+        {
+            candidates.insert(src.to_string());
+        }
+        candidates.remove(consumer_node_id);
+        let mut ordered: Vec<String> = Vec::new();
+        if let Some(pref) = setting.effective_preferred()
+            && candidates.remove(pref)
+        {
+            ordered.push(pref.to_string());
+        }
+        ordered.extend(candidates);
+        ordered.retain(|n| is_online(n));
+        ordered
+    }
+
+    /// Keep only the authenticated sender's own presence entry (owner-stamped). Presence is
+    /// owner-authored and only used for directly connected providers, so an entry about another
+    /// node relayed by the sender is never trusted (it could forge availability or host keys).
+    pub fn retain_sender_node_creds(&mut self, sender_node_id: Option<&str>) {
+        self.node_creds.retain(|node_id, e| {
+            Some(node_id.as_str()) == sender_node_id && e.stamp.node_id == *node_id
+        });
+    }
+
     /// Merge another peer's document into `self` per-key by `LwwStamp`.
     /// Returns `true` if any key changed.
     pub fn merge_from(&mut self, other: &Self) -> bool {
@@ -281,6 +421,13 @@ impl SharedUserSettingsDoc {
         changed |= merge_lww_map(&mut self.global_vars, &other.global_vars);
         changed |= merge_lww_map(&mut self.server_disabled, &other.server_disabled);
         changed |= merge_lww_map(&mut self.dynamic_creds, &other.dynamic_creds);
+        let owner_stamped: BTreeMap<String, LwwEntry<NodeCredPresence>> = other
+            .node_creds
+            .iter()
+            .filter(|(node_id, e)| e.stamp.node_id == **node_id)
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        changed |= merge_lww_map(&mut self.node_creds, &owner_stamped);
         for (srv_node_id, inc_map) in &other.server_overrides {
             let dst_map = self
                 .server_overrides
@@ -583,6 +730,122 @@ mod tests {
             node_id,
             node_id,
         )
+    }
+
+    fn presence(gh: bool, ssh: bool) -> NodeCredPresence {
+        NodeCredPresence {
+            available: BTreeMap::from([
+                (DynamicCredentialKind::GithubCli, gh),
+                (DynamicCredentialKind::SshAgent, ssh),
+            ]),
+            ..Default::default()
+        }
+    }
+
+    fn enable(doc: &mut SharedUserSettingsDoc, preferred: Option<&str>, source: Option<&str>) {
+        doc.dynamic_creds.insert(
+            DynamicCredentialKind::SshAgent,
+            LwwEntry::set(
+                DynamicCredSetting {
+                    enabled: true,
+                    source_node_id: source.map(str::to_string),
+                    preferred_node_id: preferred.map(str::to_string),
+                    ..Default::default()
+                },
+                stamp(1, 0, "node-a"),
+            ),
+        );
+    }
+
+    #[test]
+    fn node_presence_merge_accepts_only_owner_stamped_entries() {
+        let mut remote = SharedUserSettingsDoc::default();
+        assert!(remote.set_node_presence(presence(true, true), stamp(10, 0, "node-b")));
+        assert!(!remote.set_node_presence(presence(true, true), stamp(11, 0, "node-b")));
+        // A forged entry for node-c written by node-b must be ignored.
+        remote.node_creds.insert(
+            "node-c".into(),
+            LwwEntry::set(presence(true, true), stamp(12, 0, "node-b")),
+        );
+        let mut local = SharedUserSettingsDoc::default();
+        assert!(local.merge_from(&remote));
+        assert!(local.node_presence("node-b").is_some());
+        assert!(local.node_presence("node-c").is_none());
+        assert!(local.is_empty() || !local.has_user_authored_entries());
+        assert!(!local.has_user_authored_entries());
+        assert_eq!(local.max_hlc().map(|h| h.wall_ms), Some(10));
+    }
+
+    #[test]
+    fn sender_may_only_publish_its_own_presence() {
+        let mut doc = SharedUserSettingsDoc::default();
+        assert!(doc.set_node_presence(presence(true, true), stamp(10, 0, "node-b")));
+        // node-b forging an owner-stamped entry for node-c.
+        doc.node_creds.insert(
+            "node-c".into(),
+            LwwEntry::set(presence(true, true), stamp(99, 0, "node-c")),
+        );
+        let mut relayed = doc.clone();
+        relayed.retain_sender_node_creds(Some("node-b"));
+        assert!(relayed.node_presence("node-b").is_some());
+        assert!(relayed.node_presence("node-c").is_none());
+        assert_eq!(relayed.max_hlc().map(|h| h.wall_ms), Some(10));
+        doc.retain_sender_node_creds(None);
+        assert!(doc.node_creds.is_empty());
+    }
+
+    #[test]
+    fn ordered_remote_providers_put_preferred_first_then_node_id_order() {
+        let mut doc = SharedUserSettingsDoc::default();
+        let kind = DynamicCredentialKind::SshAgent;
+        assert!(
+            doc.ordered_remote_providers(kind, "node-a", |_| true)
+                .is_empty()
+        );
+        for n in ["node-a", "node-b", "node-c", "node-d"] {
+            doc.set_node_presence(presence(true, n != "node-d"), stamp(5, 0, n));
+        }
+        enable(&mut doc, Some("node-c"), None);
+        assert_eq!(
+            doc.ordered_remote_providers(kind, "node-a", |_| true),
+            vec!["node-c".to_string(), "node-b".to_string()]
+        );
+        assert_eq!(
+            doc.ordered_remote_providers(kind, "node-a", |n| n != "node-c"),
+            vec!["node-b".to_string()]
+        );
+        // Preferred falls back to the legacy source written by N-1 peers.
+        enable(&mut doc, None, Some("node-b"));
+        assert_eq!(
+            doc.ordered_remote_providers(kind, "node-c", |_| true),
+            vec!["node-b".to_string(), "node-a".to_string()]
+        );
+    }
+
+    #[test]
+    fn legacy_source_without_presence_counts_as_available() {
+        let mut doc = SharedUserSettingsDoc::default();
+        let kind = DynamicCredentialKind::SshAgent;
+        enable(&mut doc, None, Some("node-old"));
+        assert!(doc.node_cred_available("node-old", kind));
+        assert!(!doc.node_cred_available("node-x", kind));
+        assert_eq!(
+            doc.ordered_remote_providers(kind, "node-a", |_| true),
+            vec!["node-old".to_string()]
+        );
+        doc.set_node_presence(presence(true, false), stamp(9, 0, "node-old"));
+        assert!(!doc.node_cred_available("node-old", kind));
+    }
+
+    #[test]
+    fn dynamic_cred_setting_preserves_unknown_fields_and_reads_minimal_json() {
+        let s: DynamicCredSetting =
+            serde_json::from_str(r#"{"enabled":true,"source_node_id":"n1","future":1}"#).unwrap();
+        assert_eq!(s.effective_preferred(), Some("n1"));
+        assert!(s.preferred_node_id.is_none());
+        let out = serde_json::to_value(&s).unwrap();
+        assert_eq!(out["future"], 1);
+        assert!(out.get("preferred_node_id").is_none());
     }
 
     #[test]

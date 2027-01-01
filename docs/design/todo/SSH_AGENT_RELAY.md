@@ -1,6 +1,6 @@
 # Design draft: SSH Agent forwarding (implements the "Local SSH Agent" switch)
 
-**Status:** approved by `@majian4work` on 2026-12-31 (see DECISIONS.md); implementation not started. **Design change:** adds a new L3 capability and a new frame (a new long-lived wire concept). On approval, record it in DECISIONS.md.
+**Status:** approved by `@majian4work` on 2026-12-31 (see DECISIONS.md); Phase 1 (backend + L3) implemented; Phase 2 (Desktop UI, Windows consumer) pending. **Design change:** adds a new L3 capability and a new frame (a new long-lived wire concept). On approval, record it in DECISIONS.md.
 **Existing design:** AGENTS.md §1 "Environment & Dynamic Credentials": on/off switch only; never read, display or store key material. The gh source-node model already exists (`SharedUserSettingsDoc.dynamic_creds[kind].source_node_id`, `MeshFrame::SyncDynamicVars`).
 
 ## Goal
@@ -22,7 +22,7 @@ In a Teammate pane on a remote machine B, `git push` / `ssh` / `git clone git@..
 
 ## Multi-provider merge (SSH Agent)
 - B's relay acts as an aggregating agent: on `REQUEST_IDENTITIES`, it queries the local agent (if present) and all online providers concurrently, waiting at most 1.5 s per provider. It deduplicates by public-key blob, lists keys in the order **local → preferred source → others**, and records a `key blob → provider` route for this conn_id.
-- `SIGN_REQUEST` is routed by public key to the provider that owns it. If the key is on more than one provider, the same order applies. If the provider has gone offline, return FAILURE.
+- `SIGN_REQUEST` is routed by public key to the provider that owns it. If the key is on more than one provider, the same order applies. Before forwarding on a cached route, B re-checks that the provider is still usable (online, advertising `ssh_agent_relay`, publishing presence); otherwise it returns FAILURE immediately without contacting it.
 - `session-bind@openssh.com`: forward it to every provider that has participated in this conn_id. Return SUCCESS if any of them succeeds.
 - When the local agent exists, B's panes still point to Teammate's aggregating socket (so remote keys can be merged in). Local requests are forwarded directly to the local agent.
 - The per-host key mapping (below) is merged from every provider's `~/.ssh/config` mapping. Conflicts are resolved in the same order.
@@ -33,7 +33,7 @@ pane on B: ssh/git ──unix socket──> tmated(B) relay ──L3 mTLS frame�
                                     (one conn_id per local connection)          (one agent connection per conn_id)
 ```
 - The agent protocol is request/response: 4-byte length + message. B reads one complete message and sends `SshAgentRelay { conn_id, seq, msg: bytes }`; A replies `SshAgentRelayResult { conn_id, seq, msg }`. No streaming channel is needed.
-- A keeps one real agent connection per `conn_id`, so per-connection state such as `session-bind@openssh.com` stays correct. B sends `SshAgentClose { conn_id }` when the local connection closes; A also closes after 60 s idle.
+- A keeps one real agent connection per `conn_id`, so per-connection state such as `session-bind@openssh.com` stays correct. B sends `SshAgentClose { conn_id }` when the local connection closes; A also closes after 60 s idle. A closed connection (Close frame, switch off, idle) is marked cancelled: requests still queued on it fail and never reach the agent. Stopping B's socket also ends its accepted local connections.
 - **Capability negotiation:** L3 capability `ssh_agent_relay`. Peers that do not advertise it do not get B-side injection. All fields use `#[serde(default)]`. L0 is not touched.
 
 ## Security
@@ -41,6 +41,7 @@ pane on B: ssh/git ──unix socket──> tmated(B) relay ──L3 mTLS frame�
    - **Allowed:** `REQUEST_IDENTITIES(11)`, `SIGN_REQUEST(13)`, `EXTENSION(27)` (only `session-bind@openssh.com` / `query`).
    - **Rejected (returns FAILURE):** add/remove identities, lock/unlock, smartcard, and all other types. A remote machine can therefore only "list public keys and request signatures"; it can never add, delete or lock keys.
 2. A provider serves only paired, mTLS-authenticated peers, and only while the switch is on and it is itself available. Relay frames are rejected when the switch is off.
+   Outbound, every relay frame and every credential sync (settings, `SyncDynamicVars`, the `SyncRemoteDotenv` fallback) is pinned to the NodeId the sender chose: the mTLS handshake must prove that identity before the frame is written, even if the address now maps to another paired node; a peer without a known NodeId gets nothing.
 3. **B-side socket:** `<data_dir>/ssh-agent/agent.sock`, directory 0700 and socket 0600, so only processes of the same user can connect. This is the same trust boundary as `ssh -A`, and the UI states it.
 4. **Audit:** A writes an aggregated audit entry for each sign request ("bmg-dev requested 1 signature"). Key material, public-key blobs and data being signed are never logged.
 5. **Zero cost when off:** no listening socket and no background task.
@@ -55,6 +56,7 @@ pane on B: ssh/git ──unix socket──> tmated(B) relay ──L3 mTLS frame�
 - **Sync:** the result is a `host_pattern → public key (OpenSSH one-line format)` list. It is public data and is carried with the relay capability as Mesh shared state, written only by the source node. A recomputes it when the switch is turned on, when the config mtime changes (checked lazily on each relay connection), and when the settings page is opened.
 - **Consumer side, B (pane-scoped only):** B materializes the following under `<data_dir>/agent-hooks/<pane_id>/ssh/`:
   - `ssh_config`: Teammate's mapped entries come first (`Host <pattern>` / `IdentityFile <synced .pub>` / `IdentitiesOnly yes`). The last line is `Include ~/.ssh/config`, so B's own config still applies, but Teammate's mapping wins (ssh takes the first value it finds).
+  - Only **usable** providers contribute mappings: online, publishing presence, and advertising `ssh_agent_relay`, in routing order. B re-materializes the pane files when a provider goes online or offline, so `IdentitiesOnly yes` never pins a host to an unreachable node's key. B injects the socket only while at least one usable remote provider exists; a presence entry is accepted only from its own node over that node's authenticated link.
   - `bin/ssh`, `bin/scp`, `bin/sftp`: thin wrappers that call the system binary with `-F <pane ssh_config>`. When the user passes their own `-F`, the wrapper passes it through untouched. The directory is prepended to the pane's `PATH`, so git and rsync are covered automatically.
 - **Unmapped hosts:** ssh behaves as before and tries the agent's keys in order.
 - **Effect:** the user maintains `~/.ssh/config` only on A. The manually synced `IdentityFile` entries on remote machines can be removed. Nothing outside Teammate panes is affected, and `~/.ssh/config` is never written on either side (§1 read-only rule).

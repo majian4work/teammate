@@ -17,6 +17,7 @@ use handlers::panes::PaneUpdate;
 pub mod logging;
 mod platform;
 mod release;
+pub(crate) mod ssh_relay;
 pub(crate) use artifacts::*;
 pub(crate) use release::*;
 pub use release::{UpgradeResultRecord, check_storage_schema_downgrade};
@@ -47,7 +48,6 @@ pub(crate) use tmate_automation::{
 };
 pub(crate) use tmate_credentials::{
     CredentialForwardingProxy, CredentialProxyStore, detect_default_dynamic_credentials,
-    read_ephemeral_gh_token,
 };
 pub(crate) use tmate_devcontainer::inspect_workspace_devcontainer;
 pub(crate) use tmate_domain::{
@@ -500,6 +500,7 @@ pub struct TmatedEngine {
     file_watcher: std::sync::OnceLock<Arc<file_watcher::WorkspaceFileWatcher>>,
     self_weak: std::sync::OnceLock<std::sync::Weak<Self>>,
     pub(crate) team_reports: team_reports::TeamReportRuntime,
+    pub(crate) ssh_relay: ssh_relay::SshRelayRuntime,
     shutdown_tx: watch::Sender<bool>,
 }
 
@@ -627,6 +628,7 @@ impl TmatedEngine {
             file_watcher: std::sync::OnceLock::new(),
             self_weak: std::sync::OnceLock::new(),
             team_reports: team_reports::TeamReportRuntime::default(),
+            ssh_relay: ssh_relay::SshRelayRuntime::default(),
             shutdown_tx,
         });
         let _ = engine.self_weak.set(Arc::downgrade(&engine));
@@ -2469,6 +2471,25 @@ impl TmatedEngine {
         forward_reply_to_response(self.mesh.send_frame(peer_addr, &frame).await)
     }
 
+    /// [`Self::forward_request_to_peer`] for requests meant for one node (e.g. carrying
+    /// credentials): sent only over a connection whose mTLS handshake proved `node_id`.
+    async fn forward_request_to_node(
+        &self,
+        peer_addr: &str,
+        node_id: &str,
+        request: ClientRequest,
+    ) -> ClientResponse {
+        let frame = MeshFrame::ForwardRequest {
+            origin_node_id: self.node_id.clone(),
+            request: Box::new(request),
+        };
+        forward_reply_to_response(
+            self.mesh
+                .send_frame_to_node(peer_addr, Some(node_id), &frame)
+                .await,
+        )
+    }
+
     /// Handle an L0 Bootstrap / Upgrade Plane request.
     /// MUST always answer regardless of the caller's L1/L2 `PROTOCOL_VERSION`.
     pub async fn handle_l0_request(&self, env: L0Envelope) -> L0Response {
@@ -3062,6 +3083,8 @@ impl TmatedEngine {
                 }
                 ClientRequest::ListCredentials => match self.credential_catalog_view() {
                     Ok(view) => {
+                        // Settings opened: re-read `~/.ssh/config` / agent keys lazily.
+                        self.invalidate_ssh_host_keys_cache();
                         self.refresh_dynamic_gh_token_and_sync(false).await;
                         ClientResponse::Credentials(view)
                     }
@@ -3946,6 +3969,7 @@ pub async fn run_daemon(engine: Arc<TmatedEngine>) -> Result<(), ServerError> {
             tokio::select! {
                 _ = tokio::time::sleep(std::time::Duration::from_secs(3)) => {
                     gh_engine.refresh_dynamic_gh_token_and_sync(false).await;
+                    gh_engine.reconcile_ssh_relay().await;
                 }
                 _ = gh_shutdown.changed() => {
                     if *gh_shutdown.borrow() {

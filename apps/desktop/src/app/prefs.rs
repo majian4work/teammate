@@ -317,8 +317,10 @@ impl TmateApp {
                 kind,
                 tmate_domain::DynamicCredSetting {
                     enabled: true,
-                    source_node_id: Some(local_node_id),
+                    source_node_id: Some(local_node_id.clone()),
                     source_label: Some(local_label),
+                    preferred_node_id: Some(local_node_id),
+                    ..Default::default()
                 },
             )]),
             ..Default::default()

@@ -345,6 +345,15 @@ async fn two_node_mesh_dynamic_gh_token_forwarding_rotation_and_unset() {
     .await
     .unwrap();
 
+    // `local-win` has a gh login, `bmg-dev` does not — independent of the host running the test.
+    engine_a.set_local_cred_availability_override(
+        tmate_domain::DynamicCredentialKind::GithubCli,
+        Some(true),
+    );
+    engine_b.set_local_cred_availability_override(
+        tmate_domain::DynamicCredentialKind::GithubCli,
+        Some(false),
+    );
     let task_a = tokio::spawn(run_daemon(engine_a.clone()));
     let task_b = tokio::spawn(run_daemon(engine_b.clone()));
     tokio::time::sleep(Duration::from_millis(150)).await;

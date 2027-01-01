@@ -288,6 +288,10 @@ pub struct CredentialProxyStore {
     pub dotenv_generation: u64,
     /// Per-daemon ephemeral bearer token guarding `GET /_tmate/env.sh` on loopback.
     pub dotenv_token: String,
+    /// Aggregating SSH agent socket exported to Login Shells while the relay consumer is active.
+    pub ssh_agent_sock: Option<String>,
+    /// Last relay socket ever exported, so deactivation can restore shells that still point at it.
+    pub ssh_agent_managed_sock: Option<String>,
 }
 
 impl Default for CredentialProxyStore {
@@ -299,6 +303,8 @@ impl Default for CredentialProxyStore {
             dotenv_known_keys: BTreeSet::new(),
             dotenv_generation: 0,
             dotenv_token: tmate_domain::new_id("tmenv"),
+            ssh_agent_sock: None,
+            ssh_agent_managed_sock: None,
         }
     }
 }
@@ -328,6 +334,33 @@ impl CredentialProxyStore {
         }
         self.dynamic_vars = vars;
         self.dotenv_generation = generation;
+    }
+
+    /// Activate (`Some(sock)`) or deactivate (`None`) the SSH agent relay for Login Shells.
+    pub fn set_ssh_agent_relay(&mut self, sock: Option<String>) {
+        if let Some(s) = &sock {
+            self.ssh_agent_managed_sock = Some(s.clone());
+        }
+        self.ssh_agent_sock = sock;
+    }
+
+    /// POSIX lines for the SSH agent relay. Active: point `SSH_AUTH_SOCK` at the relay socket and
+    /// idempotently prepend the pane's `$TMATE_SSH_BIN_DIR` wrappers. Inactive: restore the
+    /// original `SSH_AUTH_SOCK` (only if it still points at the relay) and drop the wrappers.
+    fn render_ssh_agent_relay_lines(&self) -> String {
+        if let Some(sock) = &self.ssh_agent_sock {
+            return format!(
+                "export SSH_AUTH_SOCK={}\nif [ -n \"${{TMATE_SSH_BIN_DIR:-}}\" ]; then case \":$PATH:\" in *\":$TMATE_SSH_BIN_DIR:\"*) ;; *) export PATH=\"$TMATE_SSH_BIN_DIR:$PATH\" ;; esac; fi\n",
+                tmate_domain::shell_single_quote(sock)
+            );
+        }
+        let Some(sock) = &self.ssh_agent_managed_sock else {
+            return String::new();
+        };
+        format!(
+            "if [ \"${{SSH_AUTH_SOCK:-}}\" = {} ]; then if [ -n \"${{TMATE_ORIG_SSH_AUTH_SOCK:-}}\" ]; then export SSH_AUTH_SOCK=\"$TMATE_ORIG_SSH_AUTH_SOCK\"; else unset SSH_AUTH_SOCK; fi; fi\nif [ -n \"${{TMATE_SSH_BIN_DIR:-}}\" ]; then case \":$PATH:\" in *\":$TMATE_SSH_BIN_DIR:\"*) PATH=\":$PATH:\"; PATH=\"${{PATH//:$TMATE_SSH_BIN_DIR:/:}}\"; PATH=\"${{PATH#:}}\"; export PATH=\"${{PATH%:}}\" ;; esac; fi\n",
+            tmate_domain::shell_single_quote(sock)
+        )
     }
 
     /// Effective variables injected into Login Shells: `.env` vars (when enabled) plus ephemeral
@@ -363,6 +396,7 @@ impl CredentialProxyStore {
                 out.push('\n');
             }
         }
+        out.push_str(&self.render_ssh_agent_relay_lines());
         out
     }
 
@@ -679,6 +713,92 @@ mod tests {
         let s3 = store.render_dotenv_shell_script();
         assert!(s3.contains("unset GH_TOKEN"));
         assert!(!s3.contains("export GH_TOKEN"));
+    }
+
+    /// Run the rendered script in each available hook shell and print the resulting variables.
+    fn eval_in_shells(script: &str, env: &[(&str, &str)]) -> Vec<(String, String)> {
+        #[cfg(not(unix))]
+        {
+            let _ = (script, env);
+            Vec::new()
+        }
+        #[cfg(unix)]
+        {
+            let mut out = Vec::new();
+            for shell in ["bash", "zsh"] {
+                let mut cmd = std::process::Command::new(shell);
+                cmd.arg("-c")
+                    .arg(format!(
+                        "{script}\nprintf '%s|%s' \"${{SSH_AUTH_SOCK-<unset>}}\" \"$PATH\""
+                    ))
+                    .env_clear();
+                for (k, v) in env {
+                    cmd.env(k, v);
+                }
+                if let Ok(o) = cmd.output() {
+                    out.push((
+                        shell.to_string(),
+                        String::from_utf8_lossy(&o.stdout).into_owned(),
+                    ));
+                }
+            }
+            out
+        }
+    }
+
+    #[test]
+    fn ssh_agent_relay_lines_point_shells_at_relay_and_restore_original_agent() {
+        let mut store = CredentialProxyStore::default();
+        assert!(!store.render_dotenv_shell_script().contains("SSH_AUTH_SOCK"));
+
+        store.set_ssh_agent_relay(Some("/d/ssh-agent/agent.sock".into()));
+        let on = store.render_dotenv_shell_script();
+        assert!(on.contains("export SSH_AUTH_SOCK='/d/ssh-agent/agent.sock'"));
+        let env_on = [
+            ("PATH", "/usr/bin:/bin"),
+            ("SSH_AUTH_SOCK", "/orig.sock"),
+            ("TMATE_ORIG_SSH_AUTH_SOCK", "/orig.sock"),
+            ("TMATE_SSH_BIN_DIR", "/d/pane/ssh/bin"),
+        ];
+        for (shell, res) in eval_in_shells(&on, &env_on) {
+            assert_eq!(
+                res, "/d/ssh-agent/agent.sock|/d/pane/ssh/bin:/usr/bin:/bin",
+                "{shell}"
+            );
+        }
+        // Re-applying is idempotent.
+        for (shell, res) in eval_in_shells(&format!("{on}\n{on}"), &env_on) {
+            assert_eq!(
+                res, "/d/ssh-agent/agent.sock|/d/pane/ssh/bin:/usr/bin:/bin",
+                "{shell}"
+            );
+        }
+
+        store.set_ssh_agent_relay(None);
+        let off = store.render_dotenv_shell_script();
+        assert!(!off.contains("export SSH_AUTH_SOCK='"));
+        let env_relayed = [
+            ("PATH", "/d/pane/ssh/bin:/usr/bin:/bin"),
+            ("SSH_AUTH_SOCK", "/d/ssh-agent/agent.sock"),
+            ("TMATE_ORIG_SSH_AUTH_SOCK", "/orig.sock"),
+            ("TMATE_SSH_BIN_DIR", "/d/pane/ssh/bin"),
+        ];
+        for (shell, res) in eval_in_shells(&off, &env_relayed) {
+            assert_eq!(res, "/orig.sock|/usr/bin:/bin", "{shell}");
+        }
+        // No original agent: unset rather than leave a dead socket behind.
+        for (shell, res) in eval_in_shells(&off, &env_relayed[..2]) {
+            assert_eq!(res, "<unset>|/d/pane/ssh/bin:/usr/bin:/bin", "{shell}");
+        }
+        // A socket the user switched to on purpose is left alone.
+        let env_user = [
+            ("PATH", "/usr/bin"),
+            ("SSH_AUTH_SOCK", "/user-chosen.sock"),
+            ("TMATE_ORIG_SSH_AUTH_SOCK", "/orig.sock"),
+        ];
+        for (shell, res) in eval_in_shells(&off, &env_user) {
+            assert_eq!(res, "/user-chosen.sock|/usr/bin", "{shell}");
+        }
     }
 
     #[tokio::test]

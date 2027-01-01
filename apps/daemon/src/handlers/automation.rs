@@ -225,35 +225,25 @@ impl TmatedEngine {
         if let Err(e) = self.store.upsert_dynamic_credential(cred) {
             return err_resp("storage", e);
         }
-        // Mirror toggle into the Mesh-wide `SharedUserSettingsDoc`, recording this node as the
-        // default `source_node_id` when enabling so only one explicit source pushes tokens.
+        // Mirror the toggle into the Mesh-wide `SharedUserSettingsDoc`. The switch only means
+        // "enabled across the Mesh"; it no longer makes the toggling node the source. A preferred
+        // provider is only defaulted here when none exists and this node can provide it.
         {
             let editor_label = self.local_editor_label();
+            let local_available = self.local_cred_available(kind);
             let mut guard = self.user_settings.write().expect("user_settings lock");
-            let existing_source = guard
-                .doc
-                .dynamic_cred(kind)
-                .and_then(|s| s.source_node_id.clone());
-            let existing_label = guard
-                .doc
-                .dynamic_cred(kind)
-                .and_then(|s| s.source_label.clone());
-            let (source_node_id, source_label) = if enabled {
-                (Some(self.node_id.clone()), Some(editor_label.clone()))
-            } else {
-                (existing_source, existing_label)
-            };
+            let mut next = guard.doc.dynamic_cred(kind).cloned().unwrap_or_default();
+            next.enabled = enabled;
+            if enabled && next.effective_preferred().is_none() && local_available {
+                next.preferred_node_id = Some(self.node_id.clone());
+                // COMPAT(sunset: v0.6.0, scope: l3, reason: N-1 peers read source_node_id only)
+                next.source_node_id = Some(self.node_id.clone());
+                next.source_label = Some(editor_label.clone());
+            }
             let stamp = guard.next_stamp(&self.node_id, &editor_label);
             guard.doc.apply_patch(
                 tmate_domain::SharedUserSettingsPatch {
-                    dynamic_creds: BTreeMap::from([(
-                        kind,
-                        tmate_domain::DynamicCredSetting {
-                            enabled,
-                            source_node_id,
-                            source_label,
-                        },
-                    )]),
+                    dynamic_creds: BTreeMap::from([(kind, next)]),
                     ..Default::default()
                 },
                 stamp,
@@ -275,8 +265,11 @@ impl TmatedEngine {
             format!("Toggled {} -> {}", cred.display_name, enabled),
             serde_json::json!({ "enabled": enabled }),
         );
+        self.on_dynamic_cred_state_changed();
         if kind == tmate_domain::DynamicCredentialKind::GithubCli {
             self.refresh_dynamic_gh_token_and_sync(true).await;
+        } else {
+            self.sync_peer_envs(true).await;
         }
         match self.credential_catalog_view() {
             Ok(view) => ClientResponse::Credentials(view),

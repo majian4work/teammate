@@ -900,6 +900,7 @@ impl TmatedEngine {
             env_vars.extend(guard.effective_vars());
             (guard.dotenv_generation, guard.dotenv_token.clone())
         };
+        self.ssh_relay_launch_env(pane_id, &mut env_vars);
         // Attach Teammate's pane-scoped Login Shell integration (per-launch agent wrappers for
         // copilot/claude/codex/gemini + zero-fork live `.env` refresh when the proxy is active).
         if runtime == tmate_domain::RuntimeKind::LoginShell

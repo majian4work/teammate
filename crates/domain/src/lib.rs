@@ -150,9 +150,16 @@ pub struct GpuInfo {
 /// L3 Mesh data-plane capability indicating that a daemon handles `ClientRequest::RenameWorkspace`.
 pub const MESH_CAP_WORKSPACE_RENAME: &str = "workspace_rename";
 
+/// L3 Mesh data-plane capability indicating that a daemon speaks the SSH agent relay frames
+/// (`SshAgentRelay` / `SshAgentRelayResult` / `SshAgentClose`).
+pub const MESH_CAP_SSH_AGENT_RELAY: &str = "ssh_agent_relay";
+
 /// Default L3 Mesh data-plane capabilities advertised by this build in `ServerCapabilities`.
 pub fn default_mesh_capabilities() -> Vec<String> {
-    vec![MESH_CAP_WORKSPACE_RENAME.to_string()]
+    vec![
+        MESH_CAP_WORKSPACE_RENAME.to_string(),
+        MESH_CAP_SSH_AGENT_RELAY.to_string(),
+    ]
 }
 
 /// Live-probed host capabilities. Teammate never silently installs third-party CLIs.

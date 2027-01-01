@@ -1,0 +1,4 @@
+{
+  "type": "ssh_agent_close",
+  "conn_id": "sshc-1"
+}

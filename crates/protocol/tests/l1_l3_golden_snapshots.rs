@@ -454,3 +454,38 @@ fn l1_and_l3_team_report_minimal_defaults_and_n_minus_1_compat() {
     let minimal: TeamReportDelivery = serde_json::from_str(r#"{"message_id":"tmsg-1"}"#).unwrap();
     assert!(minimal.is_pending());
 }
+
+#[test]
+fn l3_ssh_agent_relay_golden_snapshots_match() {
+    assert_golden(
+        "l3_ssh_agent_relay",
+        &MeshFrame::SshAgentRelay {
+            conn_id: "sshc-1".into(),
+            seq: 3,
+            msg: vec![11],
+        },
+    );
+    assert_golden(
+        "l3_ssh_agent_relay_result",
+        &MeshFrame::SshAgentRelayResult {
+            conn_id: "sshc-1".into(),
+            seq: 3,
+            msg: vec![5],
+        },
+    );
+    assert_golden(
+        "l3_ssh_agent_close",
+        &MeshFrame::SshAgentClose {
+            conn_id: "sshc-1".into(),
+        },
+    );
+    for ty in [
+        "ssh_agent_relay",
+        "ssh_agent_relay_result",
+        "ssh_agent_close",
+    ] {
+        let frame: MeshFrame = serde_json::from_str(&format!(r#"{{"type":"{ty}"}}"#))
+            .unwrap_or_else(|e| panic!("minimal {ty} must deserialize: {e}"));
+        assert!(format!("{frame:?}").contains("conn_id: \"\""));
+    }
+}

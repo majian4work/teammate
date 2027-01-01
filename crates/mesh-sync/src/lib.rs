@@ -688,8 +688,9 @@ impl MeshSyncEngine {
     }
 
     /// [`Self::send_frame`] pinned to the caller's `expected_node_id` (falling back to the peer
-    /// known at `peer_addr` when `None`): the mTLS handshake fails unless the peer presents that
-    /// node's certificate, so a reply can only come from the node the caller resolved.
+    /// known at `peer_addr` when `None`): the mTLS handshake must prove `expected_node_id` before
+    /// the frame is written, whatever peer `peer_addr` now maps to. Passing `Some("")` sends
+    /// nothing.
     pub async fn send_frame_to_node(
         &self,
         peer_addr: &str,
@@ -697,9 +698,31 @@ impl MeshSyncEngine {
         frame: &MeshFrame,
     ) -> Result<MeshFrame, MeshSyncError> {
         let pin = match expected_node_id {
+            Some("") => {
+                return Err(MeshSyncError::Rejected(format!(
+                    "refusing to send to {peer_addr}: recipient node id unknown"
+                )));
+            }
             Some(nid) => Some(nid.to_string()),
             None => self.known_peer_node_id(peer_addr),
         };
+        let (reply, verified) = self.send_frame_with_pin(peer_addr, pin, frame).await?;
+        if let Some(expected) = expected_node_id
+            && verified != expected
+        {
+            return Err(MeshSyncError::Rejected(format!(
+                "peer {peer_addr} authenticated as '{verified}', expected '{expected}'"
+            )));
+        }
+        Ok(reply)
+    }
+
+    async fn send_frame_with_pin(
+        &self,
+        peer_addr: &str,
+        pin: Option<String>,
+        frame: &MeshFrame,
+    ) -> Result<(MeshFrame, String), MeshSyncError> {
         if !frame.is_l0_control_frame() {
             let already_compatible = pin
                 .as_deref()
@@ -710,7 +733,7 @@ impl MeshSyncEngine {
                 )));
             }
         }
-        let (reply, _) = self
+        let (reply, verified) = self
             .transport
             .send_and_recv_pinned(peer_addr, pin.as_deref(), frame)
             .await?;
@@ -721,13 +744,12 @@ impl MeshSyncEngine {
                 .await
                 .unwrap_or(false)
         {
-            let (retry_reply, _) = self
+            return Ok(self
                 .transport
                 .send_and_recv_pinned(peer_addr, pin.as_deref(), frame)
-                .await?;
-            return Ok(retry_reply);
+                .await?);
         }
-        Ok(reply)
+        Ok((reply, verified))
     }
 
     /// Two-phase variant of [`send_frame`] separating delivery (`ensure_peer_hello` + mTLS
@@ -2125,6 +2147,9 @@ impl MeshSyncEngine {
             | MeshFrame::DispatchUpdated { .. }
             | MeshFrame::SyncUserSettings { .. }
             | MeshFrame::SyncDynamicVars { .. }
+            | MeshFrame::SshAgentRelay { .. }
+            | MeshFrame::SshAgentRelayResult { .. }
+            | MeshFrame::SshAgentClose { .. }
             | MeshFrame::ControlUpgrade { .. }
             | MeshFrame::ControlUpgradeAck { .. }
             | MeshFrame::ControlRestart { .. }

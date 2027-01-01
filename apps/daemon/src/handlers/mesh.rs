@@ -220,7 +220,8 @@ impl TmatedEngine {
                 ) {
                     return Self::deny_to_mesh_frame(reason);
                 }
-                let merged = self.handle_incoming_sync_user_settings(*doc);
+                let merged =
+                    self.handle_incoming_sync_user_settings(authenticated_peer_node_id, *doc);
                 MeshFrame::SyncUserSettings {
                     doc: Box::new(merged),
                 }
@@ -255,6 +256,60 @@ impl TmatedEngine {
                         timestamp: Utc::now(),
                     },
                     Err(reason) => MeshFrame::Reject { reason },
+                }
+            }
+            MeshFrame::SshAgentRelay { conn_id, seq, msg } => {
+                // SECURITY INVARIANT: CredentialRelay never crosses a user boundary, and the
+                // agent is only ever served to an mTLS-authenticated, paired peer.
+                if let Decision::Deny(reason) = authorize(
+                    &peer,
+                    Action::CredentialRelay {
+                        claimed_origin_node_id: None,
+                    },
+                    &ResourceRef::local_node(),
+                ) {
+                    return Self::deny_to_mesh_frame(reason);
+                }
+                let Some(peer_node) =
+                    authenticated_peer_node_id.filter(|id| self.mesh.is_paired_peer_node(id))
+                else {
+                    return MeshFrame::Reject {
+                        reason: "ssh agent relay requires an authenticated paired peer".into(),
+                    };
+                };
+                self.handle_ssh_agent_relay_frame(peer_node, conn_id, seq, msg)
+                    .await
+            }
+            MeshFrame::SshAgentClose { conn_id } => {
+                if let Decision::Deny(reason) = authorize(
+                    &peer,
+                    Action::CredentialRelay {
+                        claimed_origin_node_id: None,
+                    },
+                    &ResourceRef::local_node(),
+                ) {
+                    return Self::deny_to_mesh_frame(reason);
+                }
+                if let Some(peer_node) = authenticated_peer_node_id {
+                    self.handle_ssh_agent_close_frame(peer_node, &conn_id);
+                }
+                MeshFrame::Heartbeat {
+                    node_id: self.node_id.clone(),
+                    timestamp: Utc::now(),
+                }
+            }
+            MeshFrame::SshAgentRelayResult { .. } => {
+                if let Decision::Deny(reason) = authorize(
+                    &peer,
+                    Action::CredentialRelay {
+                        claimed_origin_node_id: None,
+                    },
+                    &ResourceRef::local_node(),
+                ) {
+                    return Self::deny_to_mesh_frame(reason);
+                }
+                MeshFrame::Reject {
+                    reason: "unexpected SshAgentRelayResult request".into(),
                 }
             }
             MeshFrame::ControlUpgrade {
@@ -722,6 +777,11 @@ impl TmatedEngine {
             );
         }
         self.trigger_pending_peer_auto_upgrades();
+        if sum.status_changed {
+            // A provider going online/offline (or gaining the relay capability) changes the
+            // usable SSH providers, hence the consumer socket and pane ssh_config mappings.
+            self.on_dynamic_cred_state_changed();
+        }
         self.sync_peer_envs(false).await;
         if let Some(engine) = self.self_weak.get().and_then(|w| w.upgrade()) {
             let has_online = report.peers_online > 0;

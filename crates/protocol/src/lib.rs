@@ -1378,6 +1378,32 @@ pub enum MeshFrame {
         #[serde(default)]
         generation: u64,
     },
+    /// One SSH agent protocol message (4-byte length prefix stripped) relayed from a consumer
+    /// node's local agent socket to a provider node (L3 capability `ssh_agent_relay`). The
+    /// provider keeps one real agent connection per `conn_id` and forwards only allowlisted
+    /// message types.
+    SshAgentRelay {
+        #[serde(default)]
+        conn_id: String,
+        #[serde(default)]
+        seq: u64,
+        #[serde(default)]
+        msg: Vec<u8>,
+    },
+    /// Provider reply to [`MeshFrame::SshAgentRelay`] carrying the agent's response message.
+    SshAgentRelayResult {
+        #[serde(default)]
+        conn_id: String,
+        #[serde(default)]
+        seq: u64,
+        #[serde(default)]
+        msg: Vec<u8>,
+    },
+    /// Consumer closed its local agent connection; the provider drops the matching connection.
+    SshAgentClose {
+        #[serde(default)]
+        conn_id: String,
+    },
     /// Stream a binary chunk over mTLS Mesh for OTA node upgrade.
     StageBinaryChunk {
         transfer_id: String,

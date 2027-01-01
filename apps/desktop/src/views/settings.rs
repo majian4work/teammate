@@ -242,7 +242,7 @@ impl TmateApp {
                     .unwrap_or(detected && dyn_cred.enabled);
                 let source_is_remote = shared_setting
                     .as_ref()
-                    .and_then(|s| s.source_node_id.as_deref())
+                    .and_then(|s| s.effective_preferred())
                     .is_some_and(|src| !local_node_id.is_empty() && src != local_node_id);
 
                 let mut left = v_flex().gap_0p5().child(
@@ -255,7 +255,7 @@ impl TmateApp {
                     && let Some(src_label) = setting
                         .source_label
                         .as_deref()
-                        .or(setting.source_node_id.as_deref())
+                        .or(setting.effective_preferred())
                 {
                     let status_suffix = if source_online {
                         String::new()
