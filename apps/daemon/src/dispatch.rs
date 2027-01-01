@@ -105,6 +105,9 @@ pub(crate) struct DispatchRuntime {
     /// Remote dispatch IDs whose `CreateDispatch` forward is currently in flight to the owner.
     /// `reconcile_remote_dispatches` must never query or settle these as `owner_lost_dispatch`.
     in_flight_remote_creates: HashSet<String>,
+    /// Per-pane lock held across every multi-write Teammate PTY submit (dispatch text + Enter,
+    /// idle wakeup nudge + Enter) so two submits never interleave their writes.
+    pty_submit_locks: HashMap<String, Arc<tokio::sync::Mutex<()>>>,
     /// Configurable ack timeout (default 30s; overridable in tests).
     ack_timeout: Duration,
     /// Configurable delay before marking a Shell dispatch with no OSC 133 D signal.
@@ -120,6 +123,7 @@ impl Default for DispatchRuntime {
             updated_tx,
             feedback_sent: HashSet::new(),
             in_flight_remote_creates: HashSet::new(),
+            pty_submit_locks: HashMap::new(),
             ack_timeout: DEFAULT_DISPATCH_ACK_TIMEOUT,
             shell_no_signal_delay: Duration::from_secs(SHELL_NO_SIGNAL_NOTICE_SECS),
         }
@@ -883,7 +887,9 @@ impl TmatedEngine {
         }
 
         if interrupt_and_send && let Some(pid) = cancelled_pane {
-            let _ = self.handle_write_terminal(pid, vec![0x03], false).await;
+            let _ = self
+                .handle_write_terminal(pid, vec![0x03], false, true)
+                .await;
         }
 
         let now = Utc::now().timestamp_millis();
@@ -926,6 +932,39 @@ impl TmatedEngine {
     /// or already a Mesh `node_id`) to its canonical Mesh `node_id` for owner/caller identity
     /// checks. Falls back to `canonicalize_server_id` when no matching `ServerRecord` carries a
     /// `node_id`.
+    /// A PTY-mode dispatch is active on or queued for the pane: it types into the terminal
+    /// itself. A context-mode dispatch waiting for the next turn does not count.
+    /// The pane's PTY submit lock (see `DispatchRuntime::pty_submit_locks`).
+    pub(crate) fn pty_submit_lock(&self, pane_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut rt = self.dispatch_runtime.lock().expect("dispatch runtime lock");
+        // Drop locks nobody holds or waits on.
+        rt.pty_submit_locks
+            .retain(|pane, lock| pane == pane_id || Arc::strong_count(lock) > 1);
+        Arc::clone(rt.pty_submit_locks.entry(pane_id.to_string()).or_default())
+    }
+
+    pub(crate) fn pty_dispatch_in_flight(&self, pane_id: &str) -> bool {
+        let active = {
+            let rt = self.dispatch_runtime.lock().expect("dispatch runtime lock");
+            if rt
+                .queues
+                .get(pane_id)
+                .is_some_and(|q| q.iter().any(|j| j.mode == DispatchMode::Pty))
+            {
+                return true;
+            }
+            rt.active.get(pane_id).map(|(id, _)| id.clone())
+        };
+        active.is_some_and(|id| {
+            // Unknown record: stay conservative.
+            self.store
+                .get_dispatch(&id)
+                .ok()
+                .flatten()
+                .is_none_or(|d| d.mode == DispatchMode::Pty)
+        })
+    }
+
     pub(crate) fn resolve_owner_node_id(&self, server_id: &str) -> String {
         if self.is_local_server_id(server_id) {
             return self.node_id.clone();
@@ -1615,12 +1654,17 @@ impl TmatedEngine {
             let sent_now = Utc::now().timestamp_millis();
             match job.mode {
                 DispatchMode::Pty => {
+                    let submit_lock = self.pty_submit_lock(&pane_id);
+                    let _submitting = submit_lock.lock().await;
                     if let Err((code, message)) = tmate_domain::submit_to_pty(
                         &job.full_payload,
                         |bytes| {
                             let pane_id = pane_id.clone();
                             async move {
-                                match self.handle_write_terminal(pane_id, bytes, false).await {
+                                match self
+                                    .handle_write_terminal(pane_id, bytes, false, true)
+                                    .await
+                                {
                                     ClientResponse::Error { code, message } => Err((code, message)),
                                     _ => Ok(()),
                                 }
@@ -1855,6 +1899,8 @@ impl TmatedEngine {
                                 return;
                             }
                         }
+                        // Always preceded by the session's final `Completed`.
+                        TurnEvent::SessionEnded(_) => {}
                     }
                 }
                 resp = read_fut => {
@@ -2148,7 +2194,7 @@ fn format_duration_short(ms: i64) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{DaemonConfig, default_ipc_endpoint};
     use std::sync::Mutex;
@@ -2269,11 +2315,49 @@ mod tests {
     use tmate_domain::RuntimeKind;
     use tmate_protocol::{RunnerInfo, read_frame, write_frame};
 
-    struct MockRunnerState {
-        detected_agent: Mutex<Option<String>>,
-        writes: Mutex<Vec<Vec<u8>>>,
+    pub(crate) struct MockRunnerState {
+        pub(crate) detected_agent: Mutex<Option<String>>,
+        pub(crate) writes: Mutex<Vec<Vec<u8>>>,
+        /// `internal` flag of every `WriteInput`, in order.
+        pub(crate) write_internal: Mutex<Vec<bool>>,
+        pub(crate) human_input: Mutex<Option<tmate_protocol::HumanInputStatus>>,
+        /// `guard` of every accepted or refused `WriteInput`, in order.
+        pub(crate) write_guards: Mutex<Vec<Option<tmate_protocol::HumanIdleGuard>>>,
+        /// Human status the runner reports right after the next accepted write (a keystroke
+        /// landing in the gap between two writes).
+        pub(crate) human_after_write: Mutex<Option<tmate_protocol::HumanInputStatus>>,
+        /// Answer `WriteInput` with an error instead of writing.
+        pub(crate) fail_writes: AtomicBool,
+        /// Never answer `WriteInput`.
+        pub(crate) hang_writes: AtomicBool,
+        /// Fault for the `WriteInput` request at this index (0-based, across all writes).
+        pub(crate) write_faults: Mutex<HashMap<usize, MockWriteFault>>,
+        /// Bytes another writer (e.g. a Teammate dispatch) lands right after the next accepted
+        /// write, leaving an internal draft.
+        pub(crate) interleave_after_write: Mutex<Option<Vec<u8>>>,
+        /// `draft_dirty` stems from Teammate-internal text only (the real runner's guard checks
+        /// the human draft alone).
+        internal_draft: AtomicBool,
+        /// Drop this many next `GetInfo` requests without an answer (a transient outage).
+        pub(crate) fail_get_info: Mutex<usize>,
+        /// Runs while a `GetInfo` is being answered (state changing during the query).
+        #[allow(clippy::type_complexity)]
+        pub(crate) on_get_info: Mutex<Option<Box<dyn FnOnce() + Send>>>,
         output_chunks: Mutex<Vec<(Vec<u8>, Option<i32>)>>,
-        stop: AtomicBool,
+        pub(crate) stop: AtomicBool,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum MockWriteFault {
+        /// Answer with an error without writing.
+        Fail,
+        /// Never answer, never write.
+        Hang,
+        /// Write, then never answer (lost acknowledgement).
+        WriteThenHang,
+        /// Write the first half (all of a 1-byte write), then answer with an error (a PTY write
+        /// that broke midway, or whose flush failed).
+        PartialThenFail,
     }
 
     impl MockRunnerState {
@@ -2281,6 +2365,17 @@ mod tests {
             Arc::new(Self {
                 detected_agent: Mutex::new(agent.map(|s| s.to_string())),
                 writes: Mutex::new(Vec::new()),
+                write_internal: Mutex::new(Vec::new()),
+                human_input: Mutex::new(None),
+                write_guards: Mutex::new(Vec::new()),
+                human_after_write: Mutex::new(None),
+                write_faults: Mutex::new(HashMap::new()),
+                interleave_after_write: Mutex::new(None),
+                internal_draft: AtomicBool::new(false),
+                on_get_info: Mutex::new(None),
+                fail_get_info: Mutex::new(0),
+                fail_writes: AtomicBool::new(false),
+                hang_writes: AtomicBool::new(false),
                 output_chunks: Mutex::new(Vec::new()),
                 stop: AtomicBool::new(false),
             })
@@ -2298,7 +2393,7 @@ mod tests {
         }
     }
 
-    async fn setup_engine_with_mock_pane(
+    pub(crate) async fn setup_engine_with_mock_pane(
         pane_id: &str,
         runtime: RuntimeKind,
         agent: Option<&str>,
@@ -2427,8 +2522,18 @@ mod tests {
         };
         let resp = match req {
             RunnerRequest::GetInfo => {
+                {
+                    let mut fail = srv_state.fail_get_info.lock().unwrap();
+                    if *fail > 0 {
+                        *fail -= 1;
+                        return;
+                    }
+                }
+                if let Some(hook) = srv_state.on_get_info.lock().unwrap().take() {
+                    hook();
+                }
                 let det = srv_state.detected_agent.lock().unwrap().clone();
-                RunnerResponse::Info(RunnerInfo {
+                RunnerResponse::Info(Box::new(RunnerInfo {
                     runner_id: format!("run-{srv_pane_id}"),
                     pane_id: srv_pane_id,
                     pid: std::process::id(),
@@ -2450,11 +2555,109 @@ mod tests {
                     total_history_lines: 0,
                     history_oldest_seq: 0,
                     history_generation: 0,
-                })
+                    human_input: *srv_state.human_input.lock().unwrap(),
+                }))
             }
-            RunnerRequest::WriteInput { data } => {
-                srv_state.writes.lock().unwrap().push(data);
-                RunnerResponse::Ok
+            RunnerRequest::WriteInput {
+                data,
+                internal,
+                guard,
+                write_token,
+            } => {
+                let fault = {
+                    let mut guards = srv_state.write_guards.lock().unwrap();
+                    guards.push(guard);
+                    srv_state
+                        .write_faults
+                        .lock()
+                        .unwrap()
+                        .remove(&(guards.len() - 1))
+                };
+                if srv_state.hang_writes.load(Ordering::SeqCst)
+                    || fault == Some(MockWriteFault::Hang)
+                {
+                    std::future::pending::<()>().await;
+                }
+                let human = *srv_state.human_input.lock().unwrap();
+                // Mirrors `tmate-runner`: the draft check covers the human draft only; an
+                // internal draft is caught by the write counter.
+                let refused = guard.zip(human).filter(|(g, h)| {
+                    h.human_idle_ms < g.require_human_idle_ms
+                        || (g.require_clean_draft
+                            && h.draft_dirty
+                            && !srv_state.internal_draft.load(Ordering::SeqCst))
+                        || g.expected_write_seq.is_some_and(|seq| seq != h.write_seq)
+                });
+                if fault == Some(MockWriteFault::PartialThenFail) && refused.is_none() {
+                    // Mirrors `tmate-runner`: the written prefix is a write, without its token.
+                    let part = data[..data.len().div_ceil(2)].to_vec();
+                    let full = part.len() == data.len();
+                    let draft = !matches!(part.last(), Some(b'\r' | b'\n' | 0x03 | 0x15 | 0x04));
+                    srv_state.writes.lock().unwrap().push(part);
+                    srv_state.write_internal.lock().unwrap().push(internal);
+                    if let Some(h) = srv_state.human_input.lock().unwrap().as_mut() {
+                        h.write_seq += 1;
+                        h.input_idle_ms = 0;
+                        h.draft_dirty = draft;
+                        if write_token.is_some() {
+                            h.last_write_token = write_token.filter(|_| full);
+                        }
+                    }
+                    srv_state
+                        .internal_draft
+                        .store(internal && draft, Ordering::SeqCst);
+                    RunnerResponse::Error {
+                        message: "mock short write".into(),
+                    }
+                } else if srv_state.fail_writes.load(Ordering::SeqCst)
+                    || fault == Some(MockWriteFault::Fail)
+                {
+                    RunnerResponse::Error {
+                        message: "mock write failure".into(),
+                    }
+                } else if let Some((_, human_input)) = refused {
+                    RunnerResponse::InputRejected { human_input }
+                } else {
+                    let draft = !matches!(data.last(), Some(b'\r' | b'\n' | 0x03 | 0x15 | 0x04));
+                    srv_state.writes.lock().unwrap().push(data);
+                    srv_state.write_internal.lock().unwrap().push(internal);
+                    let bump = |f: &dyn Fn(&mut tmate_protocol::HumanInputStatus)| {
+                        if let Some(h) = srv_state.human_input.lock().unwrap().as_mut() {
+                            h.write_seq += 1;
+                            h.input_idle_ms = 0;
+                            f(h);
+                        }
+                    };
+                    bump(&|h| {
+                        h.draft_dirty = draft;
+                        if write_token.is_some() {
+                            h.last_write_token = write_token;
+                        }
+                    });
+                    srv_state
+                        .internal_draft
+                        .store(internal && draft, Ordering::SeqCst);
+                    if let Some(next) = srv_state.human_after_write.lock().unwrap().take() {
+                        srv_state.internal_draft.store(false, Ordering::SeqCst);
+                        bump(&|h| {
+                            *h = tmate_protocol::HumanInputStatus {
+                                write_seq: h.write_seq,
+                                last_write_token: h.last_write_token,
+                                ..next
+                            }
+                        });
+                    }
+                    if let Some(other) = srv_state.interleave_after_write.lock().unwrap().take() {
+                        srv_state.writes.lock().unwrap().push(other);
+                        srv_state.write_internal.lock().unwrap().push(true);
+                        bump(&|h| h.draft_dirty = true);
+                        srv_state.internal_draft.store(true, Ordering::SeqCst);
+                    }
+                    if fault == Some(MockWriteFault::WriteThenHang) {
+                        std::future::pending::<()>().await;
+                    }
+                    RunnerResponse::Ok
+                }
             }
             RunnerRequest::ReadOutput { wait_ms, .. } => {
                 let popped = {
@@ -2504,7 +2707,7 @@ mod tests {
         let _ = write_frame(&mut stream, &resp).await;
     }
 
-    async fn wait_dispatch_status(
+    pub(crate) async fn wait_dispatch_status(
         engine: &TmatedEngine,
         dispatch_id: &str,
         expected: DispatchStatus,

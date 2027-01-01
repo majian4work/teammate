@@ -504,7 +504,7 @@ mod tests {
                         RunnerRequest::GetInfo => {
                             let mut info = test_mock_runner_info("run-osc", "pane-osc", 4242);
                             info.total_bytes_written = HISTORY_END;
-                            RunnerResponse::Info(info)
+                            RunnerResponse::Info(Box::new(info))
                         }
                         RunnerRequest::ReadOutput { since_offset, .. } => {
                             offsets.lock().unwrap().push(since_offset);

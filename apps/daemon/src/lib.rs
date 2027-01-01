@@ -14,6 +14,7 @@ pub(crate) mod delegation;
 pub(crate) mod dispatch;
 pub(crate) mod file_watcher;
 mod handlers;
+mod idle_wakeup;
 use handlers::panes::PaneUpdate;
 pub mod logging;
 mod platform;
@@ -518,6 +519,7 @@ pub struct TmatedEngine {
     file_watcher: std::sync::OnceLock<Arc<file_watcher::WorkspaceFileWatcher>>,
     self_weak: std::sync::OnceLock<std::sync::Weak<Self>>,
     pub(crate) team_reports: team_reports::TeamReportRuntime,
+    pub(crate) idle_wakeup: Arc<idle_wakeup::IdleWakeupRuntime>,
     pub(crate) ssh_relay: ssh_relay::SshRelayRuntime,
     shutdown_tx: watch::Sender<bool>,
 }
@@ -650,6 +652,7 @@ impl TmatedEngine {
             file_watcher: std::sync::OnceLock::new(),
             self_weak: std::sync::OnceLock::new(),
             team_reports: team_reports::TeamReportRuntime::default(),
+            idle_wakeup: Arc::default(),
             ssh_relay: ssh_relay::SshRelayRuntime::default(),
             shutdown_tx,
         });
@@ -3407,7 +3410,7 @@ impl TmatedEngine {
                     self.handle_set_terminal_scrollback_lines(lines).await
                 }
                 ClientRequest::WriteTerminal { pane_id, data } => {
-                    self.handle_write_terminal(pane_id, data, is_forwarded)
+                    self.handle_write_terminal(pane_id, data, is_forwarded, false)
                         .await
                 }
                 ClientRequest::ResizeTerminal {
@@ -4269,6 +4272,8 @@ pub async fn run_daemon(engine: Arc<TmatedEngine>) -> Result<(), ServerError> {
 
     // Materialize replicated Team reports (including ones stored by an older build) and prune.
     engine.init_team_reports();
+    // Nudge idle agents with pending Team reports once nobody is typing (event driven).
+    engine.spawn_idle_wakeup();
 
     // 2. Start background Mesh anti-entropy & heartbeat liveness loop (every 15s, reusing
     //    pooled persistent mTLS keep-alive streams with offline backoff & bounded gossip fan-out).
@@ -5916,6 +5921,7 @@ pub(crate) mod env_sync_tests {
             history_oldest_seq: 0,
             history_generation: 0,
             scrollback_limit: DEFAULT_SCROLLBACK_LINES,
+            human_input: None,
         }
     }
 
@@ -5960,9 +5966,9 @@ pub(crate) mod env_sync_tests {
                 };
                 let req: RunnerRequest = read_frame(&mut stream).await.expect("read runner req");
                 let resp = match req {
-                    RunnerRequest::GetInfo => {
-                        RunnerResponse::Info(test_mock_runner_info("run-r5", "pane-r5", 12345))
-                    }
+                    RunnerRequest::GetInfo => RunnerResponse::Info(Box::new(
+                        test_mock_runner_info("run-r5", "pane-r5", 12345),
+                    )),
                     RunnerRequest::ReadOutput { wait_ms, .. } => {
                         // Settle probes after the reported exit are not long-polls.
                         if read_count < 2 {
@@ -6182,11 +6188,11 @@ pub(crate) mod env_sync_tests {
                 };
                 match req {
                     RunnerRequest::GetInfo => {
-                        let resp = RunnerResponse::Info(test_mock_runner_info(
+                        let resp = RunnerResponse::Info(Box::new(test_mock_runner_info(
                             "run-idle",
                             "pane-idle",
                             22222,
-                        ));
+                        )));
                         let _ = write_frame(&mut stream, &resp).await;
                     }
                     RunnerRequest::ReadOutput { wait_ms, .. } => {
@@ -6303,8 +6309,11 @@ pub(crate) mod env_sync_tests {
                 s
             };
             let _req: RunnerRequest = read_frame(&mut stream).await.expect("read GetInfo");
-            let resp =
-                RunnerResponse::Info(test_mock_runner_info("run-killed", "pane-killed", 33333));
+            let resp = RunnerResponse::Info(Box::new(test_mock_runner_info(
+                "run-killed",
+                "pane-killed",
+                33333,
+            )));
             let _ = write_frame(&mut stream, &resp).await;
             #[cfg(unix)]
             let _ = std::fs::remove_file(&srv_ep);

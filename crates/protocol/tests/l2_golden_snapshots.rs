@@ -12,8 +12,9 @@ use serde::de::DeserializeOwned;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use tmate_protocol::{
-    AgentBridgeDaemonFrame, AgentBridgeRunnerFrame, RunnerDescriptor, RunnerInfo, RunnerRequest,
-    RunnerResponse, TerminalHistoryLine, TerminalHistoryMatch,
+    AgentBridgeDaemonFrame, AgentBridgeRunnerFrame, HumanIdleGuard, HumanInputStatus,
+    RunnerDescriptor, RunnerInfo, RunnerRequest, RunnerResponse, TerminalHistoryLine,
+    TerminalHistoryMatch,
 };
 
 const COMPAT_HINT: &str = "L2 wire change must remain additive-only for all live older tmate-runner processes (AGENTS.md §2). Update snapshots intentionally with UPDATE_L2_SNAPSHOTS=1.";
@@ -114,6 +115,101 @@ fn l2_runner_requests_match_golden_snapshots() {
         "runner_attach_agent_bridge",
         &RunnerRequest::AttachAgentBridge,
     );
+    assert_golden(
+        "runner_write_input_internal",
+        &RunnerRequest::WriteInput {
+            data: b"Check pending Teammate team reports and continue.".to_vec(),
+            internal: true,
+            guard: None,
+            write_token: None,
+        },
+    );
+    assert_golden(
+        "runner_write_input_guarded",
+        &RunnerRequest::WriteInput {
+            data: b"\r".to_vec(),
+            internal: true,
+            guard: Some(HumanIdleGuard {
+                require_human_idle_ms: 60_000,
+                require_clean_draft: true,
+                expected_write_seq: Some(42),
+            }),
+            write_token: Some(7),
+        },
+    );
+}
+
+/// Older daemons omit `internal` (treated as human input) and older runners omit
+/// `human_input` (callers must assume a human may be present).
+#[test]
+fn l2_idle_wakeup_fields_default_conservatively_for_older_peers() {
+    let req: RunnerRequest =
+        serde_json::from_str(r#"{"type":"write_input","data":[104,105]}"#).unwrap();
+    assert!(matches!(
+        req,
+        RunnerRequest::WriteInput {
+            internal: false,
+            ..
+        }
+    ));
+    assert!(matches!(req, RunnerRequest::WriteInput { guard: None, .. }));
+    let human = serde_json::to_value(RunnerRequest::WriteInput {
+        data: b"hi".to_vec(),
+        internal: false,
+        guard: None,
+        write_token: None,
+    })
+    .unwrap();
+    assert!(
+        human.get("internal").is_none()
+            && human.get("guard").is_none()
+            && human.get("write_token").is_none(),
+        "human writes keep the N-1 wire shape"
+    );
+    // A guard without `require_clean_draft` (older guarded sender) only checks silence.
+    let req: RunnerRequest = serde_json::from_str(
+        r#"{"type":"write_input","data":[13],"internal":true,"guard":{"require_human_idle_ms":5}}"#,
+    )
+    .unwrap();
+    assert!(matches!(
+        req,
+        RunnerRequest::WriteInput {
+            guard: Some(HumanIdleGuard {
+                require_human_idle_ms: 5,
+                require_clean_draft: false,
+                expected_write_seq: None,
+            }),
+            ..
+        }
+    ));
+
+    let old_info = std::fs::read_to_string(snapshots_dir().join("runner_info.json")).unwrap();
+    let RunnerResponse::Info(info) = serde_json::from_str(&old_info).unwrap() else {
+        panic!("runner_info snapshot is an Info response");
+    };
+    assert!(info.human_input.is_none());
+    // A status without `write_seq` decodes as 0; a guard without `expected_write_seq` never
+    // checks the write counter.
+    let st: HumanInputStatus =
+        serde_json::from_str(r#"{"human_idle_ms":1,"input_idle_ms":1,"draft_dirty":false}"#)
+            .unwrap();
+    assert_eq!(st.write_seq, 0);
+    // Older runners never report a write token: no write is ever confirmed as the caller's.
+    assert_eq!(st.last_write_token, None);
+    assert!(matches!(
+        req,
+        RunnerRequest::WriteInput {
+            write_token: None,
+            ..
+        }
+    ));
+    let unguarded = serde_json::to_value(HumanIdleGuard {
+        require_human_idle_ms: 1,
+        require_clean_draft: true,
+        expected_write_seq: None,
+    })
+    .unwrap();
+    assert!(unguarded.get("expected_write_seq").is_none());
 }
 
 #[test]
@@ -121,7 +217,7 @@ fn l2_runner_responses_and_descriptor_match_golden_snapshots() {
     let ts = Utc.with_ymd_and_hms(2026, 1, 15, 12, 0, 0).unwrap();
     assert_golden(
         "runner_info",
-        &RunnerResponse::Info(RunnerInfo {
+        &RunnerResponse::Info(Box::new(RunnerInfo {
             runner_id: "runner-1".into(),
             pane_id: "pane-1".into(),
             pid: 4242,
@@ -143,7 +239,53 @@ fn l2_runner_responses_and_descriptor_match_golden_snapshots() {
             history_oldest_seq: 10,
             history_generation: 3,
             scrollback_limit: 10_000,
-        }),
+            human_input: None,
+        })),
+    );
+    assert_golden(
+        "runner_info_human_input",
+        &RunnerResponse::Info(Box::new(RunnerInfo {
+            runner_id: "runner-1".into(),
+            pane_id: "pane-1".into(),
+            pid: 4242,
+            command: "copilot".into(),
+            working_dir: "/home/dev/repo".into(),
+            running: true,
+            exit_code: None,
+            total_bytes_written: 1024,
+            ring_start_offset: 0,
+            detected_agent: Some("Copilot".into()),
+            runner_version: Some("0.4.0".into()),
+            executable_path: None,
+            build_mtime: None,
+            started_at: Some(ts),
+            vt_snapshot_supported: true,
+            agent_http_addr: None,
+            agent_token: None,
+            total_history_lines: 0,
+            history_oldest_seq: 0,
+            history_generation: 0,
+            scrollback_limit: 10_000,
+            human_input: Some(HumanInputStatus {
+                human_idle_ms: 61_000,
+                input_idle_ms: 5_000,
+                draft_dirty: false,
+                write_seq: 41,
+                last_write_token: Some(7),
+            }),
+        })),
+    );
+    assert_golden(
+        "runner_input_rejected",
+        &RunnerResponse::InputRejected {
+            human_input: HumanInputStatus {
+                human_idle_ms: 800,
+                input_idle_ms: 20,
+                draft_dirty: true,
+                write_seq: 43,
+                last_write_token: None,
+            },
+        },
     );
     assert_golden(
         "runner_history_page",

@@ -1,0 +1,13 @@
+{
+  "type": "write_input",
+  "data": [
+    13
+  ],
+  "internal": true,
+  "guard": {
+    "require_human_idle_ms": 60000,
+    "require_clean_draft": true,
+    "expected_write_seq": 42
+  },
+  "write_token": 7
+}

@@ -76,6 +76,8 @@ struct SeenHookWindow {
 pub enum TurnEvent {
     Started(String),
     Completed(String),
+    /// The agent session ended; always follows the session's final `Completed`.
+    SessionEnded(String),
 }
 
 /// In-memory Layer 1/2 runtime state held by `TmatedEngine`.
@@ -159,6 +161,24 @@ impl AgentControlRuntime {
         });
     }
 
+    /// Sources of queued dispatch context per pane (`dispatch:<id>`), waiting for a turn.
+    pub(crate) fn pending_dispatch_context_sources(&self) -> Vec<(String, Vec<String>)> {
+        let map = self
+            .pending_context
+            .lock()
+            .expect("agent_control pending_context lock");
+        map.iter()
+            .filter_map(|(pane, items)| {
+                let sources: Vec<String> = items
+                    .iter()
+                    .filter_map(|i| i.source.clone())
+                    .filter(|s| s.starts_with("dispatch:"))
+                    .collect();
+                (!sources.is_empty()).then(|| (pane.clone(), sources))
+            })
+            .collect()
+    }
+
     pub fn drain_context(&self, pane_id: &str) -> Option<String> {
         self.drain_context_with_sources(pane_id)
             .map(|(text, _)| text)
@@ -221,6 +241,15 @@ impl AgentControlRuntime {
         let _ = self
             .turn_event_tx
             .send(TurnEvent::Completed(pane_id.to_string()));
+    }
+
+    /// The agent session ended: completes any open turn, then announces the end so per-session
+    /// state (e.g. idle wakeup readiness) is not inherited by the next session.
+    pub fn notify_session_ended(&self, pane_id: &str) {
+        self.notify_turn_completed(pane_id);
+        let _ = self
+            .turn_event_tx
+            .send(TurnEvent::SessionEnded(pane_id.to_string()));
     }
 
     /// Drop per-pane in-memory turn tracking once the pane is no longer live.
@@ -1337,8 +1366,11 @@ impl TmatedEngine {
                 Some(AgentHookEventKind::TurnStarted) => {
                     self.agent_control.notify_turn_started(&event.pane_id);
                 }
-                Some(AgentHookEventKind::TurnCompleted | AgentHookEventKind::SessionEnded) => {
+                Some(AgentHookEventKind::TurnCompleted) => {
                     self.agent_control.notify_turn_completed(&event.pane_id);
+                }
+                Some(AgentHookEventKind::SessionEnded) => {
+                    self.agent_control.notify_session_ended(&event.pane_id);
                 }
                 _ => {}
             }
@@ -2802,6 +2834,28 @@ mod tests {
 
         fn get(engine: &TmatedEngine, pane: &str) -> PaneRecord {
             engine.store.get_pane(pane).unwrap().unwrap()
+        }
+
+        #[tokio::test]
+        async fn session_end_hook_completes_the_turn_then_announces_the_session_end() {
+            let (_dir, engine) = engine().await;
+            seed(&engine, "pane-end", RuntimeKind::CopilotCli);
+            let mut turns = engine.agent_control.subscribe_turn_events();
+            hook(&engine, "pane-end", "userPromptSubmitted");
+            hook(&engine, "pane-end", "sessionEnd");
+            let mut seen = Vec::new();
+            while let Ok(ev) = turns.try_recv() {
+                seen.push(ev);
+            }
+            let tail: Vec<_> = seen.iter().rev().take(2).rev().cloned().collect();
+            assert_eq!(
+                tail,
+                vec![
+                    TurnEvent::Completed("pane-end".into()),
+                    TurnEvent::SessionEnded("pane-end".into()),
+                ],
+                "{seen:?}"
+            );
         }
 
         #[tokio::test]

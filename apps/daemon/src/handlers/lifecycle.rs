@@ -2258,7 +2258,7 @@ mod tests {
                             info.running = false;
                             info.exit_code = Some(0);
                             info.total_bytes_written = end;
-                            RunnerResponse::Info(info)
+                            RunnerResponse::Info(Box::new(info))
                         }
                         RunnerRequest::ReadOutput { since_offset, .. } => {
                             let from = (since_offset.min(end)) as usize;
@@ -2877,7 +2877,7 @@ mod tests {
                             info.exit_code = Some(0);
                             info.total_bytes_written = end;
                             info.ring_start_offset = RING_START;
-                            RunnerResponse::Info(info)
+                            RunnerResponse::Info(Box::new(info))
                         }
                         RunnerRequest::ReadOutput { since_offset, .. } => {
                             let from = since_offset.clamp(RING_START, end) - RING_START;

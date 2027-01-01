@@ -73,6 +73,22 @@ pub enum RunnerRequest {
     },
     WriteInput {
         data: Vec<u8>,
+        /// `true` for writes originated by Teammate itself (dispatch payloads, interrupts, idle
+        /// wakeup nudges). Omitted (older daemons) means human input, so a runner never
+        /// under-reports human activity.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        internal: bool,
+        /// Write only if the human-input state still satisfies this guard, checked atomically
+        /// with the write; otherwise nothing is written and the runner answers `InputRejected`.
+        /// Sent only to runners that report `RunnerInfo::human_input`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        guard: Option<HumanIdleGuard>,
+        /// Caller-chosen identity of this write. Reported back as
+        /// [`HumanInputStatus::last_write_token`] once this write landed in full, until the
+        /// next token-carrying write, so a caller whose answer was lost can tell whether its
+        /// own write landed (and, with `write_seq`, whether anything was written since).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        write_token: Option<u64>,
     },
     Resize {
         cols: u16,
@@ -258,6 +274,47 @@ pub struct RunnerInfo {
     /// Effective scrollback limit (`terminal.scrollback_lines`) on this runner.
     #[serde(default)]
     pub scrollback_limit: u32,
+    /// Human PTY input activity; `None` from older runners, which cannot tell human from
+    /// Teammate-internal writes (callers must then assume a human may be present).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub human_input: Option<HumanInputStatus>,
+}
+
+/// Preconditions for a guarded `WriteInput` (idle wakeup nudges never race a human).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HumanIdleGuard {
+    /// Refuse unless no human byte arrived for at least this long.
+    pub require_human_idle_ms: u64,
+    /// Refuse while a human draft is unsent.
+    #[serde(default)]
+    pub require_clean_draft: bool,
+    /// Refuse unless the runner's PTY write counter ([`HumanInputStatus::write_seq`]) still
+    /// equals this value, i.e. no other write of any origin (human or Teammate-internal)
+    /// landed since the caller's previous write or status read. Binds a multi-write submit
+    /// (text, then Enter) into one uninterrupted sequence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_write_seq: Option<u64>,
+}
+
+/// Runner-observed human input activity (survives `tmated` restarts with the runner).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HumanInputStatus {
+    /// Milliseconds since the last human write (or since the runner started, if none).
+    pub human_idle_ms: u64,
+    /// Milliseconds since the last write of any origin (or since the runner started).
+    pub input_idle_ms: u64,
+    /// The input line may hold unsent text: a human typed (or pasted) something not yet
+    /// submitted (CR/LF) or discarded (Ctrl-C/U/D), or Teammate typed text it never submitted.
+    pub draft_dirty: bool,
+    /// Monotonic count of PTY writes of any origin since the runner started; every
+    /// `WriteInput` that reaches the PTY adds exactly one.
+    #[serde(default)]
+    pub write_seq: u64,
+    /// `write_token` of the latest token-carrying PTY write if it landed in full, `None` if it
+    /// did not (or none ever carried one, or an older runner). Writes without a token leave it
+    /// unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_write_token: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -280,7 +337,12 @@ pub enum RunnerResponse {
         control_capabilities: Vec<String>,
         runner_id: String,
     },
-    Info(RunnerInfo),
+    Info(Box<RunnerInfo>),
+    /// A guarded `WriteInput` was refused; nothing was written. Only sent in reply to a request
+    /// carrying `guard`, so older daemons never see it.
+    InputRejected {
+        human_input: HumanInputStatus,
+    },
     Output {
         next_offset: u64,
         data: Vec<u8>,

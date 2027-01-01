@@ -962,6 +962,35 @@ impl TmatedEngine {
             .is_some_and(|p| self.resolve_owner_node_id(&p.server_id) == self.node_id)
     }
 
+    /// `(recipient_pane_id, key, reserved)` of every pending report addressed to a locally
+    /// owned pane (idle wakeup candidates). `reserved` reports are leased to a hand-off in
+    /// progress: still unfinished, but not a reason to nudge.
+    pub(crate) fn pending_report_keys(&self) -> Vec<(String, String, bool)> {
+        let reports = match self.store.list_team_reports() {
+            Ok(all) => all,
+            Err(e) => {
+                tracing::warn!(error = %e, "list team reports for idle wakeup");
+                return Vec::new();
+            }
+        };
+        let reserved = self
+            .team_reports
+            .reserved
+            .lock()
+            .expect("team report reservations")
+            .clone();
+        reports
+            .into_iter()
+            .filter(|d| d.is_pending())
+            .filter(|d| self.owns_report_pane(&d.recipient_pane_id))
+            .map(|d| {
+                let key = d.key();
+                let leased = reserved.contains(&key);
+                (d.recipient_pane_id.clone(), key, leased)
+            })
+            .collect()
+    }
+
     /// Reserve all unreserved pending reports of a locally owned pane for one hand-off.
     ///
     /// Reserving is a notification step, not a confirmation: the reports stay pending (and
@@ -1104,6 +1133,9 @@ impl TmatedEngine {
             }
         }
         self.team_reports.notify.notify_waiters();
+        // Released reports are wakeup candidates again; a pass that skipped them while leased
+        // armed no timer for them.
+        self.idle_wakeup.wake();
     }
 
     pub(crate) fn handle_list_team_reports(

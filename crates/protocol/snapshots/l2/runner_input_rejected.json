@@ -1,0 +1,11 @@
+{
+  "kind": "input_rejected",
+  "data": {
+    "human_input": {
+      "human_idle_ms": 800,
+      "input_idle_ms": 20,
+      "draft_dirty": true,
+      "write_seq": 43
+    }
+  }
+}

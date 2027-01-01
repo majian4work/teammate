@@ -393,7 +393,7 @@ impl TmatedEngine {
                 while let Some(res) = probe_set.join_next().await {
                     match res {
                         Ok((idx, Some(info))) => {
-                            live_infos.insert(idx, info);
+                            live_infos.insert(idx, *info);
                         }
                         Ok((idx, None)) => {
                             dead_runner_indices.push(idx);
@@ -1746,6 +1746,7 @@ impl TmatedEngine {
         pane_id: String,
         data: Vec<u8>,
         is_forwarded: bool,
+        internal: bool,
     ) -> ClientResponse {
         let Ok(Some(sess)) = self.store.get_pane(&pane_id) else {
             return ClientResponse::Error {
@@ -1764,7 +1765,20 @@ impl TmatedEngine {
                 message: format!("pane {pane_id} has no live runner"),
             };
         };
-        match send_runner_request(endpoint, &RunnerRequest::WriteInput { data }).await {
+        if !internal {
+            self.note_human_input(&pane_id);
+        }
+        match send_runner_request(
+            endpoint,
+            &RunnerRequest::WriteInput {
+                data,
+                internal,
+                guard: None,
+                write_token: None,
+            },
+        )
+        .await
+        {
             Ok(RunnerResponse::Ok) => ClientResponse::Ok {
                 message: "written".into(),
             },
@@ -2316,8 +2330,9 @@ mod probe_interleave_tests {
                 total_history_lines: 0,
                 history_oldest_seq: 0,
                 history_generation: 0,
+                human_input: None,
             };
-            let _ = write_frame(&mut stream, &RunnerResponse::Info(info)).await;
+            let _ = write_frame(&mut stream, &RunnerResponse::Info(Box::new(info))).await;
         });
         (arrived_rx, release_tx)
     }
@@ -2849,7 +2864,7 @@ mod reattach_conflict_tests {
                         term.store(true, Ordering::SeqCst);
                         RunnerResponse::Ok
                     }
-                    _ => RunnerResponse::Info(RunnerInfo {
+                    _ => RunnerResponse::Info(Box::new(RunnerInfo {
                         runner_id: format!("run-{pane_id}"),
                         pane_id: pane_id.clone(),
                         pid: std::process::id(),
@@ -2871,7 +2886,8 @@ mod reattach_conflict_tests {
                         total_history_lines: 0,
                         history_oldest_seq: 0,
                         history_generation: 0,
-                    }),
+                        human_input: None,
+                    })),
                 };
                 let _ = write_frame(&mut stream, &resp).await;
             }

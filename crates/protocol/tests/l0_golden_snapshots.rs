@@ -614,6 +614,9 @@ fn l0_runner_golden_snapshots_match() {
         "runner_write_input",
         &RunnerRequest::WriteInput {
             data: b"echo hi\n".to_vec(),
+            internal: false,
+            guard: None,
+            write_token: None,
         },
     );
     assert_golden(

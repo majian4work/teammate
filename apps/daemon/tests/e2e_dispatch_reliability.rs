@@ -119,7 +119,7 @@ async fn serve_mock_agent_stream<S>(
         0
     };
     let resp = match req {
-        RunnerRequest::GetInfo => RunnerResponse::Info(RunnerInfo {
+        RunnerRequest::GetInfo => RunnerResponse::Info(Box::new(RunnerInfo {
             runner_id: format!("run-{pid_str}"),
             pane_id: pid_str,
             pid: std::process::id(),
@@ -141,8 +141,9 @@ async fn serve_mock_agent_stream<S>(
             total_history_lines: 0,
             history_oldest_seq: 0,
             history_generation: 0,
-        }),
-        RunnerRequest::WriteInput { data } => {
+            human_input: None,
+        })),
+        RunnerRequest::WriteInput { data, .. } => {
             writes_srv.lock().unwrap().push(data);
             RunnerResponse::Ok
         }

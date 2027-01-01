@@ -7,6 +7,7 @@
 
 pub mod agent_http;
 pub mod hook_emit;
+mod human_input;
 mod vt_snapshot;
 
 pub use agent_http::{
@@ -15,6 +16,7 @@ pub use agent_http::{
 };
 pub use hook_emit::{build_hook_body, parse_loopback_http_url, post_loopback_hook, run_hook_emit};
 
+use human_input::HumanInputTracker;
 use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{Read, Write};
@@ -367,6 +369,26 @@ pub struct PtyPaneHost {
     master: Arc<Mutex<Option<Box<dyn MasterPty + Send>>>>,
     last_size: Mutex<(u16, u16)>,
     killer: Arc<Mutex<Option<Box<dyn portable_pty::ChildKiller + Send + Sync>>>>,
+    human_input: Mutex<HumanInputTracker>,
+}
+
+/// Write all of `data` and flush, returning how many bytes reached the writer even on error.
+fn write_fully(w: &mut (dyn Write + Send), data: &[u8]) -> (usize, std::io::Result<()>) {
+    let mut written = 0;
+    while written < data.len() {
+        match w.write(&data[written..]) {
+            Ok(0) => {
+                return (
+                    written,
+                    Err(std::io::Error::from(std::io::ErrorKind::WriteZero)),
+                );
+            }
+            Ok(n) => written += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return (written, Err(e)),
+        }
+    }
+    (written, w.flush())
 }
 
 impl PtyPaneHost {
@@ -403,6 +425,7 @@ impl PtyPaneHost {
             runner_id,
             pane_id,
             started_at: chrono::Utc::now(),
+            human_input: Mutex::new(HumanInputTracker::new(std::time::Instant::now())),
             agent_bridge,
             state,
             output_notify: Arc::new(tokio::sync::Notify::new()),
@@ -623,6 +646,12 @@ impl PtyPaneHost {
             history_oldest_seq: st.vt.history_oldest_seq(),
             history_generation: st.vt.history_generation(),
             scrollback_limit: st.vt.scrollback_limit(),
+            human_input: Some(
+                self.human_input
+                    .lock()
+                    .expect("human input lock")
+                    .status(std::time::Instant::now()),
+            ),
         }
     }
 
@@ -773,14 +802,57 @@ impl PtyPaneHost {
         st.vt.set_scrollback_lines(lines);
     }
 
+    /// Write human input (see [`Self::write_input_from`]).
     pub fn write_input(&self, data: &[u8]) -> Result<(), RunnerError> {
+        self.write_input_from(data, false)
+    }
+
+    /// Write to the PTY, recording whether a human or Teammate itself produced the bytes.
+    pub fn write_input_from(&self, data: &[u8], internal: bool) -> Result<(), RunnerError> {
+        self.write_input_guarded(data, internal, None, None)
+            .map(|_| ())
+    }
+
+    /// Like [`Self::write_input_from`], but first re-checks `guard` while holding the PTY writer
+    /// lock, so no human keystroke can land between the check and the write. Returns the
+    /// refusing human-input status (and writes nothing) when the guard fails.
+    pub fn write_input_guarded(
+        &self,
+        data: &[u8],
+        internal: bool,
+        idle_guard: Option<&tmate_protocol::HumanIdleGuard>,
+        write_token: Option<u64>,
+    ) -> Result<Option<tmate_protocol::HumanInputStatus>, RunnerError> {
         let mut guard = self.writer.lock().expect("pty writer lock");
         let Some(w) = guard.as_mut() else {
             return Err(RunnerError::Pty("pty not started yet".to_string()));
         };
-        w.write_all(data)?;
-        w.flush()?;
-        Ok(())
+        if let Some(idle_guard) = idle_guard
+            && let Some(status) = self
+                .human_input
+                .lock()
+                .expect("human input lock")
+                .refuse(idle_guard, std::time::Instant::now())
+        {
+            return Ok(Some(status));
+        }
+        let (written, result) = write_fully(w.as_mut(), data);
+        // Bytes that reached the PTY count even when the write then failed: they are part of
+        // the input line, so the write counter and draft state must cover them, or a guarded
+        // Enter bound to the old counter could submit them mixed with a later write. Only a
+        // write whose every byte reached the PTY reports its token (even if the flush failed).
+        self.human_input
+            .lock()
+            .expect("human input lock")
+            .record_write(
+                &data[..written],
+                internal,
+                write_token,
+                written == data.len(),
+                std::time::Instant::now(),
+            );
+        result?;
+        Ok(None)
     }
 
     pub fn resize(&self, cols: u16, rows: u16) -> Result<(), RunnerError> {
@@ -865,12 +937,18 @@ impl PtyPaneHost {
                     false,
                 )
             }
-            RunnerRequest::GetInfo => (RunnerResponse::Info(self.info()), false),
+            RunnerRequest::GetInfo => (RunnerResponse::Info(Box::new(self.info())), false),
             RunnerRequest::ReadOutput { since_offset, .. } => {
                 (self.read_output(since_offset), false)
             }
-            RunnerRequest::WriteInput { data } => match self.write_input(&data) {
-                Ok(()) => (RunnerResponse::Ok, false),
+            RunnerRequest::WriteInput {
+                data,
+                internal,
+                guard,
+                write_token,
+            } => match self.write_input_guarded(&data, internal, guard.as_ref(), write_token) {
+                Ok(None) => (RunnerResponse::Ok, false),
+                Ok(Some(human_input)) => (RunnerResponse::InputRejected { human_input }, false),
                 Err(e) => (
                     RunnerResponse::Error {
                         message: e.to_string(),
@@ -2036,6 +2114,246 @@ mod tests {
         });
         assert!(matches!(foreign_resp, RunnerResponse::Error { .. }));
 
+        host.terminate();
+    }
+
+    /// A PTY write that fails after some bytes reached the terminal still advances the write
+    /// counter and the draft: a guarded Enter bound to the earlier counter is refused instead
+    /// of submitting the stranded prefix, and the failed write never reports its token.
+    #[tokio::test]
+    async fn a_short_write_that_then_fails_still_counts_as_a_write() {
+        struct ShortThenFail(usize);
+        impl Write for ShortThenFail {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                if self.0 == 0 {
+                    return Err(std::io::Error::other("pty gone"));
+                }
+                let n = buf.len().min(self.0);
+                self.0 -= n;
+                Ok(n)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let host = PtyPaneHost::spawn(SpawnSpec {
+            runner_id: "run-short".into(),
+            pane_id: "pane-short".into(),
+            program: if cfg!(windows) { "cmd.exe" } else { "/bin/sh" }.into(),
+            args: if cfg!(windows) {
+                vec!["/Q".into()]
+            } else {
+                vec!["-c".into(), "sleep 5".into()]
+            },
+            working_dir: dir.path().to_path_buf(),
+            env: BTreeMap::new(),
+            cols: 80,
+            rows: 24,
+            scrollback_lines: None,
+        })
+        .unwrap();
+        let status = |host: &PtyPaneHost| match host.handle_request(RunnerRequest::GetInfo).0 {
+            RunnerResponse::Info(info) => info.human_input.expect("human input status"),
+            other => panic!("expected Info, got {other:?}"),
+        };
+        let before = status(&host).write_seq;
+        *host.writer.lock().unwrap() = Some(Box::new(ShortThenFail(5)));
+        let (resp, _) = host.handle_request(RunnerRequest::WriteInput {
+            data: b"nudge text".to_vec(),
+            internal: true,
+            guard: None,
+            write_token: Some(9),
+        });
+        assert!(matches!(resp, RunnerResponse::Error { .. }), "{resp:?}");
+        let st = status(&host);
+        assert_eq!(st.write_seq, before + 1, "the written prefix is a write");
+        assert!(st.draft_dirty, "the prefix sits in the input line");
+        assert_eq!(
+            st.last_write_token, None,
+            "a partial write is never confirmed"
+        );
+        // A failing write that wrote nothing changes nothing.
+        let (resp, _) = host.handle_request(RunnerRequest::WriteInput {
+            data: b"more".to_vec(),
+            internal: true,
+            guard: None,
+            write_token: Some(10),
+        });
+        assert!(matches!(resp, RunnerResponse::Error { .. }), "{resp:?}");
+        assert_eq!(status(&host).write_seq, before + 1);
+        // A full write reports its token until the next write.
+        *host.writer.lock().unwrap() = Some(Box::new(ShortThenFail(usize::MAX)));
+        host.handle_request(RunnerRequest::WriteInput {
+            data: b"\r".to_vec(),
+            internal: true,
+            guard: None,
+            write_token: Some(11),
+        });
+        assert_eq!(status(&host).last_write_token, Some(11));
+        // Every byte reached the PTY but the flush failed: still this write, in full.
+        struct FlushFails;
+        impl Write for FlushFails {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Err(std::io::Error::other("flush"))
+            }
+        }
+        *host.writer.lock().unwrap() = Some(Box::new(FlushFails));
+        let (resp, _) = host.handle_request(RunnerRequest::WriteInput {
+            data: b"\r".to_vec(),
+            internal: true,
+            guard: None,
+            write_token: Some(12),
+        });
+        assert!(matches!(resp, RunnerResponse::Error { .. }), "{resp:?}");
+        assert_eq!(status(&host).last_write_token, Some(12));
+        *host.writer.lock().unwrap() = Some(Box::new(ShortThenFail(usize::MAX)));
+        host.handle_request(RunnerRequest::WriteInput {
+            data: b"x".to_vec(),
+            internal: false,
+            guard: None,
+            write_token: None,
+        });
+        assert_eq!(
+            status(&host).last_write_token,
+            Some(12),
+            "a write without a token never hides the latest token-carrying write"
+        );
+        // The next token-carrying write that lands only partly clears it.
+        *host.writer.lock().unwrap() = Some(Box::new(ShortThenFail(1)));
+        host.handle_request(RunnerRequest::WriteInput {
+            data: b"ab".to_vec(),
+            internal: true,
+            guard: None,
+            write_token: Some(13),
+        });
+        assert_eq!(status(&host).last_write_token, None);
+        host.terminate();
+    }
+
+    #[tokio::test]
+    async fn write_input_reports_human_drafts_but_not_internal_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (program, args) = if cfg!(windows) {
+            ("cmd.exe".to_string(), vec!["/Q".into()])
+        } else {
+            ("/bin/sh".to_string(), vec!["-c".into(), "sleep 5".into()])
+        };
+        let host = PtyPaneHost::spawn(SpawnSpec {
+            runner_id: "run-human".into(),
+            pane_id: "pane-human".into(),
+            program,
+            args,
+            working_dir: dir.path().to_path_buf(),
+            env: BTreeMap::new(),
+            cols: 80,
+            rows: 24,
+            scrollback_lines: None,
+        })
+        .unwrap();
+        let human = |host: &PtyPaneHost| match host.handle_request(RunnerRequest::GetInfo).0 {
+            RunnerResponse::Info(info) => info.human_input.expect("human input status"),
+            other => panic!("expected Info, got {other:?}"),
+        };
+        std::thread::sleep(std::time::Duration::from_millis(30));
+
+        // Teammate's own submitted write: activity, but neither human typing nor a draft.
+        let (resp, _) = host.handle_request(RunnerRequest::WriteInput {
+            data: b"nudge\r".to_vec(),
+            internal: true,
+            guard: None,
+            write_token: None,
+        });
+        assert!(matches!(resp, RunnerResponse::Ok), "{resp:?}");
+        let st = human(&host);
+        assert!(!st.draft_dirty);
+        assert!(st.input_idle_ms < st.human_idle_ms);
+
+        // Omitted `internal` (older tmated) is treated as a human keystroke.
+        let legacy: RunnerRequest =
+            serde_json::from_str(r#"{"type":"write_input","data":[104,105]}"#).unwrap();
+        host.handle_request(legacy);
+        assert!(human(&host).draft_dirty);
+        host.handle_request(RunnerRequest::WriteInput {
+            data: b"\r".to_vec(),
+            internal: false,
+            guard: None,
+            write_token: None,
+        });
+        assert!(!human(&host).draft_dirty);
+        host.terminate();
+    }
+
+    /// The guard is re-checked under the PTY writer lock, so a keystroke typed between the nudge
+    /// text and its Enter makes the runner refuse the Enter instead of submitting a mixed draft.
+    #[tokio::test]
+    async fn guarded_write_refuses_once_a_human_typed_and_never_submits_their_draft() {
+        let dir = tempfile::tempdir().unwrap();
+        let (program, args) = if cfg!(windows) {
+            ("cmd.exe".to_string(), vec!["/Q".into()])
+        } else {
+            ("/bin/sh".to_string(), vec!["-c".into(), "sleep 5".into()])
+        };
+        let host = PtyPaneHost::spawn(SpawnSpec {
+            runner_id: "run-guard".into(),
+            pane_id: "pane-guard".into(),
+            program,
+            args,
+            working_dir: dir.path().to_path_buf(),
+            env: BTreeMap::new(),
+            cols: 80,
+            rows: 24,
+            scrollback_lines: None,
+        })
+        .unwrap();
+        let idle = std::time::Duration::from_millis(150);
+        let guarded = |data: &[u8]| RunnerRequest::WriteInput {
+            data: data.to_vec(),
+            internal: true,
+            guard: Some(tmate_protocol::HumanIdleGuard {
+                require_human_idle_ms: idle.as_millis() as u64,
+                require_clean_draft: true,
+                expected_write_seq: None,
+            }),
+            write_token: None,
+        };
+        let human = |data: &[u8]| RunnerRequest::WriteInput {
+            data: data.to_vec(),
+            internal: false,
+            guard: None,
+            write_token: None,
+        };
+        std::thread::sleep(idle);
+        let (resp, _) = host.handle_request(guarded(b"nudge"));
+        assert!(matches!(resp, RunnerResponse::Ok), "{resp:?}");
+
+        // A human key lands in the gap before Enter: the Enter is refused and not written.
+        host.handle_request(human(b"x"));
+        let (resp, _) = host.handle_request(guarded(b"\r"));
+        match resp {
+            RunnerResponse::InputRejected { human_input } => {
+                assert!(human_input.draft_dirty);
+                assert!(human_input.human_idle_ms < idle.as_millis() as u64);
+            }
+            other => panic!("Enter after a human key must be refused, got {other:?}"),
+        }
+
+        // Long silence does not lift the guard while a human draft is unsent.
+        std::thread::sleep(idle);
+        let (resp, _) = host.handle_request(guarded(b"\r"));
+        assert!(
+            matches!(resp, RunnerResponse::InputRejected { .. }),
+            "{resp:?}"
+        );
+
+        // Discarded and quiet again: the guarded write goes through.
+        host.handle_request(human(&[0x15]));
+        std::thread::sleep(idle);
+        let (resp, _) = host.handle_request(guarded(b"\r"));
+        assert!(matches!(resp, RunnerResponse::Ok), "{resp:?}");
         host.terminate();
     }
 
