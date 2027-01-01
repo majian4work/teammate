@@ -152,7 +152,7 @@ impl DaemonConfig {
             mesh_listen_addr,
             sandbox_mode,
             node_name: None,
-            runner_binary: find_sibling_runner_binary(),
+            runner_binary: find_runner_binary(sandbox_mode),
             repo_root_hint: std::env::current_dir().ok(),
         }
     }
@@ -224,23 +224,46 @@ pub fn default_ipc_endpoint(data_dir: &Path, sandbox_mode: bool) -> String {
     )
 }
 
+/// Locates the `tmate-runner` this `tmated` launches panes with, by the shared install-path rule
+/// (`tmate_protocol::platform::BinarySearch`): a real, non-sandbox `tmated` prefers the standard
+/// install directory; a `--sandbox` daemon or a test harness stays on its own build directory.
+pub fn find_runner_binary(sandbox_mode: bool) -> Option<PathBuf> {
+    runner_search(sandbox_mode, release::is_real_daemon_process()).resolve(
+        tmate_protocol::platform::ServiceBinary::Runner,
+        Path::is_file,
+    )
+}
+
+fn runner_search(sandbox_mode: bool, real_daemon: bool) -> tmate_protocol::platform::BinarySearch {
+    tmate_protocol::platform::BinarySearch::from_env(
+        tmate_protocol::platform::ServiceBinary::Runner,
+        sandbox_mode || !real_daemon,
+        own_runner_dirs(),
+    )
+}
+
+/// `current_exe()`'s directory plus up to 4 ancestors, so Cargo test executables
+/// (`target/<profile>/deps/` or `target/<profile>/build/<pkg>/<hash>/out/`) find
+/// `target/<profile>/tmate-runner`.
+fn own_runner_dirs() -> Vec<PathBuf> {
+    std::env::current_exe()
+        .map(|exe| {
+            exe.ancestors()
+                .skip(1)
+                .take(5)
+                .map(Path::to_path_buf)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The `tmate-runner` built next to this executable (tests and explicit builds only).
 pub fn find_sibling_runner_binary() -> Option<PathBuf> {
-    let exe = std::env::current_exe().ok()?;
-    let name = if cfg!(windows) {
-        "tmate-runner.exe"
-    } else {
-        "tmate-runner"
-    };
-    // Check next to `current_exe()`, plus up to 4 ancestor directories to locate
-    // `target/<profile>/tmate-runner` when invoked from Cargo test executables
-    // (`target/<profile>/deps/` or `target/<profile>/build/<pkg>/<hash>/out/`).
-    for dir in exe.ancestors().skip(1).take(5) {
-        let candidate = dir.join(name);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    None
+    let name = tmate_protocol::platform::ServiceBinary::Runner.file_name();
+    own_runner_dirs()
+        .into_iter()
+        .map(|dir| dir.join(name))
+        .find(|candidate| candidate.is_file())
 }
 
 pub(crate) fn detect_primary_lan_ipv4() -> Option<std::net::IpAddr> {
@@ -7908,5 +7931,25 @@ HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Internet Settings
         let stored_err = engine.store.get_pane("pane-idle-err").unwrap().unwrap();
         assert_eq!(stored_err.status, PaneStatus::Failed);
         assert!(stored_err.detected_agent.is_none());
+    }
+}
+
+#[cfg(test)]
+mod install_path_tests {
+    use super::{Path, release, runner_search};
+
+    #[test]
+    fn only_a_real_non_sandbox_tmated_prefers_the_installed_runner() {
+        assert!(!runner_search(false, true).isolated);
+        assert!(runner_search(true, true).isolated);
+        // Test harnesses are not a real tmated: stay on the build directory's runner.
+        assert!(runner_search(false, false).isolated);
+        assert!(!release::is_real_daemon_process());
+        assert_eq!(
+            runner_search(false, false).exe_dirs.first().cloned(),
+            std::env::current_exe()
+                .ok()
+                .and_then(|e| e.parent().map(Path::to_path_buf))
+        );
     }
 }

@@ -123,7 +123,7 @@ impl Default for ClientOptions {
             data_dir: Some(data_dir),
             sandbox_mode,
             auto_spawn: true,
-            daemon_binary: find_daemon_binary(),
+            daemon_binary: None,
         }
     }
 }
@@ -136,29 +136,39 @@ pub fn default_client_ipc_endpoint(data_dir: &Path, sandbox_mode: bool) -> Strin
     )
 }
 
-pub fn find_daemon_binary() -> Option<PathBuf> {
-    let exe_name = if cfg!(windows) {
-        "tmated.exe"
-    } else {
-        "tmated"
-    };
-    if let Ok(curr) = std::env::current_exe()
-        && let Some(dir) = curr.parent()
-    {
-        let sibling = dir.join(exe_name);
-        if sibling.is_file() {
-            return Some(sibling);
-        }
-    }
-    if let Some(path_var) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            let candidate = dir.join(exe_name);
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-    None
+/// Locates the `tmated` to auto-spawn: the standard install directory first (unless
+/// `sandbox_mode`), so a client started from a build directory never launches a build-directory
+/// daemon over the installed one. See [`tmate_protocol::platform::BinarySearch`].
+pub fn find_daemon_binary(sandbox_mode: bool) -> Option<PathBuf> {
+    daemon_binary_search(sandbox_mode).resolve(
+        tmate_protocol::platform::ServiceBinary::Daemon,
+        Path::is_file,
+    )
+}
+
+fn daemon_binary_search(sandbox_mode: bool) -> tmate_protocol::platform::BinarySearch {
+    daemon_binary_search_for(
+        sandbox_mode,
+        tmate_protocol::platform::current_exe_is_teammate_product(),
+    )
+}
+
+/// Only a non-sandbox `tmate` / `tmate-desktop` may reach the standard install directory; a test
+/// harness embedding this crate resolves like `--sandbox`.
+fn daemon_binary_search_for(
+    sandbox_mode: bool,
+    product_process: bool,
+) -> tmate_protocol::platform::BinarySearch {
+    let exe_dirs = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf))
+        .into_iter()
+        .collect();
+    tmate_protocol::platform::BinarySearch::from_env(
+        tmate_protocol::platform::ServiceBinary::Daemon,
+        sandbox_mode || !product_process,
+        exe_dirs,
+    )
 }
 
 #[derive(Debug, Clone)]
@@ -329,11 +339,11 @@ impl TmateClient {
             .options
             .daemon_binary
             .clone()
-            .or_else(find_daemon_binary)
+            .or_else(|| find_daemon_binary(self.options.sandbox_mode))
         else {
             return Err(ClientError::DaemonUnavailable {
                 endpoint: self.options.ipc_endpoint.clone(),
-                reason: "tmated binary not found alongside executable or in PATH".into(),
+                reason: "tmated binary not found in the install directory, alongside the executable, or in PATH".into(),
             });
         };
 
@@ -464,11 +474,11 @@ impl TmateClient {
             .options
             .daemon_binary
             .clone()
-            .or_else(find_daemon_binary)
+            .or_else(|| find_daemon_binary(self.options.sandbox_mode))
         else {
             return Err(ClientError::DaemonUnavailable {
                 endpoint: self.options.ipc_endpoint.clone(),
-                reason: "tmated binary not found alongside executable or in PATH".into(),
+                reason: "tmated binary not found in the install directory, alongside the executable, or in PATH".into(),
             });
         };
 
@@ -2769,6 +2779,20 @@ fn terminate_process_by_pid(pid: u32) -> bool {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn auto_spawn_resolves_tmated_standard_first_except_in_sandbox() {
+        assert!(ClientOptions::default().daemon_binary.is_none());
+        let normal = daemon_binary_search_for(false, true);
+        assert!(!normal.isolated);
+        for (sandbox, product) in [(true, true), (false, false), (true, false)] {
+            let isolated = daemon_binary_search_for(sandbox, product);
+            assert!(isolated.isolated, "sandbox={sandbox} product={product}");
+            assert_eq!(normal.exe_dirs, isolated.exe_dirs);
+        }
+        // This test harness is not a Teammate binary, so even a non-sandbox lookup is isolated.
+        assert!(daemon_binary_search(false).isolated);
+    }
     use super::*;
 
     /// Generates a short IPC endpoint path (under macOS's 104-byte `SUN_LEN` limit on Unix)

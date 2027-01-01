@@ -7274,8 +7274,10 @@ name = "tmate-protocol"
 version = "0.4.0"
 dependencies = [
  "chrono",
+ "dirs 6.0.0",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.21",
  "tmate-domain",
  "tokio",

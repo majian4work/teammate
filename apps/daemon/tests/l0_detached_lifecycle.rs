@@ -174,13 +174,18 @@ struct TestEnv {
 
 impl TestEnv {
     fn new(label: &str, with_runner: bool) -> Self {
+        Self::new_at(label, with_runner, "inst dir")
+    }
+
+    /// `install_rel`: where the running `tmated` copy lives, relative to the test root.
+    fn new_at(label: &str, with_runner: bool, install_rel: &str) -> Self {
         let seq = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
         // Keep path short (Unix sun_path <= 104 bytes) while deliberately including spaces
         // in both install_dir and data_dir to cover V2/V4 Windows & Unix quoting.
         let root = std::env::temp_dir().join(format!("tm v4 {label} {pid}-{seq}"));
         let _ = std::fs::remove_dir_all(&root);
-        let install_dir = root.join("inst dir");
+        let install_dir = root.join(install_rel);
         let data_dir = root.join("data dir");
         let config_dir = root.join("cfg dir");
         std::fs::create_dir_all(&install_dir).expect("create install_dir");
@@ -638,6 +643,200 @@ async fn v4_c_failed_candidate_auto_rolls_back_binary_and_db_backup() {
     );
 
     env.shutdown_cleanly().await;
+}
+
+/// A sandbox daemon running from a cargo build directory upgrades into `<data_dir>/bin`, i.e. the
+/// upgrade moves the install. When the candidate then fails its health check, rollback must bring
+/// back the binary that was actually running (with the DB backup it took) — whether the target
+/// directory was empty or held a stale leftover copy.
+async fn failed_migrating_upgrade_restores_the_running_binary(label: &str, stale_target: bool) {
+    let mut env = TestEnv::new_at(label, false, "build dir/target/debug");
+    let running_bytes = std::fs::read(&env.tmated_path).expect("read running tmated");
+    let target_dir = env.data_dir.join("bin");
+    let target_bin = target_dir.join(exe_name("tmated"));
+    let runner_src = tmated::find_sibling_runner_binary().expect("sibling tmate-runner binary");
+    let runner_bytes = std::fs::read(&runner_src).expect("read tmate-runner");
+    if stale_target {
+        let mut stale = runner_bytes.clone();
+        stale.extend_from_slice(b"\nTMATE_STALE_LEFTOVER_COPY\n");
+        std::fs::create_dir_all(&target_dir).expect("create target dir");
+        write_executable_atomic(&target_bin, &stale);
+    }
+
+    let _ = env.spawn_daemon();
+    let pid1 = env.wait_for_ping(None, Duration::from_secs(15)).await;
+    let client = env.client(false);
+    client
+        .create_team(
+            "team-before-migration".to_string(),
+            "baseline".to_string(),
+            vec![],
+        )
+        .await
+        .expect("create baseline team");
+
+    let bad_dir = env.root.join("bad cand dir");
+    std::fs::create_dir_all(&bad_dir).expect("create bad_dir");
+    write_executable_atomic(&bad_dir.join(exe_name("tmated")), &runner_bytes);
+    let outcome = client
+        .upgrade_node(
+            "local".to_string(),
+            UpdateSource::LocalCopy,
+            Some(bad_dir.to_string_lossy().to_string()),
+            Some("0.4.99-bad".to_string()),
+        )
+        .await
+        .expect("upgrade_node");
+    assert!(
+        outcome.succeeded,
+        "upgrade scheduling should succeed: {}",
+        outcome.message
+    );
+
+    let pid2 = env.wait_for_ping(Some(pid1), Duration::from_secs(30)).await;
+    assert_ne!(pid1, pid2);
+    let (_, rolled_back, _) = env
+        .wait_for_upgrade_phase("rolled_back", Duration::from_secs(15))
+        .await;
+    assert!(rolled_back);
+
+    assert!(
+        std::fs::read(&target_bin).expect("rolled-back target") == running_bytes,
+        "rollback must restore the binary that was running before the migrating upgrade"
+    );
+    assert!(
+        std::fs::read(&env.tmated_path).expect("running copy") == running_bytes,
+        "the original running copy is left untouched"
+    );
+    let result_raw = std::fs::read_to_string(env.data_dir.join("upgrade-result.json"))
+        .expect("read upgrade-result.json");
+    let result_json: serde_json::Value =
+        serde_json::from_str(result_raw.trim_start_matches('\u{feff}'))
+            .expect("parse upgrade-result.json");
+    let backup_path = PathBuf::from(
+        result_json["db_backup_path"]
+            .as_str()
+            .expect("db_backup_path recorded in upgrade-result.json"),
+    );
+    let backup_teams: Vec<(String, String)> = Store::open(&backup_path)
+        .expect("open recorded DB backup")
+        .list_teams()
+        .expect("list backup teams")
+        .into_iter()
+        .map(|t| (t.id, t.name))
+        .collect();
+    let live_teams: Vec<(String, String)> = client
+        .list_teams()
+        .await
+        .expect("list_teams after rollback")
+        .into_iter()
+        .map(|t| (t.id, t.name))
+        .collect();
+    assert_eq!(live_teams, backup_teams);
+    assert!(
+        live_teams
+            .iter()
+            .any(|(_, name)| name == "team-before-migration")
+    );
+
+    env.shutdown_cleanly().await;
+}
+
+#[tokio::test]
+async fn v4_c2_failed_migrating_upgrade_into_empty_dir_restores_running_binary() {
+    failed_migrating_upgrade_restores_the_running_binary("c2", false).await;
+}
+
+#[tokio::test]
+async fn v4_c3_failed_migrating_upgrade_over_stale_copy_restores_running_binary() {
+    failed_migrating_upgrade_restores_the_running_binary("c3", true).await;
+}
+
+/// The explicit local-copy source is the upgrade's target directory (or an alias of it) while the
+/// daemon runs from elsewhere: seeding the target with the running binary must not overwrite the
+/// verified candidate. The candidate is installed and `.prev` holds the binary that was running.
+async fn migrating_upgrade_from_the_target_dir_installs_the_candidate(label: &str, alias: bool) {
+    let mut env = TestEnv::new_at(label, false, "build dir/target/debug");
+    let running_bytes = std::fs::read(&env.tmated_path).expect("read running tmated");
+    let target_dir = env.data_dir.join("bin");
+    let target_bin = target_dir.join(exe_name("tmated"));
+    let (cand_dir, cand_ver, _, _) =
+        make_version_patched_candidate_dir(&env.data_dir, &env.tmated_path, None, "bin");
+    assert_eq!(cand_dir, target_dir);
+    let cand_bytes = std::fs::read(&target_bin).expect("read candidate");
+    let source_dir = if alias {
+        #[cfg(unix)]
+        {
+            let link = env.root.join("alias of bin");
+            std::os::unix::fs::symlink(&target_dir, &link).expect("symlink alias");
+            link
+        }
+        #[cfg(not(unix))]
+        unreachable!("directory aliases are exercised on unix only")
+    } else {
+        target_dir.clone()
+    };
+
+    let _ = env.spawn_daemon();
+    let pid1 = env.wait_for_ping(None, Duration::from_secs(15)).await;
+    let client = env.client(false);
+    let outcome = client
+        .upgrade_node(
+            "local".to_string(),
+            UpdateSource::LocalCopy,
+            Some(source_dir.to_string_lossy().to_string()),
+            Some(cand_ver.clone()),
+        )
+        .await
+        .expect("upgrade_node");
+    assert!(outcome.succeeded, "upgrade: {}", outcome.message);
+    assert!(
+        outcome.restarted_daemon,
+        "the candidate must be installed, not reported up to date: {}",
+        outcome.message
+    );
+
+    let pid2 = env.wait_for_ping(Some(pid1), Duration::from_secs(30)).await;
+    assert_ne!(pid1, pid2);
+    let (phase, rolled_back, _) = env
+        .wait_for_upgrade_phase("completed", Duration::from_secs(15))
+        .await;
+    assert_eq!(phase, "completed");
+    assert!(!rolled_back);
+    assert!(
+        std::fs::read(&target_bin).expect("installed target") == cand_bytes,
+        "the target holds the verified candidate"
+    );
+    let prev = {
+        let mut os = target_bin.clone().into_os_string();
+        os.push(".prev");
+        PathBuf::from(os)
+    };
+    assert!(
+        std::fs::read(&prev).expect("read .prev") == running_bytes,
+        ".prev holds the binary that was running before the upgrade"
+    );
+    assert!(
+        !env.data_dir.join("ota-stage").exists()
+            || std::fs::read_dir(env.data_dir.join("ota-stage"))
+                .unwrap()
+                .next()
+                .is_none(),
+        "staged candidates are cleaned up"
+    );
+
+    env.shutdown_cleanly().await;
+}
+
+#[tokio::test]
+async fn v4_c4_migrating_upgrade_from_the_target_dir_installs_the_candidate() {
+    migrating_upgrade_from_the_target_dir_installs_the_candidate("c4", false).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn v4_c5_migrating_upgrade_from_an_alias_of_the_target_dir_installs_the_candidate() {
+    migrating_upgrade_from_the_target_dir_installs_the_candidate("c5", true).await;
 }
 
 #[tokio::test]

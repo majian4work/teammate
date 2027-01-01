@@ -27,29 +27,52 @@ fn write_upgrade_in_progress_marker(
 
 impl TmatedEngine {
     pub(crate) fn resolve_install_bin_dir(&self) -> PathBuf {
-        if is_real_daemon_process()
-            && let Some(parent) = initial_current_exe().and_then(Path::parent)
-        {
-            let parent_str = parent.to_string_lossy();
-            let is_cargo_target = parent_str.ends_with("/target/debug")
-                || parent_str.ends_with("/target/release")
-                || parent_str.ends_with("\\target\\debug")
-                || parent_str.ends_with("\\target\\release");
-            if !is_cargo_target && parent.is_dir() {
-                return parent.to_path_buf();
-            }
-        }
-        if self.config.sandbox_mode {
-            return self.config.data_dir.join("bin");
-        }
+        let running_dir = initial_current_exe()
+            .filter(|_| is_real_daemon_process())
+            .and_then(Path::parent);
+        let explicit_install_dir = std::env::var_os(tmate_protocol::platform::INSTALL_DIR_ENV)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
         let home_dir = dirs::home_dir();
-        let data_local_dir = dirs::data_local_dir();
+        let local_app_data = tmate_protocol::platform::local_app_data_dir();
         let temp_dir = std::env::temp_dir();
-        fallback_install_bin_dir(
-            tmate_protocol::ssh_contract::ContractOs::current(),
-            home_dir.as_deref(),
-            data_local_dir.as_deref(),
-            &temp_dir,
+        upgrade_install_dir(UpgradeInstallDirInputs {
+            sandbox: self.config.sandbox_mode,
+            running_dir,
+            explicit_install_dir: explicit_install_dir.as_deref(),
+            standard_dir: tmate_protocol::platform::standard_install_dir().as_deref(),
+            sandbox_dir: &self.config.data_dir.join("bin"),
+            fallback: &fallback_install_bin_dir(
+                tmate_protocol::ssh_contract::ContractOs::current(),
+                home_dir.as_deref(),
+                local_app_data.as_deref(),
+                &temp_dir,
+            ),
+        })
+    }
+
+    /// When this upgrade moves the install (running copy outside `install_dir`), put the running
+    /// binaries into `install_dir` first so the install keeps them as `.prev`: a failed health
+    /// check then restores the version that was actually running, matching the DB backup it took.
+    pub(crate) fn seed_install_dir_for_upgrade<'a>(
+        &self,
+        install_dir: &Path,
+        names: impl IntoIterator<Item = &'a str>,
+    ) -> std::io::Result<()> {
+        let running_exe = initial_current_exe().filter(|_| is_real_daemon_process());
+        let own_name = running_exe
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str());
+        let image = if cfg!(target_os = "linux") {
+            Some(PathBuf::from("/proc/self/exe"))
+        } else {
+            running_exe.map(Path::to_path_buf)
+        };
+        seed_install_dir_with_running_binaries(
+            running_exe.and_then(Path::parent),
+            own_name.zip(image.as_deref()),
+            install_dir,
+            names,
         )
     }
 
@@ -94,8 +117,8 @@ impl TmatedEngine {
             {
                 candidates.push(parent.to_path_buf());
             }
-            if let Some(home) = dirs::home_dir() {
-                candidates.push(home.join(".local").join("bin"));
+            if let Some(install_dir) = tmate_protocol::platform::standard_install_dir() {
+                candidates.push(install_dir);
             }
             let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
             for dir in candidates {
@@ -113,7 +136,7 @@ impl TmatedEngine {
                 Some((_, dir)) => dir,
                 None => {
                     return Err(format!(
-                        "Could not locate local `{tmated_name}` binary in target/release or ~/.local/bin"
+                        "Could not locate local `{tmated_name}` binary in target/release or the standard install directory"
                     ));
                 }
             }
@@ -2019,6 +2042,18 @@ fi
                 error: Some(format!("create install dir: {e}")),
             };
         }
+        if let Err(e) = self
+            .seed_install_dir_for_upgrade(&install_dir, verified.iter().map(|(n, _)| n.as_str()))
+        {
+            let _ = std::fs::remove_dir_all(&stage_dir);
+            return MeshFrame::CommitBinaryUpgradeAck {
+                succeeded: false,
+                installed_dir: install_dir.to_string_lossy().to_string(),
+                new_version: None,
+                restarting: false,
+                error: Some(format!("keep running binaries for rollback: {e}")),
+            };
+        }
         let mut installed_tmated: Option<PathBuf> = None;
         let mut swapped_bins: Vec<String> = Vec::new();
         for (name, part_path) in &verified {
@@ -2392,6 +2427,21 @@ fi
                 restarting: false,
                 rolled_back: false,
                 error: Some(format!("create install dir: {e}")),
+            };
+        }
+        if let Err(e) = self
+            .seed_install_dir_for_upgrade(&install_dir, verified.iter().map(|(n, _)| n.as_str()))
+        {
+            let _ = std::fs::remove_dir_all(&stage_dir);
+            return MeshFrame::ActivateUpgradeAck {
+                request_id,
+                transfer_id,
+                activated: false,
+                installed_dir: install_dir_str,
+                new_version: None,
+                restarting: false,
+                rolled_back: false,
+                error: Some(format!("keep running binaries for rollback: {e}")),
             };
         }
 
@@ -3463,6 +3513,50 @@ fi
         source_label: &str,
         explicit_target_ver: Option<String>,
     ) -> NodeUpgradeOutcome {
+        // A source directory that is the install directory (or an alias of it) would have its
+        // candidates overwritten when the install directory is seeded with the running binaries.
+        let stage_root = self.config.data_dir.join("ota-stage");
+        let (bins, stage_dir) =
+            match stage_candidates_aliasing_install_dir(bins, install_dir, &stage_root) {
+                Ok(staged) => staged,
+                Err(e) => {
+                    return NodeUpgradeOutcome {
+                        server_id: "local".to_string(),
+                        succeeded: false,
+                        method: method.to_string(),
+                        previous_version: prev_ver,
+                        new_version: None,
+                        restarted_daemon: false,
+                        desktop_updated: false,
+                        desktop_bin_path: None,
+                        message: format!("stage candidates outside {}: {e}", install_dir.display()),
+                        error_code: None,
+                    };
+                }
+            };
+        let outcome = self.install_staged_local_binaries(
+            install_dir,
+            &bins,
+            prev_ver,
+            method,
+            source_label,
+            explicit_target_ver,
+        );
+        if let Some(dir) = stage_dir {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        outcome
+    }
+
+    fn install_staged_local_binaries(
+        &self,
+        install_dir: &Path,
+        bins: &[(String, PathBuf)],
+        prev_ver: Option<String>,
+        method: &str,
+        source_label: &str,
+        explicit_target_ver: Option<String>,
+    ) -> NodeUpgradeOutcome {
         if let Err(err_msg) = check_install_dir_writable(install_dir) {
             return NodeUpgradeOutcome {
                 server_id: "local".to_string(),
@@ -3546,6 +3640,24 @@ fi
                 desktop_bin_path: None,
                 message: "refusing storage_schema downgrade: failed to create fresh pre-downgrade DB backup for rollback"
                     .to_string(),
+                error_code: None,
+            };
+        }
+
+        // Before the hash comparison below, so `changed` is judged against the running version.
+        if let Err(e) =
+            self.seed_install_dir_for_upgrade(install_dir, bins.iter().map(|(n, _)| n.as_str()))
+        {
+            return NodeUpgradeOutcome {
+                server_id: "local".to_string(),
+                succeeded: false,
+                method: method.to_string(),
+                previous_version: prev_ver,
+                new_version: None,
+                restarted_daemon: false,
+                desktop_updated: false,
+                desktop_bin_path: None,
+                message: format!("keep running binaries for rollback: {e}"),
                 error_code: None,
             };
         }
@@ -3743,26 +3855,141 @@ fn validate_prev_binaries_against_recorded_upgrade(
     Ok(())
 }
 
+struct UpgradeInstallDirInputs<'a> {
+    sandbox: bool,
+    /// Directory of the running `tmated` (only when this process really is `tmated`).
+    running_dir: Option<&'a Path>,
+    explicit_install_dir: Option<&'a Path>,
+    standard_dir: Option<&'a Path>,
+    sandbox_dir: &'a Path,
+    fallback: &'a Path,
+}
+
+/// Where a local upgrade writes its binaries and restarts `tmated` from.
+///
+/// A normal upgrade lands where auto-spawn looks first (`TMATE_INSTALL_DIR`, else the standard
+/// install directory, see `tmate_protocol::platform::BinarySearch`), even when the running copy
+/// sits elsewhere, so "upgrade → kill → auto-spawn" always brings back the new version. A
+/// `--sandbox` upgrade replaces its own non-build copy or lands in its data dir, and never
+/// touches the standard install directory.
+fn upgrade_install_dir(inputs: UpgradeInstallDirInputs<'_>) -> PathBuf {
+    let own_copy = inputs.running_dir.filter(|dir| {
+        let dir_str = dir.to_string_lossy();
+        let is_cargo_target = dir_str.ends_with("/target/debug")
+            || dir_str.ends_with("/target/release")
+            || dir_str.ends_with("\\target\\debug")
+            || dir_str.ends_with("\\target\\release");
+        !is_cargo_target && dir.is_dir()
+    });
+    if inputs.sandbox {
+        return own_copy
+            .filter(|dir| {
+                !inputs
+                    .standard_dir
+                    .is_some_and(|std_dir| tmate_protocol::platform::same_dir(dir, std_dir))
+            })
+            .unwrap_or(inputs.sandbox_dir)
+            .to_path_buf();
+    }
+    inputs
+        .explicit_install_dir
+        .or(inputs.standard_dir)
+        .or(own_copy)
+        .unwrap_or(inputs.fallback)
+        .to_path_buf()
+}
+
 fn fallback_install_bin_dir(
     os: tmate_protocol::ssh_contract::ContractOs,
     home_dir: Option<&Path>,
     data_local_dir: Option<&Path>,
     temp_dir: &Path,
 ) -> PathBuf {
-    match os {
-        tmate_protocol::ssh_contract::ContractOs::Windows => {
-            data_local_dir.unwrap_or(temp_dir).join("tmate").join("bin")
-        }
-        tmate_protocol::ssh_contract::ContractOs::Linux => {
-            home_dir.unwrap_or(temp_dir).join(".local").join("bin")
-        }
-    }
+    tmate_protocol::platform::standard_install_dir_for(
+        os,
+        Some(home_dir.unwrap_or(temp_dir)),
+        Some(data_local_dir.unwrap_or(temp_dir)),
+    )
+    .unwrap_or_else(|| temp_dir.to_path_buf())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use tmate_protocol::ssh_contract::ContractOs;
+
+    #[test]
+    fn non_sandbox_upgrade_lands_where_auto_spawn_looks_first() {
+        use tmate_protocol::platform::{BinarySearch, ServiceBinary};
+        let bin = ServiceBinary::Daemon;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let std_dir = tmp.path().join("home/.local/bin");
+        let running = tmp.path().join("opt/tm");
+        let client_dir = tmp.path().join("repo/target/release");
+        for dir in [&std_dir, &running, &client_dir] {
+            std::fs::create_dir_all(dir).expect("mkdir");
+            std::fs::write(dir.join(bin.file_name()), b"old").expect("write old");
+        }
+        let sandbox_dir = tmp.path().join("data/bin");
+        let fallback = tmp.path().join("fallback");
+        let inputs = |sandbox, explicit: Option<&'static str>| {
+            let explicit = explicit.map(|e| tmp.path().join(e));
+            upgrade_install_dir(UpgradeInstallDirInputs {
+                sandbox,
+                running_dir: Some(&running),
+                explicit_install_dir: explicit.as_deref(),
+                standard_dir: Some(&std_dir),
+                sandbox_dir: &sandbox_dir,
+                fallback: &fallback,
+            })
+        };
+
+        // The running copy is outside the standard dir, which holds an old copy: the upgrade
+        // must land (and restart) in the standard dir, where auto-spawn looks first.
+        let landing = inputs(false, None);
+        assert_eq!(landing, std_dir);
+        std::fs::write(landing.join(bin.file_name()), b"new").expect("install new");
+        let spawned = BinarySearch {
+            standard_dir: Some(std_dir.clone()),
+            exe_dirs: vec![client_dir.clone()],
+            path_dirs: vec![running.clone()],
+            ..Default::default()
+        }
+        .resolve(bin, Path::is_file)
+        .expect("auto-spawn target");
+        assert_eq!(std::fs::read(spawned).expect("read"), b"new");
+
+        // TMATE_INSTALL_DIR moves both the landing and the auto-spawn lookup.
+        assert_eq!(inputs(false, Some("custom")), tmp.path().join("custom"));
+        // No standard dir on this host: the running copy is replaced in place.
+        assert_eq!(
+            upgrade_install_dir(UpgradeInstallDirInputs {
+                sandbox: false,
+                running_dir: Some(&running),
+                explicit_install_dir: None,
+                standard_dir: None,
+                sandbox_dir: &sandbox_dir,
+                fallback: &fallback,
+            }),
+            running
+        );
+        // A sandbox upgrade replaces its own copy, never the standard dir (even under another
+        // spelling), and falls back to its data dir.
+        assert_eq!(inputs(true, Some("custom")), running);
+        for alias in [std_dir.clone(), std_dir.join("."), std_dir.join("../bin")] {
+            assert_eq!(
+                upgrade_install_dir(UpgradeInstallDirInputs {
+                    sandbox: true,
+                    running_dir: Some(&alias),
+                    explicit_install_dir: None,
+                    standard_dir: Some(&std_dir),
+                    sandbox_dir: &sandbox_dir,
+                    fallback: &fallback,
+                }),
+                sandbox_dir
+            );
+        }
+    }
 
     #[test]
     fn fallback_install_bin_dir_matches_os_ssh_contract() {

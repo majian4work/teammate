@@ -160,11 +160,10 @@ pub(crate) fn find_local_server_binaries() -> Vec<PathBuf> {
     {
         search_dirs.push(dir.to_path_buf());
     }
-    if let Some(home) = dirs::home_dir() {
-        let local_bin = home.join(".local").join("bin");
-        if !search_dirs.iter().any(|d| d == &local_bin) {
-            search_dirs.push(local_bin);
-        }
+    if let Some(install_dir) = tmate_protocol::platform::standard_install_dir()
+        && !search_dirs.iter().any(|d| d == &install_dir)
+    {
+        search_dirs.push(install_dir);
     }
 
     let mut found = Vec::new();
@@ -299,20 +298,25 @@ pub fn check_storage_schema_downgrade(
     tmate_storage::Store::validate_downgrade_backup(&db_path, target_schema, &backups_dir, None)
 }
 
+/// Copies `src` into a new file at `dst` and flushes it through the handle that wrote it.
+/// Windows rejects `sync_all` (FlushFileBuffers) on a read-only handle with OS error 5, so the
+/// copy must never be reopened read-only just to sync it.
+fn copy_synced(src: &Path, dst: &Path) -> io::Result<()> {
+    let mut reader = std::fs::File::open(src)?;
+    let mut writer = std::fs::File::create(dst)?;
+    io::copy(&mut reader, &mut writer)?;
+    writer.sync_all()
+}
+
 pub(crate) fn atomic_install_binary(src: &Path, dst: &Path) -> std::io::Result<()> {
     let parent = dst.parent().unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(parent)?;
     let file_name = dst.file_name().and_then(|n| n.to_str()).unwrap_or("binary");
     let seq = ATOMIC_INSTALL_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = parent.join(format!(".{file_name}.new.{}.{seq}", std::process::id()));
-    {
-        let mut reader = std::fs::File::open(src)?;
-        let mut writer = std::fs::File::create(&tmp)?;
-        if let Err(e) = io::copy(&mut reader, &mut writer).and_then(|_| writer.sync_all()) {
-            drop(writer);
-            let _ = std::fs::remove_file(&tmp);
-            return Err(e);
-        }
+    if let Err(e) = copy_synced(src, &tmp) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
     }
     #[cfg(unix)]
     {
@@ -354,6 +358,106 @@ pub(crate) fn atomic_install_binary(src: &Path, dst: &Path) -> std::io::Result<(
         return Err(e);
     }
     Ok(())
+}
+
+/// Before an upgrade installs `names` into `install_dir` while the running binaries live in
+/// another directory (the upgrade moves the install, e.g. into the standard install directory),
+/// put each running binary into `install_dir` first. The install that follows then keeps exactly
+/// that version as `<name>.prev`, so a failed health check restores the version that was actually
+/// running (and wrote the DB backup) — never an empty slot or a stale copy that happened to sit in
+/// `install_dir`. Names missing from `running_dir` are left alone. `self_image` names this
+/// process's own binary and where to read its running image from (`/proc/self/exe` on Linux, which
+/// stays readable even after a rebuild overwrote the file on disk).
+pub(crate) fn seed_install_dir_with_running_binaries<'a>(
+    running_dir: Option<&Path>,
+    self_image: Option<(&str, &Path)>,
+    install_dir: &Path,
+    names: impl IntoIterator<Item = &'a str>,
+) -> std::io::Result<()> {
+    let Some(running_dir) = running_dir else {
+        return Ok(());
+    };
+    if tmate_protocol::platform::same_dir(running_dir, install_dir) {
+        return Ok(());
+    }
+    for name in names {
+        let src = match self_image {
+            Some((own_name, image)) if own_name.eq_ignore_ascii_case(name) => image.to_path_buf(),
+            _ => running_dir.join(name),
+        };
+        let dst = install_dir.join(name);
+        if !src.is_file() {
+            continue;
+        }
+        let same_file = std::fs::canonicalize(&src)
+            .ok()
+            .zip(std::fs::canonicalize(&dst).ok())
+            .is_some_and(|(a, b)| a == b);
+        if same_file {
+            continue;
+        }
+        std::fs::create_dir_all(install_dir)?;
+        let seq = ATOMIC_INSTALL_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = install_dir.join(format!(".{name}.seed.{}.{seq}", std::process::id()));
+        let copied = copy_synced(&src, &tmp).and_then(|_| {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))?;
+            }
+            std::fs::rename(&tmp, &dst)
+        });
+        if let Err(e) = copied {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+    }
+    Ok(())
+}
+
+/// Sources to install from, plus the stage directory to remove afterwards.
+pub(crate) type StagedCandidates = (Vec<(String, PathBuf)>, Option<PathBuf>);
+
+/// Copies every candidate that is the same file as its install target (the source directory is
+/// the install directory itself, or an alias of it) into a fresh directory under `stage_root`.
+/// Seeding the install directory with the running binaries would otherwise overwrite the
+/// verified candidate before it is installed. Returns the sources to install from and the stage
+/// directory to remove afterwards, if one was created.
+pub(crate) fn stage_candidates_aliasing_install_dir(
+    bins: &[(String, PathBuf)],
+    install_dir: &Path,
+    stage_root: &Path,
+) -> io::Result<StagedCandidates> {
+    let mut stage_dir: Option<PathBuf> = None;
+    let mut out = Vec::with_capacity(bins.len());
+    for (name, src) in bins {
+        let aliased = std::fs::canonicalize(src)
+            .ok()
+            .zip(std::fs::canonicalize(install_dir.join(name)).ok())
+            .is_some_and(|(a, b)| a == b);
+        if !aliased {
+            out.push((name.clone(), src.clone()));
+            continue;
+        }
+        let dir = match &stage_dir {
+            Some(dir) => dir.clone(),
+            None => {
+                let seq = ATOMIC_INSTALL_SEQ.fetch_add(1, Ordering::Relaxed);
+                let dir = stage_root.join(format!("local-{}-{seq}", std::process::id()));
+                let _ = std::fs::remove_dir_all(&dir);
+                std::fs::create_dir_all(&dir)?;
+                stage_dir = Some(dir.clone());
+                dir
+            }
+        };
+        let staged = dir.join(name);
+        if let Err(e) = copy_synced(src, &staged) {
+            let _ = std::fs::remove_dir_all(&dir);
+            return Err(e);
+        }
+        out.push((name.clone(), staged));
+    }
+    Ok((out, stage_dir))
 }
 
 pub(crate) fn parse_semver_tuple(raw: &str) -> Option<(u64, u64, u64)> {
@@ -1808,6 +1912,206 @@ mod tests {
         buf.extend_from_slice(&sh2);
 
         buf
+    }
+
+    fn write_bin(path: &Path, bytes: &[u8]) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    /// Installs `candidate` into `install_dir` the way an upgrade does (seed, then atomic swap)
+    /// and returns what `.prev` holds afterwards.
+    fn upgrade_into(running: &Path, install: &Path, candidate: &Path) -> Option<Vec<u8>> {
+        seed_install_dir_with_running_binaries(Some(running), None, install, ["tmated"])
+            .expect("seed");
+        atomic_install_binary(candidate, &install.join("tmated")).expect("install");
+        assert_eq!(
+            std::fs::read(install.join("tmated")).unwrap(),
+            std::fs::read(candidate).unwrap()
+        );
+        std::fs::read(binary_prev_path(&install.join("tmated"))).ok()
+    }
+
+    #[test]
+    fn migrating_upgrade_keeps_the_running_binary_as_prev() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let running = tmp.path().join("build");
+        let candidate = tmp.path().join("cand/tmated");
+        write_bin(&running.join("tmated"), b"running-v1");
+        write_bin(&running.join("tmate-runner"), b"runner-v1");
+        write_bin(&candidate, b"candidate-v2");
+
+        // Empty target: without seeding there would be nothing to roll back to.
+        let empty = tmp.path().join("empty");
+        assert_eq!(
+            upgrade_into(&running, &empty, &candidate).as_deref(),
+            Some(&b"running-v1"[..])
+        );
+
+        // Stale leftover in the target: rollback must not restore it.
+        let stale = tmp.path().join("stale");
+        write_bin(&stale.join("tmated"), b"stale-v0");
+        assert_eq!(
+            upgrade_into(&running, &stale, &candidate).as_deref(),
+            Some(&b"running-v1"[..])
+        );
+
+        // Only the names being installed are touched; the running copy is left as it was.
+        assert!(!empty.join("tmate-runner").exists());
+        assert_eq!(
+            std::fs::read(running.join("tmated")).unwrap(),
+            b"running-v1"
+        );
+    }
+
+    #[test]
+    fn install_copies_are_synced_through_their_writable_handle() {
+        // Windows fails `sync_all` on a read-only handle (OS error 5), which aborted migrating
+        // upgrades while seeding the install dir.
+        let src = include_str!("release.rs");
+        let prod = &src[..src.find("#[cfg(test)]").expect("test module")];
+        for line in prod.lines().filter(|l| l.contains("sync_all")) {
+            assert!(
+                !line.contains("File::open") && !line.contains("OpenOptions"),
+                "sync through a reopened handle: {line}"
+            );
+        }
+        let seed = &prod[prod
+            .find("fn seed_install_dir_with_running_binaries")
+            .expect("seed fn")..];
+        let seed = &seed[..seed.find("\n}\n").expect("seed fn end")];
+        assert!(seed.contains("copy_synced(&src, &tmp)"));
+
+        // A read-only running copy (as installed binaries often are) still seeds.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let running = tmp.path().join("run");
+        write_bin(&running.join("tmated"), b"running-v1");
+        let mut perms = std::fs::metadata(running.join("tmated"))
+            .unwrap()
+            .permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(running.join("tmated"), perms).unwrap();
+        let install = tmp.path().join("inst");
+        seed_install_dir_with_running_binaries(Some(&running), None, &install, ["tmated"])
+            .expect("seed");
+        assert_eq!(
+            std::fs::read(install.join("tmated")).unwrap(),
+            b"running-v1"
+        );
+    }
+
+    /// Runs the local-copy install sequence (stage aliases, seed, swap) the way
+    /// `install_local_binaries_atomic` does.
+    fn upgrade_from_source_dir(running: &Path, install: &Path, source_dir: &Path, stage: &Path) {
+        let bins = vec![("tmated".to_string(), source_dir.join("tmated"))];
+        let (bins, stage_dir) =
+            stage_candidates_aliasing_install_dir(&bins, install, stage).expect("stage");
+        seed_install_dir_with_running_binaries(Some(running), None, install, ["tmated"])
+            .expect("seed");
+        for (name, src) in &bins {
+            atomic_install_binary(src, &install.join(name)).expect("install");
+        }
+        if let Some(dir) = stage_dir {
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn candidate_already_in_the_install_dir_survives_seeding() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let running = tmp.path().join("build");
+        write_bin(&running.join("tmated"), b"running-v1");
+        let stage = tmp.path().join("stage");
+
+        // The explicit source directory is the install directory itself.
+        let install = tmp.path().join("inst");
+        write_bin(&install.join("tmated"), b"candidate-v2");
+        upgrade_from_source_dir(&running, &install, &install, &stage);
+        assert_eq!(
+            std::fs::read(install.join("tmated")).unwrap(),
+            b"candidate-v2"
+        );
+        assert_eq!(
+            std::fs::read(binary_prev_path(&install.join("tmated"))).unwrap(),
+            b"running-v1"
+        );
+        assert_eq!(
+            std::fs::read_dir(&stage).unwrap().count(),
+            0,
+            "stage removed"
+        );
+
+        // A distinct source directory is installed from directly, without staging.
+        let other = tmp.path().join("other");
+        write_bin(&other.join("tmated"), b"candidate-v3");
+        let bins = vec![("tmated".to_string(), other.join("tmated"))];
+        let (same, dir) = stage_candidates_aliasing_install_dir(&bins, &install, &stage).unwrap();
+        assert_eq!(same, bins);
+        assert!(dir.is_none());
+
+        // The source directory is an alias (symlink) of the install directory.
+        #[cfg(unix)]
+        {
+            let install = tmp.path().join("inst2");
+            write_bin(&install.join("tmated"), b"candidate-v4");
+            let alias = tmp.path().join("alias");
+            std::os::unix::fs::symlink(&install, &alias).unwrap();
+            upgrade_from_source_dir(&running, &install, &alias, &stage);
+            assert_eq!(
+                std::fs::read(install.join("tmated")).unwrap(),
+                b"candidate-v4"
+            );
+            assert_eq!(
+                std::fs::read(binary_prev_path(&install.join("tmated"))).unwrap(),
+                b"running-v1"
+            );
+        }
+    }
+
+    #[test]
+    fn seeding_reads_the_running_image_and_skips_same_dir_or_missing_files() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let running = tmp.path().join("run");
+        write_bin(&running.join("tmated"), b"rebuilt-on-disk");
+        write_bin(&running.join("tmate-runner"), b"runner-v1");
+        let image = tmp.path().join("image");
+        write_bin(&image, b"actually-running");
+        let install = tmp.path().join("inst");
+        seed_install_dir_with_running_binaries(
+            Some(&running),
+            Some(("tmated", &image)),
+            &install,
+            ["tmated", "tmate-runner", "tmate"],
+        )
+        .expect("seed");
+        assert_eq!(
+            std::fs::read(install.join("tmated")).unwrap(),
+            b"actually-running"
+        );
+        assert_eq!(
+            std::fs::read(install.join("tmate-runner")).unwrap(),
+            b"runner-v1"
+        );
+        assert!(
+            !install.join("tmate").exists(),
+            "absent in running dir: left alone"
+        );
+
+        // In-place upgrade (same directory) and unknown running dir: nothing changes.
+        seed_install_dir_with_running_binaries(
+            Some(&running),
+            Some(("tmated", &image)),
+            &running,
+            ["tmated"],
+        )
+        .expect("same dir");
+        assert_eq!(
+            std::fs::read(running.join("tmated")).unwrap(),
+            b"rebuilt-on-disk"
+        );
+        let other = tmp.path().join("other");
+        seed_install_dir_with_running_binaries(None, None, &other, ["tmated"]).expect("none");
+        assert!(!other.exists());
     }
 
     #[test]
