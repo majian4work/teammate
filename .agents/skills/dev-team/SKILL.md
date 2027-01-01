@@ -53,11 +53,13 @@ When moving work between sessions:
 
 ## 5. Continuous Dogfooding Reflection
 
-Because the dev team runs inside Teammate itself, every member should surface real friction noticed while using
-Teammate (pane dispatch, Team Chat, terminal rendering, workspace switching, Mesh sync, CLI ergonomics, resource use):
+Because the dev team runs inside Teammate itself, every member should surface real friction and UI/UX improvement
+opportunities noticed while using Teammate (pane dispatch, Team Chat, terminal rendering, workspace switching, Mesh sync,
+CLI ergonomics, resource use, visual aesthetics, and mainstream interaction patterns):
 
-- Record only **observed, reproducible pain points** (include what you were doing and what felt slow, fragile, confusing,
-  or redundant — no speculative feature wishlists).
+- Record **observed, real-usage pain points and UI/UX upgrades** (include what you were doing and what felt slow, fragile,
+  confusing, visually dated, awkward vs. mainstream interaction conventions, or redundant — grounded in `docs/DESIGN.md`
+  and `ui-craft`, no speculative bloat).
 - The lead collects these notes in the shared backlog and periodically presents a short, prioritized improvement/subtraction
   digest to the user (**symptom → impact → proposed fix or cut**) for approval before scheduling.
 

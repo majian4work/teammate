@@ -152,10 +152,12 @@ prioritized backlog, hand user-approved items to a coding session (one commit pe
 When using Teammate itself for daily development and multi-agent collaboration (dogfooding), treat every real session as a
 live usability and reliability check:
 
-- **Observe real friction only**: Note concrete issues actually encountered during work across four lenses —
+- **Observe real friction & UX opportunities**: Note concrete observations actually encountered during work across four lenses —
   **usability/workflow friction**, **stability/reliability** (dropped deliveries, stalls, reconnect glitches, resource spikes),
-  **UX & terminal craft** (visual noise, layout/focus/scroll/rendering snags), and **subtraction opportunities**
-  (redundant steps, noisy output, unnecessary chrome). Never invent speculative features.
+  **UI/UX aesthetics & mainstream interaction craft** (visual clarity, modern mainstream aesthetics and interaction patterns —
+  e.g. IM-style chat layout, live activity indicators, ergonomic side rails — plus terminal rendering/focus/scroll polish,
+  always grounded in `docs/DESIGN.md` and `ui-craft`), and **subtraction opportunities**
+  (redundant steps, noisy output, unnecessary chrome). Stay grounded in real usage; never invent speculative bloat.
 - **Periodic synthesis**: At natural batch boundaries or once 3–5 concrete observations accumulate, the lead summarizes
   them for the user as concise proposals (**observed symptom → concrete impact → proposed fix or removal**) for approval
   before scheduling into the backlog. Any proposal changing component ownership or protocol still obeys **§0 Design Change Gate**.
