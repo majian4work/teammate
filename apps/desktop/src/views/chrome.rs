@@ -561,8 +561,34 @@ impl TmateApp {
                 let select_sid = tab_sid.clone();
                 let close_sid = tab_sid.clone();
                 let tab_agent = self.pane_detected_agent(sess);
+                // A split Tab shows the most urgent state of any of its panes, not only the pane
+                // that happens to own the tab button (exited leftovers of a reused tab number are
+                // ignored).
+                let mut tab_panes: Vec<&tmate_domain::PaneRecord> = self
+                    .snapshot
+                    .sessions
+                    .iter()
+                    .filter(|s| {
+                        s.id != sess.id
+                            && s.workspace_id == sess.workspace_id
+                            && s.tab_num == sess.tab_num
+                            && s.status.is_live()
+                            && !Self::is_self_evolve_pane(s)
+                    })
+                    .collect();
+                tab_panes
+                    .sort_by(|a, b| (a.pane_num, a.id.as_str()).cmp(&(b.pane_num, b.id.as_str())));
+                tab_panes.insert(0, sess);
+                let tab_attention = crate::tab_attention_dot(
+                    tab_panes.iter().map(|s| (*s, self.pane_owner_online(s))),
+                );
+                let tab_waits_on_user = matches!(
+                    tab_attention,
+                    Some((_, _, crate::AttentionDotKind::NeedsApproval))
+                );
                 let tab_icon_color = match sess.status {
                     PaneStatus::NeedsApproval | PaneStatus::WaitingCredential => cx.theme().warning,
+                    _ if tab_waits_on_user => cx.theme().warning,
                     PaneStatus::Failed => cx.theme().danger,
                     _ if is_active => cx.theme().foreground,
                     _ => cx.theme().muted_foreground,
@@ -580,32 +606,42 @@ impl TmateApp {
                 let full_addr = self.pane_tab_addr_label(sess);
                 let team_memberships = pane_team_memberships(&self.snapshot.teams, sess);
 
-                let attention_indicator = crate::pane_attention_dot_kind(
-                    sess,
-                    self.pane_owner_online(sess),
-                )
-                .map(|kind| match kind {
-                    crate::AttentionDotKind::NeedsApproval => (
-                        cx.theme().warning,
-                        t(self.locale, TextKey::AgentWaitingApproval).to_string(),
-                    ),
-                    crate::AttentionDotKind::UnreadCompleted => (
-                        cx.theme().primary,
-                        t(self.locale, TextKey::AgentCompletedUnread).to_string(),
-                    ),
-                    crate::AttentionDotKind::ActiveTool => {
-                        let tool = sess.active_tool.as_deref().unwrap_or("");
-                        (
+                let attention_indicator =
+                    tab_attention.map(|(dot_sess, dot_online, kind)| match kind {
+                        crate::AttentionDotKind::NeedsApproval => (
+                            cx.theme().warning,
+                            t(
+                                self.locale,
+                                if dot_sess.status == PaneStatus::WaitingCredential {
+                                    TextKey::PaneStatusWaitingCredential
+                                } else {
+                                    TextKey::AgentWaitingApproval
+                                },
+                            )
+                            .to_string(),
+                            false,
+                        ),
+                        crate::AttentionDotKind::UnreadCompleted => (
+                            cx.theme().primary,
+                            t(self.locale, TextKey::AgentCompletedUnread).to_string(),
+                            false,
+                        ),
+                        crate::AttentionDotKind::Working => (
                             cx.theme().info,
-                            format!("{} {}", t(self.locale, TextKey::AgentRunningTool), tool)
-                                .trim()
-                                .to_string(),
-                        )
-                    }
-                });
+                            match crate::views::agent_activity::working_tool_label(
+                                dot_sess, dot_online,
+                            ) {
+                                Some(tool) => {
+                                    format!("{} {tool}", t(self.locale, TextKey::AgentRunningTool))
+                                }
+                                None => t(self.locale, TextKey::AgentWorkingTooltip).to_string(),
+                            },
+                            true,
+                        ),
+                    });
                 let status_text = attention_indicator
                     .as_ref()
-                    .map(|(_, tip)| tip.clone())
+                    .map(|(_, tip, _)| tip.clone())
                     .unwrap_or_else(|| {
                         let key = match sess.status {
                             PaneStatus::Starting => TextKey::PaneStatusStarting,
@@ -783,15 +819,22 @@ impl TmateApp {
                         cx.theme().mono_font_family.clone(),
                     ))
                     .child(title_el)
-                    .when_some(attention_indicator, |el, (dot_color, _)| {
-                        el.child(
+                    .when_some(attention_indicator, |el, (dot_color, _, working)| {
+                        el.child(if working {
+                            crate::views::render_agent_working_glyph(
+                                ("term-tab-working", idx),
+                                dot_color,
+                                self.locale,
+                            )
+                        } else {
                             div()
                                 .id(("term-tab-attn-dot", idx))
                                 .flex_shrink_0()
                                 .size(px(6.0))
                                 .rounded_full()
-                                .bg(dot_color),
-                        )
+                                .bg(dot_color)
+                                .into_any_element()
+                        })
                     })
                     .child(
                         div()

@@ -16,16 +16,26 @@ pub(crate) enum AgentActivity {
     NeedsApproval,
 }
 
+/// The single classification of "blocked on the user": a tool approval or a credential prompt.
+/// Every indicator (Tab dot, Workspace hint, Team member row) must go through this helper so a
+/// `WaitingCredential` pane never reads as approval in one place and as working in another.
+pub(crate) fn pane_waits_on_user(sess: &PaneRecord, owner_online: bool) -> bool {
+    owner_online
+        && matches!(
+            sess.status,
+            PaneStatus::NeedsApproval | PaneStatus::WaitingCredential
+        )
+}
+
 /// Activity of a single pane. `owner_online` must be false when the owning server is offline,
 /// since its last mirrored record may still claim an in-flight turn.
 pub(crate) fn pane_agent_activity(sess: &PaneRecord, owner_online: bool) -> AgentActivity {
-    if !owner_online {
-        return AgentActivity::None;
-    }
-    match sess.status {
-        PaneStatus::NeedsApproval | PaneStatus::WaitingCredential => AgentActivity::NeedsApproval,
-        _ if sess.is_agent_working() => AgentActivity::Working,
-        _ => AgentActivity::None,
+    if pane_waits_on_user(sess, owner_online) {
+        AgentActivity::NeedsApproval
+    } else if owner_online && sess.is_agent_working() {
+        AgentActivity::Working
+    } else {
+        AgentActivity::None
     }
 }
 
@@ -72,8 +82,7 @@ fn pane_has_attention(
     }
     match kind {
         AttentionKind::Approval => {
-            (owner_online && sess.status == PaneStatus::NeedsApproval)
-                || needs_you.contains(&sess.id)
+            pane_waits_on_user(sess, owner_online) || needs_you.contains(&sess.id)
         }
         AttentionKind::Unread => sess.unread_completed,
     }

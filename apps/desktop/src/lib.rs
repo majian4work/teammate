@@ -2877,30 +2877,48 @@ pub(crate) fn compute_outdated_dev_sync_targets(
 pub(crate) enum AttentionDotKind {
     NeedsApproval,
     UnreadCompleted,
-    ActiveTool,
+    /// The owner reports an in-flight agent turn, whether or not a tool is running right now
+    /// (thinking / streaming a reply has no `active_tool`).
+    Working,
 }
 
-/// `owner_online` gates live agent states (approval / running tool): a mirror from an offline
+/// `owner_online` gates live agent states (approval / working): a mirror from an offline
 /// owner may be stale, so only the persisted unread-completion marker is shown for it.
 pub(crate) fn pane_attention_dot_kind(
     sess: &PaneRecord,
     owner_online: bool,
 ) -> Option<AttentionDotKind> {
-    if owner_online && sess.status == PaneStatus::NeedsApproval {
+    if views::agent_activity::pane_waits_on_user(sess, owner_online) {
         Some(AttentionDotKind::NeedsApproval)
     } else if sess.unread_completed {
         Some(AttentionDotKind::UnreadCompleted)
-    } else if owner_online
-        && sess.is_agent_working()
-        && sess
-            .active_tool
-            .as_deref()
-            .is_some_and(|t| !t.trim().is_empty())
-    {
-        Some(AttentionDotKind::ActiveTool)
+    } else if owner_online && sess.is_agent_working() {
+        Some(AttentionDotKind::Working)
     } else {
         None
     }
+}
+
+/// Indicator of a whole Tab, which may be split into several panes: the highest-priority pane
+/// decides (approval, then unread, then working) and the earlier pane wins ties. Returns that
+/// pane with its owner-online flag so the caller can label it (e.g. the running tool).
+pub(crate) fn tab_attention_dot<'a>(
+    panes: impl IntoIterator<Item = (&'a PaneRecord, bool)>,
+) -> Option<(&'a PaneRecord, bool, AttentionDotKind)> {
+    let rank = |kind: AttentionDotKind| match kind {
+        AttentionDotKind::NeedsApproval => 3,
+        AttentionDotKind::UnreadCompleted => 2,
+        AttentionDotKind::Working => 1,
+    };
+    panes
+        .into_iter()
+        .filter_map(|(sess, online)| {
+            pane_attention_dot_kind(sess, online).map(|kind| (sess, online, kind))
+        })
+        .fold(None, |best, cur| match best {
+            Some(b) if rank(b.2) >= rank(cur.2) => Some(b),
+            _ => Some(cur),
+        })
 }
 
 /// Shorten a raw tool name (e.g. `teammate-tmate_list_panes` -> `list_panes`) for compact Sidebar rows.
@@ -3006,7 +3024,7 @@ mod tests {
     use super::{
         AttentionDotKind, ParsedSshTarget, TmateApp, WorkbenchSnapshot, clean_terminal_tab_title,
         compute_outdated_dev_sync_targets, compute_outdated_release_targets,
-        format_short_tool_label, pane_attention_dot_kind, parse_ssh_command,
+        format_short_tool_label, pane_attention_dot_kind, parse_ssh_command, tab_attention_dot,
     };
     use tmate_domain::{
         DynamicCredentialKind, DynamicCredentialState, PaneRecord, PaneStatus, RuntimeKind,
@@ -3130,7 +3148,7 @@ mod tests {
     }
 
     #[test]
-    fn pane_attention_dot_prioritizes_approval_then_unread_then_active_tool() {
+    fn pane_attention_dot_prioritizes_approval_then_unread_then_working() {
         let mut sess = PaneRecord::default();
         assert_eq!(pane_attention_dot_kind(&sess, true), None);
 
@@ -3144,8 +3162,15 @@ mod tests {
         sess.agent_turn_active = true;
         assert_eq!(
             pane_attention_dot_kind(&sess, true),
-            Some(AttentionDotKind::ActiveTool)
+            Some(AttentionDotKind::Working)
         );
+        // Thinking / streaming a reply between tools: still working (the Lead tab regression).
+        sess.active_tool = None;
+        assert_eq!(
+            pane_attention_dot_kind(&sess, true),
+            Some(AttentionDotKind::Working)
+        );
+        sess.active_tool = Some("Bash".to_string());
 
         sess.unread_completed = true;
         assert_eq!(
@@ -3171,14 +3196,92 @@ mod tests {
         assert_eq!(pane_attention_dot_kind(&sess, false), None);
         assert_eq!(
             pane_attention_dot_kind(&sess, true),
-            Some(AttentionDotKind::ActiveTool)
+            Some(AttentionDotKind::Working)
         );
+        // The turn ended: no indicator even though the pane stays live.
+        sess.agent_turn_active = false;
+        sess.active_tool = None;
+        assert_eq!(pane_attention_dot_kind(&sess, true), None);
 
         assert_eq!(
             format_short_tool_label("teammate-tmate_list_panes"),
             "list_panes"
         );
         assert_eq!(format_short_tool_label("Bash"), "Bash");
+    }
+
+    #[test]
+    fn split_tab_indicator_aggregates_every_pane_of_the_tab() {
+        let pane = |id: &str, pane_num: u32| PaneRecord {
+            id: id.into(),
+            workspace_id: "ws-a".into(),
+            tab_num: 1,
+            pane_num,
+            status: PaneStatus::Running,
+            ..Default::default()
+        };
+        // p1 idle shell owns the tab button; p2 agent is mid-turn.
+        let p1 = pane("pane-1", 1);
+        let mut p2 = pane("pane-2", 2);
+        p2.agent_turn_active = true;
+        let (who, _, kind) = tab_attention_dot([(&p1, true), (&p2, true)]).unwrap();
+        assert_eq!(
+            (who.id.as_str(), kind),
+            ("pane-2", AttentionDotKind::Working)
+        );
+        assert!(tab_attention_dot([(&p1, true), (&p2, false)]).is_none());
+
+        // A later approval outranks an earlier working pane; an earlier pane wins ties.
+        let mut p3 = pane("pane-3", 3);
+        p3.status = PaneStatus::NeedsApproval;
+        let mut p4 = pane("pane-4", 4);
+        p4.status = PaneStatus::WaitingCredential;
+        let (who, _, kind) =
+            tab_attention_dot([(&p1, true), (&p2, true), (&p4, true), (&p3, true)]).unwrap();
+        assert_eq!(
+            (who.id.as_str(), kind),
+            ("pane-4", AttentionDotKind::NeedsApproval)
+        );
+        assert!(tab_attention_dot([(&p1, true)]).is_none());
+
+        // The tab strip renders through this aggregate, never the first pane alone.
+        let chrome = include_str!("views/chrome.rs");
+        assert!(chrome.contains("crate::tab_attention_dot("));
+        assert!(!chrome.contains("crate::pane_attention_dot_kind("));
+    }
+
+    #[test]
+    fn waiting_credential_reads_as_approval_in_every_indicator() {
+        use crate::views::agent_activity::{
+            AgentActivity, AttentionKind, pane_agent_activity, workspace_attention,
+        };
+        let sess = PaneRecord {
+            id: "pane-cred".into(),
+            status: PaneStatus::WaitingCredential,
+            agent_turn_active: true,
+            active_tool: Some("git".into()),
+            ..Default::default()
+        };
+        let none = std::collections::HashSet::new();
+        for online in [true, false] {
+            let approval = online;
+            assert_eq!(
+                pane_attention_dot_kind(&sess, online) == Some(AttentionDotKind::NeedsApproval),
+                approval,
+                "tab dot (online={online})"
+            );
+            assert_eq!(
+                pane_agent_activity(&sess, online) == AgentActivity::NeedsApproval,
+                approval,
+                "workspace / member glyph (online={online})"
+            );
+            assert_eq!(
+                workspace_attention(&[(&sess, online)], &none)
+                    .is_some_and(|(k, _)| k == AttentionKind::Approval),
+                approval,
+                "workspace Needs-you hint (online={online})"
+            );
+        }
     }
 
     #[test]
