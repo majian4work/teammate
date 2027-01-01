@@ -1,0 +1,11 @@
+# Buf module for the Epoch 2 L1/L2/L3 schemas (docs/design/EPOCH2.md §5).
+# L0 stays JSON in src/l0.rs and never appears here.
+version: v2
+modules:
+  - path: proto
+lint:
+  use:
+    - STANDARD
+breaking:
+  use:
+    - WIRE

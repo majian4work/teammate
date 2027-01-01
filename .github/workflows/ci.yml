@@ -49,6 +49,32 @@ jobs:
             "$p" --version
           done
 
+  protocol-codegen:
+    name: Protobuf Schema & Generated Code (buf + buffa, pinned)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: tools/protocol-codegen
+          cache-on-failure: true
+      - name: Cache pinned buf and protoc-gen-buffa
+        uses: actions/cache@v4
+        with:
+          path: target/protocol-tools
+          key: protocol-tools-${{ runner.os }}-${{ hashFiles('tools/protocol-codegen/src/main.rs', 'tools/protocol-codegen/Cargo.lock') }}
+      - name: Lint and test the generator driver
+        run: |
+          cargo fmt --manifest-path tools/protocol-codegen/Cargo.toml -- --check
+          cargo clippy --locked --manifest-path tools/protocol-codegen/Cargo.toml --all-targets -- -D warnings
+          cargo test --locked --manifest-path tools/protocol-codegen/Cargo.toml
+      - name: Schema lint, pins and reproducible generated code
+        run: cargo xtask protocol check
+
   l0-cross-version:
     name: Cross-Version Compat (${{ matrix.os }})
     runs-on: ${{ matrix.os }}

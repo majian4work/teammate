@@ -1,0 +1,18 @@
+[package]
+name = "tmate-protocol-codegen"
+version = "0.0.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "Pinned Protobuf generator driver (`cargo xtask protocol ...`); outside ordinary workspace builds."
+
+# Standalone: never a member of the root workspace, so ordinary builds never compile it.
+[workspace]
+
+[[bin]]
+name = "xtask"
+path = "src/main.rs"
+
+[dependencies]
+sha2 = "0.11"
+toml = "0.8"

@@ -1,0 +1,9 @@
+# Run through `cargo xtask protocol generate`, which supplies the pinned buf and the
+# pinned local protoc-gen-buffa. Never run against a remote plugin.
+version: v2
+plugins:
+  - local: protoc-gen-buffa
+    out: src/generated
+    opt:
+      - file_per_package=true
+      - json=false

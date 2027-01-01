@@ -7283,6 +7283,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tmate-domain",
  "tokio",
+ "toml 0.8.23",
 ]
 
 [[package]]

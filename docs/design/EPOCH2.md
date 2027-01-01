@@ -267,6 +267,12 @@ crates/protocol/
 tools/protocol-codegen/             pinned generator driver, outside normal builds
 ```
 
+Pins (E2-01): `protoc-gen-buffa` `=0.10.0` installed with its published lockfile, and
+Buf CLI `1.76.0` downloaded by the driver and verified against the release SHA-256. The
+workspace `buffa` runtime is added with the first generated code (E2-02) and must then be
+pinned to the same exact version; `cargo xtask protocol check` enforces it. `buf.lock` appears only once the module imports external
+schemas.
+
 `.proto` is the single source of truth for L1–L3. Buffa is the Rust codec, **Buf**
 is the schema compiler and governance tool, and **Bytes** manages buffer ownership.
 Use pinned `buf generate` with a pinned local `protoc-gen-buffa` plugin. This path
@@ -274,8 +280,10 @@ does not require a separate system `protoc`. Pin the matching Buffa runtime, plu
 Buf CLI, imported schemas and formatting tools. Generate in stable path order with
 LF endings and no timestamps or machine paths. Include any required descriptor sidecars.
 
-Proposed developer entry points: `cargo xtask protocol generate` and
-`cargo xtask protocol check`. Only schema authors and the dedicated CI job run them.
+Developer entry points: `cargo xtask protocol generate` and `cargo xtask protocol
+check` (alias in `.cargo/config.toml`; the driver is its own Cargo workspace, excluded
+from the root one). Only schema authors and the dedicated `protocol-codegen` CI job run
+them.
 Ordinary builds compile checked-in Rust without `build.rs` code generation, `buf`,
 `protoc`, a plugin download or a warm build cache. Keep the generator out of ordinary
 workspace builds. Mark generated files as generated in `.gitattributes`. Resolve

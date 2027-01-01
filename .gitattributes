@@ -6,3 +6,4 @@ crates/protocol/snapshots/** text eol=lf
 *.md text eol=lf
 *.yml text eol=lf
 *.yaml text eol=lf
+crates/protocol/src/generated/** linguist-generated=true text eol=lf
