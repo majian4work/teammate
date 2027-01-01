@@ -270,3 +270,13 @@ This log records every user-approved architectural or ownership change governed 
 - **Previous design**: Right inspector was toggled from a top-bar button and switched between `Files` and `Changes` via an internal horizontal tab bar; no built-in synced Todo entity or MCP Todo interface existed.
 - **Reason**: Eliminates one click and redundant secondary tab/toggle chrome via a clean mirrored right rail, and lets users see upcoming work grouped by Agent at a glance while agents maintain todos automatically over MCP.
 - **Approver**: `@majian4work` (user: “不应该用二级tab，应该跟左边active bar一样，直接在右边竖条排列，去掉顶部inspector图标。” / “行，先按这个设计来”)
+
+## 2027-01-01 — Two-Phase Idle Wakeup for Pending Team Reports (60s Human Silence Guard)
+
+- **Decision**: Add a two-phase wakeup mechanism for locally owned panes with undelivered `TeamReportDelivery` / `context` dispatches so unattended agents wake automatically without polling loops:
+  - **Phase 1 (Safe Idle PTY Nudge)**: Only when ALL guards hold simultaneously — (1) locally owned pane has undelivered Team reports / `context` dispatches, (2) pane is `Idle` (not in an active agent turn), (3) `tmate-runner` reports ≥ **60 seconds** of silence since the last real human PTY input (distinguishing human writes from Teammate internal writes) with no uncommitted user draft in progress, and (4) single-flight cooldown per pane — owner `tmated` sends a minimal one-line nudge + CR to PTY so the agent starts a turn and consumes the actual message body from the non-PTY hook queue. If a human is typing, nothing is written to PTY.
+  - **Phase 2 (Native Non-PTY Wakeup)**: Introduce per-runtime wakeup capability tiers (`NativeNonPty` > `IdlePtyWakeup` > `HookQueueOnly`), preferring native non-PTY delivery/wakeup channels (building on `TakeTeamReports` and supported agent control protocols) and falling back to Phase 1 only for runtimes without a native non-PTY wakeup interface.
+- **Previous design**: `2026-12-31 — Non-interrupting Team Replies and Reliable Delivery` prohibited writing any characters to PTY for Team reports, leaving idle unattended agents waiting indefinitely until manual interaction or external polling.
+- **Reason**: Enables reliable unattended multi-agent workflows without losing human input protection (60s silence + empty-draft guard in Phase 1) while transitioning cleanly to zero-PTY native wakeup in Phase 2.
+- **Approver**: `@majian4work` (user: “那可不可以分两阶段。如果完全没有用户输入，先走pty解决一部分问题，这样在无人值守的时候，也不依赖定时巡检。然后第二阶段继续调用完全不依赖pty输入的方案？在0.5.0之前做完这些。”; confirmed `idle_silence_secs = 60`)
+
