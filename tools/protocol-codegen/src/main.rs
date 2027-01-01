@@ -8,7 +8,7 @@
 //! Only schema authors and the dedicated CI job run this. Ordinary builds compile the
 //! checked-in generated Rust and never need Buf, `protoc` or the plugin.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -64,6 +64,10 @@ const BUF_ASSETS: &[(&str, &str, &str, &str)] = &[
 const PROTOCOL_CRATE: &str = "crates/protocol";
 const PROTO_DIR: &str = "proto";
 const GENERATED_DIR: &str = "src/generated";
+/// Buf image (JSON, no source info) of the accepted Epoch 2 schemas that `buf breaking`
+/// compares against, relative to the protocol crate. Before the first Epoch 2 tag it holds
+/// the accepted initial schemas; afterwards, the oldest supported released schemas.
+const BREAKING_BASELINE: &str = "buf-baseline.json";
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -73,15 +77,19 @@ fn main() -> ExitCode {
     let result = match args.as_slice() {
         ["protocol", "generate"] => generate(),
         ["protocol", "check"] => check(),
+        ["protocol", "accept-baseline"] => accept_baseline(),
+        ["protocol", "breaking", "--against-ref", reference] => breaking_against_ref(reference),
         ["protocol", "tools"] => Tools::ensure().map(|t| {
             println!("buf: {}", t.buf.display());
             println!("protoc-gen-buffa: {}", t.plugin_dir.display());
         }),
         _ => {
             eprintln!(
-                "usage: cargo xtask protocol <generate|check|tools>\n\
+                "usage: cargo xtask protocol <generate|check|accept-baseline|breaking --against-ref REF|tools>\n\
                  \n  generate  rewrite {PROTOCOL_CRATE}/{GENERATED_DIR} from {PROTOCOL_CRATE}/{PROTO_DIR}\
-                 \n  check     pins, buf format/lint, clean regeneration matches the checked-in tree\
+                 \n  check     pins, buf format/lint/breaking, clean regeneration matches the checked-in tree\
+                 \n  accept-baseline  rewrite {PROTOCOL_CRATE}/{BREAKING_BASELINE} from the current schemas\
+                 \n  breaking --against-ref REF  buf breaking against the baseline committed at git REF (CI)\
                  \n  tools     install the pinned buf {BUF_VERSION} and protoc-gen-buffa {BUFFA_VERSION}"
             );
             return ExitCode::from(2);
@@ -132,9 +140,25 @@ fn check() -> Result<()> {
     if has_proto_sources(&protocol_crate().join(PROTO_DIR))? {
         tools.buf(&["format", "--diff", "--exit-code"])?;
         tools.buf(&["lint"])?;
-        // `buf breaking` starts once E2-02 accepts the initial schemas as the baseline.
+        if !protocol_crate().join(BREAKING_BASELINE).is_file() {
+            return Err(format!(
+                "missing {PROTOCOL_CRATE}/{BREAKING_BASELINE}; run `cargo xtask protocol accept-baseline` once the schemas are accepted"
+            ));
+        }
+        tools.buf(&["breaking", "--against", BREAKING_BASELINE])?;
     }
     let scratch = ScratchDir::new("check")?;
+    if has_proto_sources(&protocol_crate().join(PROTO_DIR))? {
+        let image = fresh_image(&tools, scratch.path())?;
+        ensure_baseline_is_fresh(&image)?;
+        let violations = layer_violations(&image)?;
+        if !violations.is_empty() {
+            return Err(format!(
+                "schema layers must not import each other (EPOCH2.md §5):\n  {}",
+                violations.join("\n  ")
+            ));
+        }
+    }
     let fresh = render(&tools, scratch.path())?;
     let diffs = diff_trees(&fresh, &generated)?;
     if !diffs.is_empty() {
@@ -146,6 +170,318 @@ fn check() -> Result<()> {
     }
     println!("protocol check passed (buf {BUF_VERSION}, buffa {BUFFA_VERSION})");
     Ok(())
+}
+
+/// Records the current schemas as the `buf breaking` baseline. Changing it is a reviewed
+/// decision: only for accepted, still-unreleased schemas or after a release drops support
+/// for an older Epoch 2 baseline.
+fn accept_baseline() -> Result<()> {
+    if !has_proto_sources(&protocol_crate().join(PROTO_DIR))? {
+        return Err("no .proto sources to accept".into());
+    }
+    let tools = Tools::ensure()?;
+    tools.buf(&["format", "--diff", "--exit-code"])?;
+    tools.buf(&["lint"])?;
+    tools.buf(&["build", "--exclude-source-info", "-o", BREAKING_BASELINE])?;
+    println!("accepted {PROTOCOL_CRATE}/{BREAKING_BASELINE}");
+    Ok(())
+}
+
+/// The current schemas as a Buf JSON image, exactly as `accept-baseline` writes it.
+fn fresh_image(tools: &Tools, scratch: &Path) -> Result<String> {
+    let image = scratch.join("image.json");
+    tools.buf(&[
+        "build",
+        "--exclude-source-info",
+        "-o",
+        &image.to_string_lossy(),
+    ])?;
+    fs::read_to_string(&image).map_err(io_err)
+}
+
+/// The checked-in baseline must be exactly the current schemas: a stale, hand-edited or
+/// shrunken baseline would let later breaks pass `buf breaking` unnoticed.
+fn ensure_baseline_is_fresh(fresh_image: &str) -> Result<()> {
+    let path = protocol_crate().join(BREAKING_BASELINE);
+    let baseline = fs::read_to_string(&path)
+        .map_err(|e| format!("read {PROTOCOL_CRATE}/{BREAKING_BASELINE}: {e}"))?;
+    baseline_matches(&baseline, fresh_image)?
+        .then_some(())
+        .ok_or_else(|| {
+            format!(
+                "{PROTOCOL_CRATE}/{BREAKING_BASELINE} does not match the current schemas; \
+                 run `cargo xtask protocol accept-baseline` and commit it with a \
+                 `{BASELINE_ACCEPTED_TRAILER}: <approver>` trailer"
+            )
+        })
+}
+
+/// Semantic equality of two Buf JSON images (formatting differences are ignored).
+fn baseline_matches(baseline: &str, fresh_image: &str) -> Result<bool> {
+    let parse = |json: &str, what: &str| {
+        serde_json::from_str::<serde_json::Value>(json).map_err(|e| format!("parse {what}: {e}"))
+    };
+    Ok(parse(baseline, BREAKING_BASELINE)? == parse(fresh_image, "buf image")?)
+}
+
+/// Trailer that every commit rewriting the baseline must carry itself (value: approver).
+/// Binding it to the rewriting commit means a trailer elsewhere in the range never
+/// approves a baseline change it did not make.
+const BASELINE_ACCEPTED_TRAILER: &str = "Protocol-Baseline-Accepted";
+
+/// Commits in `range` that rewrite the baseline, with the approvers each one carries.
+fn baseline_commits(range: &str) -> Result<Vec<(String, Vec<String>)>> {
+    let log = git_stdout(&[
+        "log",
+        "--full-history",
+        &format!("--format=%H%x1f%(trailers:key={BASELINE_ACCEPTED_TRAILER},valueonly)%x1e"),
+        range,
+        "--",
+        &format!("{PROTOCOL_CRATE}/{BREAKING_BASELINE}"),
+    ])?
+    .ok_or_else(|| format!("git log {range} failed"))?;
+    Ok(parse_baseline_commits(&log))
+}
+
+fn parse_baseline_commits(log: &str) -> Vec<(String, Vec<String>)> {
+    log.split('\x1e')
+        .filter_map(|record| {
+            let (sha, trailers) = record.trim_start().split_once('\x1f')?;
+            let approvers = trailers
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(str::to_owned)
+                .collect();
+            Some((sha.to_owned(), approvers))
+        })
+        .collect()
+}
+
+/// Every baseline-rewriting commit must name an approver; returns all approvers, or the
+/// commits that lack one.
+fn approve_baseline_commits(commits: &[(String, Vec<String>)]) -> Result<Vec<String>> {
+    let unapproved: Vec<&str> = commits
+        .iter()
+        .filter(|(_, approvers)| approvers.is_empty())
+        .map(|(sha, _)| sha.as_str())
+        .collect();
+    if !unapproved.is_empty() {
+        return Err(format!(
+            "{PROTOCOL_CRATE}/{BREAKING_BASELINE} is rewritten without a \
+             `{BASELINE_ACCEPTED_TRAILER}: <approver>` trailer on the rewriting commit: {}",
+            unapproved.join(", ")
+        ));
+    }
+    let mut approvers: Vec<String> = commits.iter().flat_map(|(_, a)| a.clone()).collect();
+    approvers.sort();
+    approvers.dedup();
+    Ok(approvers)
+}
+
+/// CI gate: compare the candidate schemas with the baseline committed at a trusted git ref
+/// (the PR base or the previous `main`), so a candidate that re-ran `accept-baseline`
+/// cannot pass by comparing against itself.
+fn breaking_against_ref(reference: &str) -> Result<()> {
+    let commit = git_stdout(&["rev-parse", "--verify", &format!("{reference}^{{commit}}")])?
+        .ok_or_else(|| format!("unknown git ref {reference}"))?;
+    let commit = commit.trim();
+    let baseline_path = format!("{PROTOCOL_CRATE}/{BREAKING_BASELINE}");
+    let trusted = git_stdout(&["show", &format!("{commit}:{baseline_path}")])?;
+    let trusted_protos = git_stdout(&[
+        "ls-tree",
+        "-r",
+        "--name-only",
+        commit,
+        "--",
+        &format!("{PROTOCOL_CRATE}/{PROTO_DIR}"),
+    ])?
+    .unwrap_or_default();
+    let has_trusted_protos = trusted_protos.lines().any(|l| l.ends_with(".proto"));
+    let approvers = approve_baseline_commits(&baseline_commits(&format!("{commit}..HEAD"))?)?;
+    let candidate_has_protos = has_proto_sources(&protocol_crate().join(PROTO_DIR))?;
+    let tools = Tools::ensure()?;
+    let scratch = ScratchDir::new("breaking")?;
+    if candidate_has_protos {
+        ensure_baseline_is_fresh(&fresh_image(&tools, scratch.path())?)?;
+    }
+    let Some(trusted) = trusted else {
+        if has_trusted_protos {
+            return Err(format!(
+                "{reference} has schemas but no {baseline_path}; refusing to skip buf breaking"
+            ));
+        }
+        println!(
+            "no trusted baseline at {reference}: schemas are introduced by this change; \
+             buf breaking starts once {baseline_path} is on the base branch"
+        );
+        return Ok(());
+    };
+    if !candidate_has_protos {
+        return Err(format!(
+            "{reference} has accepted schemas but the candidate has none"
+        ));
+    }
+    let against = scratch.path().join("trusted-baseline.json");
+    fs::write(&against, trusted).map_err(io_err)?;
+    let against = against.to_string_lossy();
+    let output =
+        tools.buf_output(&["breaking", "--error-format", "json", "--against", &against])?;
+    let violations = match classify_breaking(
+        output.status.code(),
+        &String::from_utf8_lossy(&output.stdout),
+        &String::from_utf8_lossy(&output.stderr),
+    )? {
+        BreakingOutcome::Passed => {
+            println!("buf breaking passed against {reference} ({commit})");
+            return Ok(());
+        }
+        BreakingOutcome::Violations(violations) => violations,
+    };
+    let err = violations.join("\n");
+    // The baseline is fresh, so a break against the trusted ref means it was rewritten,
+    // and every rewriting commit was approved above. Only rule violations get here: a
+    // Buf failure, a bad image or unreadable input was already a hard error.
+    match accepted_break(&approvers) {
+        Some(approvers) => {
+            println!(
+                "buf breaking differs from {reference}; accepted by {BASELINE_ACCEPTED_TRAILER}: {approvers}"
+            );
+            Ok(())
+        }
+        None => Err(format!(
+            "{err}\nbreaking change against {reference}; an approved break must rewrite \
+             {baseline_path} in a commit carrying a `{BASELINE_ACCEPTED_TRAILER}: <approver>` trailer"
+        )),
+    }
+}
+
+/// Exit status `buf breaking` uses for rule violations ("file annotations"); any other
+/// non-zero status is a Buf, image or input failure.
+const BUF_VIOLATIONS_EXIT: i32 = 100;
+
+#[derive(Debug, PartialEq, Eq)]
+enum BreakingOutcome {
+    Passed,
+    /// One `TYPE path:line: message` per structured Buf diagnostic.
+    Violations(Vec<String>),
+}
+
+/// Classifies `buf breaking --error-format json`. Only exit 100 whose stdout is entirely
+/// well-formed rule diagnostics counts as a compatibility break a trailer may accept;
+/// everything else fails hard.
+fn classify_breaking(code: Option<i32>, stdout: &str, stderr: &str) -> Result<BreakingOutcome> {
+    let failure = |why: &str| {
+        Err(format!(
+            "buf breaking failed ({why}, exit {code:?}); not a rule violation, so no \
+             {BASELINE_ACCEPTED_TRAILER} trailer can accept it\nstdout: {}\nstderr: {}",
+            stdout.trim(),
+            stderr.trim()
+        ))
+    };
+    match code {
+        Some(0) if stdout.trim().is_empty() => return Ok(BreakingOutcome::Passed),
+        Some(0) => return failure("unexpected output on success"),
+        Some(BUF_VIOLATIONS_EXIT) => {}
+        _ => return failure("Buf did not run to completion"),
+    }
+    let mut violations = Vec::new();
+    for line in stdout.lines().filter(|l| !l.trim().is_empty()) {
+        let Ok(serde_json::Value::Object(diag)) = serde_json::from_str(line) else {
+            return failure("non-JSON diagnostic");
+        };
+        let text = |key: &str| diag.get(key).and_then(serde_json::Value::as_str);
+        let (Some(rule), Some(path), Some(message)) = (text("type"), text("path"), text("message"))
+        else {
+            return failure("diagnostic without type, path or message");
+        };
+        let is_rule = !rule.is_empty()
+            && rule
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_');
+        if !is_rule || path.is_empty() || message.is_empty() {
+            return failure("diagnostic is not a Buf rule violation");
+        }
+        let line_no = diag
+            .get("start_line")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        violations.push(format!("{rule} {path}:{line_no}: {message}"));
+    }
+    if violations.is_empty() {
+        return failure("violation exit without diagnostics");
+    }
+    Ok(BreakingOutcome::Violations(violations))
+}
+
+/// A break is accepted only when approved baseline-rewriting commits exist in the range.
+fn accepted_break(approvers: &[String]) -> Option<String> {
+    (!approvers.is_empty()).then(|| approvers.join(", "))
+}
+
+/// `git` stdout in the repository root; `None` when git reports failure.
+fn git_stdout(args: &[&str]) -> Result<Option<String>> {
+    let output = Command::new("git")
+        .args(args)
+        .current_dir(repo_root())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .map_err(|e| format!("failed to start git: {e}"))?;
+    Ok(output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).into_owned()))
+}
+
+/// Layer of a schema file (`teammate/l2/v1/x.proto` -> `l2`).
+fn schema_layer(file: &str) -> Option<&str> {
+    let rest = file.strip_prefix("teammate/")?;
+    let layer = &rest[..rest.find('/')?];
+    (layer.len() == 2 && layer.starts_with('l')).then_some(layer)
+}
+
+/// Cross-layer imports (direct or transitive) in a Buf JSON image, judged from the
+/// descriptors Buf actually parsed rather than from source text.
+fn layer_violations(image_json: &str) -> Result<Vec<String>> {
+    let image: serde_json::Value =
+        serde_json::from_str(image_json).map_err(|e| format!("parse buf image: {e}"))?;
+    let files = image
+        .get("file")
+        .and_then(serde_json::Value::as_array)
+        .ok_or("buf image has no `file` list")?;
+    let mut graph: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for file in files {
+        let name = file
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .ok_or("buf image file without a name")?;
+        let deps = file
+            .get("dependency")
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(serde_json::Value::as_str)
+            .collect();
+        graph.insert(name, deps);
+    }
+    let mut violations = Vec::new();
+    for &file in graph.keys() {
+        let Some(layer) = schema_layer(file) else {
+            continue;
+        };
+        let mut seen = BTreeSet::new();
+        let mut stack = graph[file].clone();
+        while let Some(dep) = stack.pop() {
+            if !seen.insert(dep) {
+                continue;
+            }
+            if schema_layer(dep).is_some_and(|other| other != layer) {
+                violations.push(format!("{file} reaches {dep}"));
+            }
+            stack.extend(graph.get(dep).into_iter().flatten().copied());
+        }
+    }
+    Ok(violations)
 }
 
 /// Runs `buf generate` into `out` and returns the generated tree (may not exist when
@@ -540,21 +876,33 @@ impl Tools {
         })
     }
 
-    /// Runs the pinned `buf` in `crates/protocol` with the pinned plugin first on `PATH`.
-    fn buf(&self, args: &[&str]) -> Result<()> {
+    /// The pinned `buf` in `crates/protocol` with the pinned plugin first on `PATH`.
+    fn buf_command(&self, args: &[&str]) -> Result<Command> {
         let mut paths = vec![self.plugin_dir.clone()];
         paths.extend(std::env::split_paths(
             &std::env::var_os("PATH").unwrap_or_default(),
         ));
         let path: OsString = std::env::join_paths(paths).map_err(|e| e.to_string())?;
-        run(Command::new(&self.buf)
-            .args(args)
+        let mut cmd = Command::new(&self.buf);
+        cmd.args(args)
             .current_dir(protocol_crate())
             .env("PATH", path)
             .env(
                 "BUF_CACHE_DIR",
                 repo_root().join("target/protocol-tools/buf-cache"),
-            ))
+            );
+        Ok(cmd)
+    }
+
+    fn buf(&self, args: &[&str]) -> Result<()> {
+        run(&mut self.buf_command(args)?)
+    }
+
+    /// Runs `buf` capturing its output; failing to start it is an error.
+    fn buf_output(&self, args: &[&str]) -> Result<std::process::Output> {
+        let mut cmd = self.buf_command(args)?;
+        cmd.output()
+            .map_err(|e| format!("failed to start {:?}: {e}", cmd.get_program()))
     }
 }
 
@@ -929,6 +1277,130 @@ mod tests {
                 .unwrap()
                 .contains_key("a.rs")
         );
+    }
+
+    #[test]
+    fn image_layer_check_follows_transitive_descriptor_imports() {
+        let image = r#"{"file":[
+            {"name":"teammate/l1/v1/e.proto","package":"teammate.l1.v1"},
+            {"name":"common/x.proto","dependency":["teammate/l1/v1/e.proto"]},
+            {"name":"teammate/l2/v1/e.proto","dependency":["common/x.proto"]},
+            {"name":"teammate/l3/v1/e.proto","dependency":["common/x.proto", "teammate/l3/v1/f.proto"]},
+            {"name":"teammate/l3/v1/f.proto"}
+        ]}"#;
+        assert_eq!(
+            layer_violations(image).unwrap(),
+            [
+                "teammate/l2/v1/e.proto reaches teammate/l1/v1/e.proto",
+                "teammate/l3/v1/e.proto reaches teammate/l1/v1/e.proto",
+            ]
+        );
+        assert!(
+            layer_violations(r#"{"file":[{"name":"teammate/l2/v1/e.proto"}]}"#)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(layer_violations("{}").is_err());
+        assert_eq!(schema_layer("teammate/l2/v1/e.proto"), Some("l2"));
+        assert_eq!(schema_layer("google/protobuf/any.proto"), None);
+    }
+
+    #[test]
+    fn every_baseline_rewrite_needs_its_own_approver() {
+        let log = "aaa\x1flead\n\x1e\nbbb\x1f\x1e\nccc\x1flead\nuser\n\x1e\n";
+        let commits = parse_baseline_commits(log);
+        assert_eq!(
+            commits,
+            vec![
+                ("aaa".to_owned(), vec!["lead".to_owned()]),
+                ("bbb".to_owned(), vec![]),
+                ("ccc".to_owned(), vec!["lead".to_owned(), "user".to_owned()]),
+            ]
+        );
+        // A trailer on another commit never approves the unapproved rewrite `bbb`.
+        let err = approve_baseline_commits(&commits).unwrap_err();
+        assert!(err.contains("bbb") && !err.contains("aaa"), "{err}");
+        let approved = [commits[0].clone(), commits[2].clone()];
+        assert_eq!(
+            approve_baseline_commits(&approved).unwrap(),
+            vec!["lead".to_owned(), "user".to_owned()]
+        );
+        assert!(approve_baseline_commits(&[]).unwrap().is_empty());
+        assert_eq!(accepted_break(&[]), None);
+        assert_eq!(
+            accepted_break(&["lead".to_owned()]),
+            Some("lead".to_owned())
+        );
+    }
+
+    #[test]
+    fn only_structured_rule_violations_can_be_accepted() {
+        let diag = r#"{"path":"proto/teammate/l1/v1/envelope.proto","start_line":13,"start_column":1,"end_line":23,"end_column":2,"type":"FIELD_NO_DELETE_UNLESS_NUMBER_RESERVED","message":"Previously present field \"9\" was deleted."}"#;
+        assert_eq!(
+            classify_breaking(Some(0), "", "").unwrap(),
+            BreakingOutcome::Passed
+        );
+        assert_eq!(
+            classify_breaking(Some(100), &format!("{diag}\n{diag}\n"), "").unwrap(),
+            BreakingOutcome::Violations(vec![
+                "FIELD_NO_DELETE_UNLESS_NUMBER_RESERVED proto/teammate/l1/v1/envelope.proto:13: \
+                 Previously present field \"9\" was deleted."
+                    .to_owned();
+                2
+            ])
+        );
+        // Real Buf failures (bad trusted image, missing input, crash) fail hard.
+        for (code, stdout, stderr) in [
+            (Some(1), "", "Failure: image contains no files"),
+            (
+                Some(1),
+                "",
+                "Failure: open /tmp/x.json: no such file or directory",
+            ),
+            (
+                Some(1),
+                diag,
+                "Failure: json unmarshal: proto: syntax error",
+            ),
+            (None, "", "killed by signal"),
+            (Some(2), diag, ""),
+            (Some(0), diag, ""),
+            (Some(100), "", "Failure: something else"),
+            (Some(100), "Failure: not json", ""),
+            (Some(100), &format!("{diag}\nFailure: mixed"), ""),
+            (Some(100), r#"{"path":"a.proto","message":"m"}"#, ""),
+            (
+                Some(100),
+                r#"{"path":"a.proto","type":"","message":"m"}"#,
+                "",
+            ),
+            (
+                Some(100),
+                r#"{"path":"a.proto","type":"failure: io","message":"m"}"#,
+                "",
+            ),
+            (
+                Some(100),
+                r#"{"path":"","type":"FIELD_NO_DELETE","message":"m"}"#,
+                "",
+            ),
+            (Some(100), r#"["FIELD_NO_DELETE"]"#, ""),
+        ] {
+            let err = classify_breaking(code, stdout, stderr).unwrap_err();
+            assert!(err.contains(BASELINE_ACCEPTED_TRAILER), "{err}");
+        }
+    }
+
+    #[test]
+    fn baseline_must_equal_the_fresh_image() {
+        let fresh =
+            r#"{"file":[{"name":"teammate/l1/v1/a.proto"},{"name":"teammate/l1/v1/b.proto"}]}"#;
+        let reformatted = "{\n  \"file\": [\n {\"name\": \"teammate/l1/v1/a.proto\"},\n {\"name\": \"teammate/l1/v1/b.proto\"}\n ]\n}\n";
+        assert!(baseline_matches(reformatted, fresh).unwrap());
+        let shrunk = r#"{"file":[{"name":"teammate/l1/v1/a.proto"}]}"#;
+        assert!(!baseline_matches(shrunk, fresh).unwrap());
+        assert!(!baseline_matches("{}", fresh).unwrap());
+        assert!(baseline_matches("not json", fresh).is_err());
     }
 
     #[test]

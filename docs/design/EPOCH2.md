@@ -262,16 +262,35 @@ versions advance independently of the wire epoch.
 crates/protocol/
   proto/teammate/{l1,l2,l3}/v1/     reviewed .proto sources
   buf.yaml, buf.lock, buf.gen.yaml   module, dependencies and generation policy
-  src/generated/{l1,l2,l3}/          committed Rust, never edited by hand
+  buf-baseline.json                 accepted schemas that `buf breaking` compares against
+  src/generated/teammate.l{1,2,3}.v1.rs  committed Rust, never edited by hand
+  src/epoch2.rs                     hand-written `epoch2::{l1,l2,l3}` include wrappers
   src/l0.rs                         independent bootstrap codec
 tools/protocol-codegen/             pinned generator driver, outside normal builds
 ```
 
 Pins (E2-01): `protoc-gen-buffa` `=0.10.0` installed with its published lockfile, and
 Buf CLI `1.76.0` downloaded by the driver and verified against the release SHA-256. The
-workspace `buffa` runtime is added with the first generated code (E2-02) and must then be
-pinned to the same exact version; `cargo xtask protocol check` enforces it. `buf.lock` appears only once the module imports external
-schemas.
+workspace `buffa` runtime (E2-02) is pinned to the same exact version (`=0.10.0`,
+`default-features = false`, `std`); `cargo xtask protocol check` enforces it. `buf.lock`
+appears only once the module imports external schemas.
+
+Skeleton (E2-02): each layer has one `envelope.proto` with a frame-header `Envelope`,
+an open `Kind`, an `Operation` enum holding only `OPERATION_UNSPECIFIED` until its
+catalog is ported (L1 in E2-04, L3 in E2-21/E2-41, L2 in E2-40), and a layer-local
+`Error`/`ErrorCode`. No layer imports another, and body bytes are never a field.
+`crates/protocol/tests/proto_layer_isolation.rs` reads the sources structurally
+(comments and strings tokenized, never matched by line) and the Buf descriptors in
+`buf-baseline.json`, and guards transitive imports on both, every file in
+`src/generated/` against absolute and relative cross-layer paths, L0 and Epoch 1 L2
+never using generated types, and round-trips that keep unknown fields and enum values
+on all three layers. `cargo xtask protocol check` also applies the import rule to a
+fresh Buf image of the current sources. **Stable-ID rule (L1/L3):** a reference field
+(`id`, `*_id`, `*_ids`) names a stable entity (`node`, `workspace`, `pane`, `team`,
+…; never `server_id`); `*_key`/`*_ref`, `*_index` and `*_address` are rejected; a
+display label (`name`, `title`, `label`, `alias`, `slug`, `*_name`, …) only sits next
+to the stable ID it describes (`workspace_name` needs `workspace_id`), never in an
+`Envelope` and never as a map key (`*_by_name`).
 
 `.proto` is the single source of truth for L1–L3. Buffa is the Rust codec, **Buf**
 is the schema compiler and governance tool, and **Bytes** manages buffer ownership.
@@ -292,7 +311,7 @@ conflicts in schemas first, then regenerate, never merge generated logic by hand
 | CI gate | Failure condition |
 |---|---|
 | Schema lint and isolation | `buf lint` fails, L0 depends on generated business types, L2 imports L1/L3, or an import bypasses isolation transitively. |
-| Compatibility | `buf breaking` against every supported **Epoch 2** baseline fails. Before the first tag, use the accepted initial schemas. Never compare Epoch 1 JSON to `.proto`. |
+| Compatibility | `buf breaking` against every supported **Epoch 2** baseline fails. Before the first tag, use the accepted initial schemas. Never compare Epoch 1 JSON to `.proto`. The baseline is `crates/protocol/buf-baseline.json` (WIRE rules); only `cargo xtask protocol accept-baseline` rewrites it, as a reviewed change. CI runs `cargo xtask protocol breaking --against-ref <trusted ref>` (the PR base branch, or the previous commit on push) so a candidate cannot pass by rewriting its own baseline. The checked-in baseline must equal a fresh image of the current schemas (`check` and `breaking` both enforce it, so a stale or shrunken baseline fails), and **every** commit in the range that rewrites it, breaking or not and including the introducing one, must itself carry a `Protocol-Baseline-Accepted: <approver>` trailer; an intentional break then passes against the trusted ref. The trailer only accepts Buf rule violations (exit 100 with structured JSON diagnostics); a Buf failure, a bad trusted image or unreadable input always fails. A ref with neither baseline nor schemas is the introducing change and skips only the `buf breaking` comparison. |
 | Reproducibility | Regenerate in a clean directory and compare the entire tree, including missing, extra and untracked files. Run on schema, runtime, generator, config or generated-file changes. |
 | Native builds | Windows, Linux, macOS and release cross-builds cannot build without generator tools. Test the offline release build after locked dependency fetch. |
 | Behavioral compatibility | Golden frames, real binary pairs, three-node relay, lifecycle and rollback tests below fail. Schema compatibility alone is insufficient. |

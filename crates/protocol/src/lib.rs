@@ -3,6 +3,7 @@
 //! - **L1 (`control`)**: Full management control plane (`ClientEnvelope` / `ClientRequest` / `ClientResponse`).
 //! - **L2 (`data`)**: Data plane (PTY streams, events, Mesh sync, file/diff transfer).
 
+pub mod epoch2;
 pub mod l0;
 pub use l0::*;
 pub mod l2;

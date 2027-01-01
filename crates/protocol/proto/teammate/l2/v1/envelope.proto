@@ -1,0 +1,60 @@
+// L2: tmated <-> tmate-runner (docs/design/EPOCH2.md §1, §1.2, §2, §3).
+//
+// Schema rules (§5): never reuse a field or enum number; reserve deleted numbers and
+// names; use `optional` when absent differs from zero; every enum starts with an inert
+// `*_UNSPECIFIED = 0`; unknown fields are preserved. L2 must never import L1 or L3,
+// directly or transitively (guarded by `crates/protocol/tests/proto_layer_isolation.rs`).
+syntax = "proto3";
+
+package teammate.l2.v1;
+
+// Frame header. PTY output and forwarded agent HTTP travel as the raw frame body, never
+// as a Protobuf `bytes` copy inside a message.
+message Envelope {
+  // Chosen by the sender of a request; the response, errors and cancellation echo it.
+  uint64 request_id = 1;
+  Kind kind = 2;
+  Operation operation = 3;
+  // Stable pane ID (`pane-*`) the frame concerns; never a `pN` address.
+  string pane_id = 4;
+  // Chunked stream the body belongs to (PTY output, agent HTTP).
+  optional uint64 stream_id = 5;
+  // Byte offset of the body within the stream; resume by bytes, not text length.
+  optional uint64 offset = 6;
+  // Last chunk of `stream_id`.
+  bool end_of_stream = 7;
+}
+
+enum Kind {
+  KIND_UNSPECIFIED = 0;
+  KIND_REQUEST = 1;
+  KIND_RESPONSE = 2;
+  // Body is `Error`.
+  KIND_ERROR = 3;
+  // Raw stream chunk addressed by `stream_id` and `offset`.
+  KIND_STREAM = 4;
+  // Cancels `request_id` or `stream_id`; empty body.
+  KIND_CANCEL = 5;
+}
+
+// Runner operations are added when L2 moves to Buffa (E2-40). An unknown value is
+// answered with `ERROR_CODE_UNSUPPORTED`, never mapped to a known operation.
+enum Operation {
+  OPERATION_UNSPECIFIED = 0;
+}
+
+message Error {
+  ErrorCode code = 1;
+  // Human-readable diagnostic; not stable, never parsed.
+  string message = 2;
+}
+
+enum ErrorCode {
+  ERROR_CODE_UNSPECIFIED = 0;
+  ERROR_CODE_UNSUPPORTED = 1;
+  ERROR_CODE_INVALID = 2;
+  ERROR_CODE_TOO_LARGE = 3;
+  ERROR_CODE_NOT_FOUND = 4;
+  ERROR_CODE_UNAVAILABLE = 5;
+  ERROR_CODE_INTERNAL = 6;
+}

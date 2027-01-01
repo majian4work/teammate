@@ -55,6 +55,9 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v6
+        with:
+          # `protocol breaking --against-ref` reads the trusted baseline from git history.
+          fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -74,6 +77,23 @@ jobs:
           cargo test --locked --manifest-path tools/protocol-codegen/Cargo.toml
       - name: Schema lint, pins and reproducible generated code
         run: cargo xtask protocol check
+      # The candidate's own buf-baseline.json is not trusted: compare against the baseline
+      # committed on the PR base, or on the previous tip for pushes.
+      - name: Breaking changes against the trusted baseline
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          if [ -n "$BASE_REF" ]; then
+            ref="origin/$BASE_REF"
+          elif [ -n "$BEFORE" ] && [ "$BEFORE" != "0000000000000000000000000000000000000000" ] \
+            && git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+            ref="$BEFORE"
+          else
+            ref="origin/main"
+          fi
+          echo "trusted baseline ref: $ref"
+          cargo xtask protocol breaking --against-ref "$ref"
 
   l0-cross-version:
     name: Cross-Version Compat (${{ matrix.os }})
