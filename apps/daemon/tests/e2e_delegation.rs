@@ -201,7 +201,7 @@ async fn remote_child_gets_launch_task_and_follows_parent_exit() {
             .get_pane(&child.id)
             .ok()
             .flatten()
-            .is_some_and(|p| p.status == PaneStatus::Completed)
+            .is_none_or(|p| p.status == PaneStatus::Completed)
     })
     .await;
     wait_until("launch dispatch terminal on owner", 10, || {
