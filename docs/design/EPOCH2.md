@@ -265,6 +265,9 @@ crates/protocol/
   buf-baseline.json                 accepted schemas that `buf breaking` compares against
   src/generated/teammate.l{1,2,3}.v1.rs  committed Rust, never edited by hand
   src/epoch2.rs                     hand-written `epoch2::{l1,l2,l3}` include wrappers
+  src/epoch2/hello.rs               L0 JSON Hello/Ack, Foreign classification (E2-03)
+  src/epoch2/frame.rs               layer-tagged frame codec and per-layer limits (E2-03)
+  snapshots/epoch2/                 golden Epoch 2 Hello/Ack/rejection JSON
   src/l0.rs                         independent bootstrap codec
 tools/protocol-codegen/             pinned generator driver, outside normal builds
 ```

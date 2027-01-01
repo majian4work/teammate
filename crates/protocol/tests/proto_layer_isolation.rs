@@ -556,6 +556,8 @@ fn cross_layer_references(source: &str, own: &str) -> Vec<String> {
         match token.as_str() {
             "use" => in_use = true,
             ";" => in_use = false,
+            // `pub(crate)` is visibility; every other `crate` is a path root.
+            "crate" if prev == Some("(") && next == Some(")") => {}
             "crate" | "epoch2" => found.push(format!("`{token}` path")),
             "include" if next == Some("!") => found.push("include!".into()),
             layer
@@ -673,6 +675,68 @@ fn json_planes_never_use_generated_types() {
             assert!(!source.contains(needle), "src/{file} references `{needle}`");
         }
     }
+}
+
+/// Business-layer paths (`l1::`, `super::{l1 as x}`, `crate::..`) plus any use of the
+/// listed identifiers, judged on Rust tokens so spacing, line breaks, comments and strings
+/// neither hide nor fake a reference.
+fn epoch2_plane_references(source: &str, forbidden: &[&str]) -> Vec<String> {
+    let mut found = cross_layer_references(source, "l0");
+    for token in rust_tokens(source) {
+        if forbidden.contains(&token.as_str()) {
+            found.push(format!("`{token}`"));
+        }
+    }
+    found
+}
+
+/// The Epoch 2 Hello is L0: JSON only, readable without generated code (EPOCH2.md §2).
+/// The frame codec is layer-agnostic and may only use the Protobuf runtime generically.
+const HELLO_FORBIDDEN: &[&str] = &["buffa", "generated", "prost"];
+const FRAME_FORBIDDEN: &[&str] = &["generated", "prost"];
+
+#[test]
+fn epoch2_hello_and_frame_never_reference_business_layers() {
+    let dir = crate_dir().join("src").join("epoch2");
+    for (file, forbidden) in [("hello.rs", HELLO_FORBIDDEN), ("frame.rs", FRAME_FORBIDDEN)] {
+        let source = fs::read_to_string(dir.join(file)).unwrap();
+        let found = epoch2_plane_references(&source, forbidden);
+        assert!(found.is_empty(), "src/epoch2/{file}: {found:?}");
+    }
+}
+
+#[test]
+fn epoch2_plane_scan_catches_path_bypasses() {
+    for leaked in [
+        "use super::{l1 as peer};",
+        "use super::super::{self, l3};",
+        "type E = super :: super :: l2 :: Envelope;",
+        "use crate::epoch2::l1::Envelope;",
+        "let x: ::buffa::bytes::Bytes;",
+        "use buffa as b;",
+        "use super::super::generated;",
+        "let k = r#l3::Kind::A;",
+        "use crate as root;",
+        "pub(in crate::l1) fn f() {}",
+    ] {
+        assert!(
+            !epoch2_plane_references(leaked, HELLO_FORBIDDEN).is_empty(),
+            "{leaked}"
+        );
+    }
+    for clean in [
+        "use super::frame::{Layer, read_full};",
+        "// the Hello never uses buffa or l1::Envelope",
+        "let s = \"crate::l1::generated\";",
+        "let l1_limits = 3; let buffa_free = true;",
+        "pub(crate) fn read_full() {}",
+    ] {
+        assert!(
+            epoch2_plane_references(clean, HELLO_FORBIDDEN).is_empty(),
+            "{clean}"
+        );
+    }
+    assert!(epoch2_plane_references("fn f<M: buffa::Message>() {}", FRAME_FORBIDDEN).is_empty());
 }
 
 // ---------------------------------------------------------------------------------------

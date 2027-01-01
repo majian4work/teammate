@@ -1,0 +1,6 @@
+{
+  "app_version": "0.6.0",
+  "epoch": 2,
+  "kind": "unsupported",
+  "message": "foreign protocol epoch: this peer speaks Epoch 2 (Teammate 0.6.0); reinstall over SSH"
+}

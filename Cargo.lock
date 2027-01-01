@@ -7317,6 +7317,7 @@ name = "tmate-protocol"
 version = "0.5.0"
 dependencies = [
  "buffa",
+ "bytes",
  "chrono",
  "dirs 6.0.0",
  "serde",

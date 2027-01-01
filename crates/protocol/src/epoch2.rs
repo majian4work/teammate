@@ -3,7 +3,13 @@
 //! The code is generated from `crates/protocol/proto/teammate/*/v1` by
 //! `cargo xtask protocol generate` and committed under `src/generated/`; never edit it by
 //! hand. These modules are separate from the Epoch 1 JSON types in this crate and are not
-//! on any wire yet (E2-03 introduces the frames). L0 stays JSON and never uses them.
+//! on any wire yet. L0 stays JSON and never uses them.
+//!
+//! [`hello`] is the Epoch 2 L0 Hello/Ack and cross-epoch classification; [`frame`] is the
+//! layered frame codec used after the Hello. Neither is wired into a connection yet.
+
+pub mod frame;
+pub mod hello;
 
 /// L1: Desktop/CLI <-> local `tmated`.
 #[allow(clippy::all, clippy::pedantic, missing_docs)]

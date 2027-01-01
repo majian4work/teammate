@@ -1,0 +1,48 @@
+{
+  "kind": "control_hello_ack",
+  "plane": "l0",
+  "epoch": 2,
+  "pid": 1717,
+  "node_id": "node-0123abcd",
+  "app_version": "0.6.0",
+  "build": {
+    "commit": "0123456789ab",
+    "target": "x86_64-unknown-linux-gnu"
+  },
+  "layers": [
+    {
+      "layer": 0,
+      "min": 1,
+      "max": 1,
+      "max_frame_len": 16777216,
+      "max_header_len": 65536
+    },
+    {
+      "layer": 1,
+      "min": 1,
+      "max": 1,
+      "max_frame_len": 16777216,
+      "max_header_len": 65536
+    }
+  ],
+  "capabilities": [
+    "delta_push"
+  ],
+  "session": {
+    "l0": {
+      "layer": 0,
+      "version": 1,
+      "max_frame_len": 16777216,
+      "max_header_len": 65536
+    },
+    "business": {
+      "layer": 1,
+      "version": 1,
+      "max_frame_len": 16777216,
+      "max_header_len": 65536
+    },
+    "capabilities": [
+      "delta_push"
+    ]
+  }
+}
