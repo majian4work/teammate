@@ -16,3 +16,11 @@ release_tag = ""
 epoch = 1
 added_date = "2026-12-30"
 notes = "Pre-v0.4.0 Epoch 1 baseline (L3 serde(flatten) extra + CausalEvent envelope extra_json); replace with v0.4.0 tag after release."
+
+[[baseline]]
+id = "v0.5.0"
+git_ref = "876e3f71fe60b345e2f83d1de53b1c43f9e245b3"
+release_tag = "v0.5.0"
+epoch = 1
+added_date = "2027-01-02"
+notes = "First tagged Epoch 1 release (Right Tool Rail & Todo panel, cross-machine SSH agent relay on Linux/Windows, tmate upgrade CLI, Team Chat history & idle wakeup, storage/Mesh perf fixes)."
