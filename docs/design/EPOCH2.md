@@ -196,6 +196,14 @@ does not interpret MCP JSON. Keep hook replay, cancellation and delivery confirm
 separate from framing. A successful local write is not proof that an agent read or
 acted on the reply. No timeout, retry or unsupported capability permits PTY injection.
 
+**Transient relays keep their contract.** The existing L3 capability `ssh_agent_relay`
+(`SshAgentRelay` / `SshAgentRelayResult` / `SshAgentClose`, `docs/design/todo/SSH_AGENT_RELAY.md`)
+is a request/response stream, not replicated state: frames are never persisted, replayed
+or relayed through a third node, the provider keeps its message-type allowlist (list
+identities, sign, `session-bind`/`query`), and a missing capability, closed stream or
+timeout fails the agent request closed instead of falling back to another source. The
+Epoch 2 schema carries the agent message as an explicit raw body and keeps these rules.
+
 ## 4. Persistence and replication
 
 Replacing `write_frame` alone would leave `CausalEvent.payload_json` and the JSON
@@ -221,6 +229,32 @@ history and pairing material. Validate counts, references and replay against the
 source. Unmapped records or unknown legacy extensions block conversion with a diagnostic;
 never silently discard them. Switch databases only after validation. Storage schema
 versions advance independently of the wire epoch.
+
+**Carry the Epoch 1 storage guarantees forward** (present on the `v0.5.0` baseline):
+
+- **Todo (schema v2).** `todos` rows are keyed by stable `todo-*` IDs; deletion is a
+  tombstone (`deleted = 1`) that wins by HLC regardless of arrival order; a local
+  write appends its causal event and the projection in one IMMEDIATE transaction, and a
+  remote `todo` event is stored and projected in one transaction so the version vector
+  never advances past a failed projection (`crates/storage/src/todos.rs`). Opening a v1
+  DB creates `todos` and replays logged `todo` events in the same transaction as the
+  schema tag (`crates/storage/src/lib.rs`, `SCHEMA_VERSION = 2`). The converter must
+  preserve tombstones, validate the replayed projection against the causal log, write
+  the snapshot watermark atomically with the data it describes, and publish a change
+  that touches several entities in one transaction.
+- **Causal log reads.** Keep the covering indexes `idx_causal_events_type_entity_origin`
+  and `idx_causal_events_type` (`crates/storage/src/causal_log.rs`) and per-origin range
+  reads (`origin_node_id = ? AND origin_seq BETWEEN ? AND ?`); never scan the whole log
+  to answer a version-vector diff.
+- **Bounded sync chunks.** Anti-entropy sends at most `MAX_SYNC_BATCH_BYTES` (4 MiB)
+  per batch, reading storage only up to that budget (`crates/mesh-sync/src/sync_batch.rs`).
+  A single event is capped by `check_causal_event_size` (`MAX_CAUSAL_EVENT_WIRE_BYTES`,
+  one frame) at write time, so an oversized Team Chat message or bot rule is rejected
+  when sent instead of stalling replication.
+- **Partial apply.** When one event of a batch fails, later events of the **same
+  origin** are not stored (the vector must not cross the hole) while other origins'
+  committed events are still counted and projected (`apply_causal_batch_counted`,
+  `crates/mesh-sync/src/lib.rs`). A partial Reject never drops committed projections.
 
 ## 5. Schema ownership and reproducible builds
 
@@ -311,6 +345,13 @@ historical fixtures and retire compatibility code only at the documented sunset.
   restart, container replacement, unavailable engine and unreachable hook endpoint.
   Verify the surviving session, correct path mapping, no host fallback and no
   cross-pane delivery. Test workspaces sharing a directory but not a container.
+- **SSH agent relay on Windows:** the Windows consumer shipped in `v0.5.0`
+  (`a0c082f`, `apps/daemon/src/ssh_relay/win_pipe.rs`). Epoch 2 must keep its
+  behaviour: a per-activation named pipe with an owner-SID DACL that rejects remote
+  clients, pane-scoped injection of only the exact listening endpoint, and fail closed
+  when the pipe, provider or capability is gone. Git for Windows' bundled MSYS `ssh`
+  stays an explicitly deferred boundary (`docs/design/todo/SSH_AGENT_RELAY.md`
+  Phase 2) rather than a guessed client.
 - **Recovery:** rehearse a foreign epoch, unavailable daemon, failed conversion,
   failed first activation and SSH/local restore in isolated sandboxes. Verify no
   auto-spawn loop, no silently closed runner and no lost pending record.
@@ -324,3 +365,301 @@ historical fixtures and retire compatibility code only at the documented sunset.
 References: [Buffa build and view guide](https://github.com/anthropics/buffa/blob/v0.10.0/docs/guide.md),
 [Buf breaking checks](https://buf.build/docs/breaking/),
 [Protobuf evolution](https://protobuf.dev/programming-guides/proto3/#updating).
+
+---
+
+Sections 8–11 refine §§2, 6 and 7 into implementation specifications. They do not change
+the approved codec, framing or cutover decisions above.
+
+**Code baseline.** The Epoch 1 baseline for this work is the released `v0.5.0` tag
+(`876e3f7`); real-binary and cost fixtures run against that tag. Line numbers marked `af2161c`
+were taken on the earlier design baseline; the named symbols are the anchors, the
+numbers are starting points. Since `af2161c` the baseline gained (or already had):
+
+| Item | Where (`v0.5.0`) | Relevance |
+|---|---|---|
+| `ClientResponse::Pane(Box<PaneRecord>)` | `crates/protocol/src/lib.rs` | single-record reply that §9 mutating RPCs return instead of a snapshot |
+| Storage schema v2 (Todo projection) | `crates/storage/src/{lib,todos}.rs` | §4 converter input; §9.3 Todo row |
+| L0 golden snapshots per path | `crates/protocol/snapshots/l0/{ipc_control,mesh,runner}_*.json` | §8 Epoch-1-readable rejection shapes |
+| `pinned_bootstrap` L3 capability | `MESH_CAP_PINNED_BOOTSTRAP` (`crates/domain/src/lib.rs`), `ExecuteRemoteBootstrap.expected_node_id` | §8 same-epoch forwarding rule |
+| `ssh_agent_relay` L3 capability (Phase 1 backend; Desktop source selection; Phase 2 Windows named-pipe consumer) | `apps/daemon/src/ssh_relay/` (Windows: `win_pipe.rs`) | §3 transient contract; §7 Windows consumer criteria |
+| `causal_events` covering indexes, bounded `sync_batch`, partial apply | `crates/storage/src/causal_log.rs`, `crates/mesh-sync/src/sync_batch.rs` | §4 |
+| Team idle wakeup | `apps/daemon/src/idle_wakeup.rs` | §9.3 signal `pane.idle_wakeup`; §1.2 continuity |
+| Team Chat / causal event size limit | `check_causal_event_size` (`crates/storage/src/causal_budget.rs`), used by `apps/daemon/src/team.rs` | §2 frame limits; rejected at send, not during sync |
+
+## 8. Cross-epoch handshake and Foreign classification
+
+Both epochs begin a connection with a `u32be length | UTF-8 JSON` frame carrying
+`epoch`. That shared first frame is the **only** point where the two epochs interact.
+Neither side sniffs codecs, retries another encoding or continues after a mismatch.
+
+**Epoch 2 Hello shape.** Keep the Epoch 1 discriminators in the first JSON object
+(`plane: "l0"`, `epoch`, and the `type`/`kind` tag of the matching Epoch 1 Hello
+for local IPC, Mesh and runner), so an Epoch 1 reader deserializes it and reaches its
+existing epoch check instead of a generic parse failure. New Epoch 2 Hello fields are
+additive. This shape is frozen for the lifetime of Epoch 2 L0 and covered by a
+golden snapshot.
+
+**Epoch 1 peer reading an Epoch 2 Hello** (existing code, no Epoch 1 release needed):
+
+| Path | Epoch 1 behaviour (anchors at `af2161c`; e.g. `handle_l0_request` is `apps/daemon/src/lib.rs:2854`, `probe_l0_hello` is `crates/client/src/lib.rs:207` at `v0.5.0`) |
+|---|---|
+| Local IPC server | `handle_l0_request` answers `Unsupported` "foreign protocol epoch" (`apps/daemon/src/lib.rs:2828`). |
+| Local client | `probe_l0_hello` maps epoch mismatch, parse error or EOF to `ProtocolMismatch { foreign: true }` and does not respawn (`crates/client/src/lib.rs:197–232`). |
+| Mesh | `HelloAck`/`Hello` epoch mismatch marks the peer Foreign, "needs update over SSH" (`crates/mesh-sync/src/lib.rs:950, 1062, 1120, 1725`). |
+| Runner | Runner rejects a foreign `Hello` (`apps/runner/src/lib.rs:1033`); daemon rejects a foreign `HelloAck` (`apps/daemon/src/lib.rs:2011`). |
+| Upgrade health probe | Fails on an unexpected epoch (`apps/daemon/src/main.rs:182`). |
+
+**Epoch 2 peer receiving the first frame.** Read at most the Hello limit (64 KiB) with
+a short deadline. Then:
+
+1. Length invalid, not JSON, or no `epoch` (parsed as `0`): Foreign.
+2. `epoch != 2`, including any Epoch 1 request sent without a Hello (Epoch 1 short L1
+   connections send a `ClientRequest` directly): Foreign.
+3. On Foreign, reply once with an Epoch-1-readable JSON rejection (`L0Response::Unsupported`
+   shape for IPC, the Mesh/runner `Unsupported` or `Error` shape otherwise), then close.
+   Never send a layered frame, open business state, or mark the peer paired.
+
+**Classification and recovery.**
+
+- A Foreign result is terminal for the connection and distinct from transport errors.
+  Local clients show the existing incompatible-daemon notice and stop. No auto-spawn loop
+  when a process answered; Desktop subscription reconnect must not retry (today:
+  `apps/desktop/src/app/panes.rs:994–1142` stops on `ProtocolMismatch`).
+- Mesh records the peer as `ServerStatus::Foreign` with the reported version when
+  available. The only offered action is **Reinstall via SSH** (§6). Mesh never tries to
+  upgrade a Foreign peer.
+- Epoch 2 `tmated` refuses Epoch 1 runners (§6 step 2) with the same rule. It never
+  kills the old runner.
+- A cross-epoch probe never carries a join token and never changes pairing or trust
+  material; its only outcome is Foreign plus the SSH reinstall offer.
+- Same-epoch delegated bootstrap keeps the `pinned_bootstrap` rule: a node forwards
+  `ExecuteRemoteBootstrap` only after the HelloAck on the same NodeId-pinned TLS stream
+  proves the expected `NodeId`; otherwise it refuses and never falls back to an
+  unpinned path.
+
+**Tests** (both directions, real binaries from `ci/compat-baselines.toml` for Epoch 1):
+
+- Golden JSON for every Epoch 2 Hello/Ack and each Foreign rejection frame, pinned per
+  path (IPC, Mesh, runner) next to the existing Epoch 1 snapshots, and each decoded by
+  the oldest supported Epoch 1 reader.
+- Epoch 1 client/Desktop → Epoch 2 daemon, and Epoch 2 client → Epoch 1 daemon: Foreign
+  within one round trip, no spawn, no hang, exit code and message asserted.
+- Epoch 1 ↔ Epoch 2 Mesh in both dial directions: Foreign status, no pairing change,
+  no data frames exchanged.
+- Epoch 1 runner ↔ Epoch 2 daemon: reject, runner stays alive.
+- Fuzz the first frame: truncated length, oversized length, non-JSON, JSON without
+  `epoch`, valid Epoch 1 `ClientRequest` without Hello. Each yields Foreign or a bounded
+  close, never a panic, allocation above the limit, or an unbounded read.
+
+## 9. L1 native Delta Push
+
+### 9.1 Current behaviour (`af2161c`, unchanged in `v0.5.0`)
+
+- The daemon has one ordered event log. `emit_event` (`apps/daemon/src/lib.rs:1599`)
+  assigns a monotonic `seq` under the history lock, keeps the last 1,000 events
+  (`lib.rs:626`) and broadcasts them. The revision is that `seq`.
+- `Subscribe { since_revision, expected_instance_id, visible_panes }` replays retained
+  events, or sends `Resync` with `daemon_restarted`, `revision_ahead_of_daemon`,
+  `revision_evicted_from_buffer`, `revision_gap_detected` or `event_stream_lagged`
+  (`lib.rs:3985–4091`).
+- Events are untyped: `DaemonEvent { seq, timestamp, event_type: String, entity_id,
+  summary, payload: serde_json::Value }` (`crates/protocol/src/lib.rs:1221`). About 50
+  `event_type` strings are emitted across handlers, Team, dispatch and Mesh code.
+- Desktop applies only `dispatch.updated` directly. Bootstrap progress and
+  `workspace.files_changed` are handled as signals. **Every other event triggers a
+  full coalesced `fetch_snapshot`** (`apps/desktop/src/app/panes.rs:1258–1326`, refresher
+  `panes.rs:1167–1198`), which runs up to 12 RPCs (`apps/desktop/src/lib.rs:2537–2560`).
+  In addition, 29 call sites run `refresh_async` (`panes.rs:286`) after local actions.
+- There is **no periodic full-snapshot polling**. Remaining timers are a 30 s file-watch
+  lease renewal (`apps/desktop/src/app/workspaces.rs:430`), upgrade-status polling
+  during an upgrade (`apps/desktop/src/app/servers.rs`), and the CLI child-wait deadline
+  (`apps/cli/src/main.rs:2544`). They are not snapshot polling and stay unless noted.
+
+### 9.2 Target contract
+
+1. **One revision stream per daemon instance.** Keep one monotonic `u64` revision and the
+   `instance_id`. Each delta carries exactly one revision. The retained history is
+   bounded by count **and** bytes.
+2. **Snapshot then tail.** A client loads the core snapshot tagged with the revision it
+   reflects, then subscribes from that revision. Deltas are idempotent, so overlap
+   between the snapshot and replayed deltas is harmless.
+3. **Whole-entity deltas.** `Upsert` carries the full current record keyed by stable ID;
+   `Remove` carries only the ID. No field patches, no ordering across entities beyond
+   revision order. Apply only if the delta revision is newer than the entity's last
+   applied revision.
+4. **Resync keeps its reasons.** On any of the five reasons above, the client drops its
+   cursor, refetches the core snapshot, resubscribes from its revision and re-requests
+   visible pane catch-up (today `panes.rs:1400–1410`). Resync is the **only** path
+   that fetches a full snapshot after startup.
+5. **Typed catalog.** Replace `event_type` strings and the JSON payload with a Protobuf
+   `oneof` in `teammate.l1.v1`. Unknown variants from an N peer are skipped by an N−1
+   client and advance the cursor. A catalog the client cannot interpret at all is a
+   version negotiation failure, not a Resync loop.
+6. **Remote entities use the same path.** Records replicated over L3 are persisted by
+   the receiving owner or mirror and emitted as the same local deltas. `mesh.synced`
+   and `mesh.mirror_reconciled` no longer mean "refetch everything".
+
+### 9.3 Delta catalog
+
+| Entity (stable ID) | Delta | Replaces `event_type` today | Core snapshot |
+|---|---|---|---|
+| Server (`NodeId`) | Upsert / Remove | `server.added`, `server.updated`, `server.removed`, `server.probed`, `server.ssh_probed`, `server.aliases_updated`, `server.bootstrap`, `mesh.peer_joined` | yes |
+| Workspace (`ws-*`) including layout and Lead Pane | Upsert / Remove | `workspace.created`, `workspace.updated`, `workspace.renamed`, `workspace.scanned`, `workspace.layout_updated`, `workspace.checkpoint_policy`, `workspace.deleted`, `self_evolve.*` | yes |
+| Pane (`pane-*`) including working state | Upsert / Remove | `pane.created`, `pane.created_remote`, `pane.updated`, `pane.hook_event`, `pane.stopped`, `pane.exited`, `pane.restored`, `pane.retired`, `runner.reattached`, `runner.conflict` | yes |
+| Team (`team-*`) including members | Upsert / Remove | `team.deleted`, Team membership changes | yes |
+| Team message (message ID) | Append | `team.message_created` | no; applied only to loaded history |
+| Team report (ID) | Upsert | `team.report_updated` | no |
+| Dispatch (ID) | Upsert | `dispatch.updated` (already typed) | no; see §10 |
+| Todo (`todo-*`) | Upsert / Remove (tombstone) | `todo.updated` | no; Todo panel (Desktop Phase 2, shipped in `v0.5.0`) |
+| Approval (ID) | Upsert / Resolve | `approval.created`, `approval.resolved`, `team.chain_approval_requested` | yes (pending only) |
+| Daemon status | Upsert | `daemon.status` | yes |
+| Incompatible peer summary | Upsert | part of Mesh sync | yes (summary) |
+| Environment/dotenv, credentials, shared settings, bots | **Invalidate** (ID only) | `env.dotenv_updated`, `credentials.updated`, `credential.toggled`, `bot.updated`, `bot.deleted`, `bot.run` | no; §10 |
+
+Signals that are not entity state stay separate and are not replayed into a snapshot:
+`PaneOutputAvailable` / `PaneOutput`, workspace file invalidation, bootstrap and upgrade
+progress, `update.checked`, `pane.idle_wakeup`, `team.hop_guard_blocked` and user
+notifications (today's banner selection in `panes.rs:1310–1320`). Notifications carry a
+localizable code plus arguments, not preformatted text. `test.marker` stays test-only.
+
+### 9.4 Client changes
+
+- Delete the "any other event → `need_snapshot_refresh`" branch (`panes.rs:1303–1324`)
+  and the snapshot fallback on malformed dispatch payloads. Keep the coalesced refresher
+  (`panes.rs:1167–1198`) for Resync only.
+- Remove `refresh_async` after local actions. A mutating RPC either returns the updated
+  record or relies on its delta; it never triggers a snapshot.
+- Stage 2 startup (`apps/desktop/src/lib.rs:2369–2390`) stops refetching the full
+  snapshot. It loads only the data for the visible view (§10).
+- CLI waits (`apps/cli/src/main.rs:2540–2560`) apply pane and dispatch deltas instead
+  of re-listing panes and dispatches on each event.
+- The 30 s file-watch lease is a liveness lease, not polling. It may later be tied to
+  the subscription lifetime through `UpdateSubscription`; until then it stays.
+
+### 9.5 Tests
+
+- Daemon: each catalog entry is emitted exactly once per committed change, with the
+  record read after commit; no delta for an aborted transaction.
+- Snapshot/tail race: a change committed between snapshot and subscribe is applied once
+  and the client converges to the owner state.
+- Each Resync reason produces one snapshot fetch and no event loss; an event burst
+  above the history limit ends in Resync, not a stall.
+- N−1 client with an unknown delta variant advances and stays converged.
+- Regression guard: a static test fails if Desktop maps a non-Resync delta to a
+  full-snapshot fetch, or calls `refresh_async` from an action handler.
+- Cost: compare RPC count, bytes and UI-thread time per change against the `v0.5.0`
+  tag (`876e3f7`) on a trace with 20 panes and 3 servers (§7 Cost).
+
+## 10. On-demand low-frequency panels
+
+The core snapshot contains only data needed by always-visible chrome: status, servers,
+workspaces, panes, teams, pending approvals and the incompatible peer summary.
+Everything else loads on the **visible edge** of the view that owns it, is kept up to
+date by deltas or invalidations only while loaded, and is not fetched again on Resync
+until that view is visible.
+
+Today `fetch_snapshot` also loads the following on every refresh
+(`apps/desktop/src/lib.rs:2545–2556`):
+
+| Data | Consumers | Target |
+|---|---|---|
+| Credentials | Settings (`views/settings.rs`), Environment re-probe (`app/prefs.rs:200–240`) | Load on entering Settings or Servers → Environment. `Invalidate` refetches only if visible. |
+| Dotenv / environment config | Settings, Servers → Environment, server env modal (`modals.rs:1249`), `app/prefs.rs` | Same trigger as credentials; the modal loads on open. |
+| Shared user settings | Settings (`views/settings.rs:12`), `app/prefs.rs:384–433` | Load on entering Settings; write paths keep returning the updated view. Values needed at startup (for example locale) move into the core snapshot explicitly. |
+| Bot rules and runs | Automation (`views/automation.rs`) | Load on entering Automation. |
+| Audit log (60 entries) | Debug view (`views/debug.rs`) | Load on entering the view; paging on demand. |
+| Approvals | In-pane Needs You cards (`views/pane_needs_you.rs:33–57`) | **Stay in core** as pending approvals; resolved history is not loaded. Keep the fetch-generation guard and the rule that a failed fetch is an error, not an empty list (`lib.rs:2549–2552`). |
+| Incompatible entities | Sidebar Foreign version (`views/workspaces.rs:359`), Servers, update modal (`modals.rs:1662`), `app/servers.rs:137` | Core keeps a per-peer summary (node ID, version, kind). Full report loads on Servers or the modal. |
+
+Also loaded outside the snapshot today:
+
+- Team dispatch list at startup and reconnect (`team_chat.rs:1609–1649`, called at
+  `lib.rs:2367` and `panes.rs:1406`): load when Team Chat or a dispatch indicator needs
+  it. Working indicators derive from pane state, not the dispatch list.
+- Todo tool (`docs/design/todo/TODO_PANEL.md` Phase 2, shipped in `v0.5.0` as
+  `views/todo_panel.rs`): today it seeds `ListTodos` at startup, on L1 resync and on
+  opening the tool, then follows `todo.updated`. Epoch 2 drops the startup seed: load
+  on opening the Todo tool, then apply Todo deltas.
+
+Already on demand (keep, and add missing stale-result guards):
+
+- Files and Changes (`app/workspaces.rs:282–338`), only for the open inspector tab.
+- Agent diagnostics (`app/prefs.rs:176–191`, triggered from `app/shell.rs:150–157`).
+  Add a generation guard.
+- Team chat history, paged with a generation guard (`team_chat.rs:823–938`).
+- Update check on entering Servers (`app/servers.rs:301–324`, `app/shell.rs:80–86`).
+
+Every on-demand load runs off the UI thread, shows a loading state in that view,
+discards results for a view that is no longer visible, and never blocks core deltas.
+A list reply is merged by view generation and the revision watermark it reflects: it
+never overwrites an entity whose applied delta (including a Remove) is newer, and it
+never clears deltas or removals that arrived while the request was in flight.
+
+**Tests:** a static guard fails if `fetch_core_snapshot` or the Resync path calls a
+low-frequency RPC; per-view tests assert one load on first visibility, a refetch only on
+invalidation while visible, and no load while hidden; a startup test asserts the first
+paint issues only core RPCs.
+
+## 11. Phased work items
+
+`v0.5.0` is tagged (`876e3f7`); implementation may start. Each numbered item below lands
+as one or more commits, one per lettered sub-item, each with its tests. Every commit
+passes the `AGENTS.md` §4 commands on Linux **and** Windows and gets a cross-model review
+when it touches protocol, storage, concurrency or upgrade. Nothing is switched on for
+users before the single cutover (§6): Epoch 2 code lives behind the Epoch 2 build until
+Milestone 2 completes.
+
+**Prerequisite — E2-00: cost baseline** (Windows, no dependency). Record the §7 Cost
+harness on the `v0.5.0` tag for both OSes before any Epoch 2 change, so every later item
+compares against the released build.
+
+### Milestone 1 — toolchain, frames, L1 Delta Push, cross-epoch rejection
+
+Implement in this order. E2-04 and E2-05 both need only E2-03 and may run in parallel:
+E2-03 already defines the Epoch 2 Hello, so the Delta Push work does not wait for Foreign
+handling.
+
+| ID | Scope (crates, sections) | Owner | Depends on | Acceptance |
+|---|---|---|---|---|
+| E2-01 | **Protobuf toolchain** (§5): pinned Buffa runtime and `protoc-gen-buffa`, Buf CLI, `buf.yaml`/`buf.lock`/`buf.gen.yaml`, `cargo xtask protocol generate`/`check`, `.gitattributes` for generated files; ordinary builds need none of these tools | Linux | E2-00 | clean-directory regeneration matches, native/offline builds pass without the generator, dedicated CI job |
+| E2-02 | **`proto/` schema skeleton** (§5): `crates/protocol/proto/teammate/{l1,l2,l3}/v1/` with envelopes, open enums, reserved-number policy and committed `src/generated/`; L0 stays in `src/l0.rs` | Linux | E2-01 | `buf lint`, accepted initial schemas as the `buf breaking` baseline, L0/L2 isolation guards ported to generated code |
+| E2-03 | **Frames** (§2, §8 Hello shape): (a) minimal JSON L0 Hello/Ack carrying `epoch = 2` in the frozen Epoch-1-readable shape; (b) layered frame codec where L1/L2/L3 bodies are pure Protobuf, with Hello and body limits; (c) Windows named pipe ACL and Hello limits on the new codec (Windows owner) | Linux (a, b), Windows (c) | E2-02 | golden Hello/Ack JSON, golden frame bytes, split/oversize/truncated tests and fuzz corpus, Windows IPC tests with a foreign pipe client |
+| E2-04 | **L1 native Delta Push and on-demand panels** (§9, §10): (a) `teammate.l1.v1` delta catalog, revision and count- and byte-bounded history in `apps/daemon`; (b) `crates/client` typed subscription, snapshot-then-tail, Resync; (c) Desktop delta apply, removing event→snapshot and action `refresh_async`; (d) Desktop on-demand low-frequency panels (Windows owner); (e) CLI waits and `tmate watch` on typed deltas | Linux (a, b, c, e), Windows (d) | E2-03 | §9.5 and §10 tests, static no-snapshot and UI-thread guards, Computer Use on Linux (c) and Windows (d) |
+| E2-05 | **Cross-epoch rejection and SSH reinstall** (§8): Epoch 2 daemon, client, Mesh and runner classify Epoch 1 peers as Foreign from the first frame, reply once with the Epoch-1-readable rejection, never auto-spawn or pair, and offer only **Reinstall via SSH** | Linux | E2-03 | §8 tests in both directions against real Epoch 1 binaries from `ci/compat-baselines.toml` (the `v0.5.0` entry included), first-frame fuzzing |
+
+### Milestone 2 — remaining layers and cutover
+
+| ID | Scope (crates, sections) | Owner | Depends on | Acceptance |
+|---|---|---|---|---|
+| E2-21 | Mesh replication emits per-entity deltas (`crates/mesh-sync`, `apps/daemon`) | Linux | E2-04 | remote-owner convergence test, no snapshot fan-out |
+| E2-40 | L2 runner on Buffa with reattach and hook drain (§1.2) | Linux | E2-05 | §7 Continuity and Host boundary on both OSes |
+| E2-41 | L3 Mesh data plane and opaque forwarding (§3) | Linux | E2-21 | §7 Mixed versions |
+| E2-50 | Storage conversion and cutover tooling (§4, §6) | Linux | E2-40, E2-41 | failed-conversion and restore rehearsal |
+| E2-51 | Cross-platform cutover rehearsal and cost comparison against E2-00 | Windows + Linux | all | §7 Recovery and Cost on both OSes |
+
+Owners and gates not tied to a single row: L0 artifacts, activation and rollback stay
+with `tmated` (E2-03 defines the Epoch 2 L0 shapes, E2-50 the cutover bundle; gate:
+L0 golden snapshots, `l0-cross-version` CI and the upgrade/rollback acceptance in
+`AGENTS.md` §4). Container acceptance (§7 Container boundary) is owned by E2-40 on
+Linux and rehearsed in E2-51 on both OSes.
+
+**Independent of Epoch 2 — `skills-tiered-distribution`** (scheduled after `v0.5.0`;
+needs its own `DECISIONS.md` entry with user approval before implementation). Only its
+compatibility boundary is recorded here:
+
+- Three tiers: the user collaboration skill `teammate-collab` is injected per pane by
+  default; the Self-Evolve skill is injected only on demand (Improve Teammate… /
+  `tmate evolve`); repository-development skills stay in `.agents/skills/` and are not
+  packaged.
+- Materialized strictly per pane under `<data_dir>/agent-hooks/<pane_id>/` and passed
+  per launch (`AGENTS.md` §1); never written to user-global agent config or shell rc.
+- The skill content follows the installed daemon version; a live pane keeps what it was
+  launched with until it exits.
+- No L0 or L3 distribution protocol: skills are not replicated over Mesh or shipped as
+  L0 artifacts beyond the normal release bundle.
+
+Cross-platform gates for every item: `cargo fmt --all -- --check`, `cargo clippy
+--workspace --all-targets -- -D warnings`, `cargo test --workspace` on Linux and
+Windows; protocol items also run the compatibility matrix; user-visible items update
+`crates/i18n` (`en`, `zh-CN`) and `docs/USER_GUIDE.md` in the same commit.
