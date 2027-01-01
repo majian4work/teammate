@@ -433,11 +433,31 @@ impl TmatedEngine {
     /// marker only. Pre-marker workspaces are classified once by
     /// [`Self::backfill_legacy_self_evolve_markers`] at startup.
     pub(crate) fn is_self_evolve_workspace(&self, ws: &tmate_domain::WorkspaceRecord) -> bool {
-        self.store
-            .get_meta(&format!("{SELF_EVOLVE_WS_PREFIX}{}", ws.id))
-            .ok()
-            .flatten()
-            .is_some()
+        self.is_self_evolve_workspace_id(&ws.id)
+    }
+
+    /// Bundled-skill tiers for a pane launched in `workspace_id`: Self-Evolve workspaces also
+    /// receive Tier 2 self-improve skills (`docs/design/SKILLS_DISTRIBUTION.md`).
+    pub(crate) fn skill_scope_for_workspace(
+        &self,
+        workspace_id: &str,
+    ) -> tmate_agent_adapters::SkillScope {
+        if self.is_self_evolve_workspace_id(workspace_id) {
+            tmate_agent_adapters::SkillScope::SelfImprove
+        } else {
+            tmate_agent_adapters::SkillScope::Standard
+        }
+    }
+
+    /// [`Self::is_self_evolve_workspace`] keyed by the stable `ws-*` id alone.
+    pub(crate) fn is_self_evolve_workspace_id(&self, workspace_id: &str) -> bool {
+        !workspace_id.is_empty()
+            && self
+                .store
+                .get_meta(&format!("{SELF_EVOLVE_WS_PREFIX}{workspace_id}"))
+                .ok()
+                .flatten()
+                .is_some()
     }
 
     /// Pre-marker heuristic: Self-Evolve created its workspaces with an explicit (pinned) name
@@ -1526,6 +1546,30 @@ mod tests {
 
     fn unreachable_endpoint(dir: &std::path::Path, name: &str) -> String {
         crate::runner_ipc_endpoint(&dir.join("gone"), name)
+    }
+
+    #[tokio::test]
+    async fn only_self_evolve_workspaces_get_self_improve_skills() {
+        use tmate_agent_adapters::SkillScope;
+        let dir = tempfile::tempdir().unwrap();
+        let engine = engine(dir.path()).await;
+        let local = engine.node_id.clone();
+        engine
+            .store
+            .upsert_workspace(&workspace("ws-plain", "proj", &local))
+            .unwrap();
+        engine
+            .mark_self_evolve_workspace("ws-evo", "self-evolve/x", "/wt/x", None)
+            .unwrap();
+        assert_eq!(
+            engine.skill_scope_for_workspace("ws-evo"),
+            SkillScope::SelfImprove
+        );
+        assert_eq!(
+            engine.skill_scope_for_workspace("ws-plain"),
+            SkillScope::Standard
+        );
+        assert_eq!(engine.skill_scope_for_workspace(""), SkillScope::Standard);
     }
 
     #[tokio::test]

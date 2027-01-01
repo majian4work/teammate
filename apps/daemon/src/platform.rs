@@ -331,6 +331,9 @@ copilot() {
 }
 claude() {
   if __tmate_agent_wrap_enabled && [ -r "$TMATE_AGENT_WIRING_DIR/claude-settings.json" ] && [ -r "$TMATE_AGENT_WIRING_DIR/mcp-config.json" ]; then
+    if [ -d "$TMATE_AGENT_WIRING_DIR/skills-plugin" ]; then
+      set -- --plugin-dir "$TMATE_AGENT_WIRING_DIR/skills-plugin" "$@"
+    fi
     command claude \
       --settings "$TMATE_AGENT_WIRING_DIR/claude-settings.json" \
       --mcp-config "$TMATE_AGENT_WIRING_DIR/mcp-config.json" \
@@ -474,7 +477,10 @@ function global:claude {
         $settingsPath = Join-Path $env:TMATE_AGENT_WIRING_DIR 'claude-settings.json'
         $mcpPath = Join-Path $env:TMATE_AGENT_WIRING_DIR 'mcp-config.json'
         if ((Test-Path -LiteralPath $settingsPath -PathType Leaf) -and (Test-Path -LiteralPath $mcpPath -PathType Leaf)) {
-            & $bin.Source '--settings' $settingsPath '--mcp-config' $mcpPath @args
+            $skillsDir = Join-Path $env:TMATE_AGENT_WIRING_DIR 'skills-plugin'
+            $skillArgs = @()
+            if (Test-Path -LiteralPath $skillsDir -PathType Container) { $skillArgs = @('--plugin-dir', $skillsDir) }
+            & $bin.Source '--settings' $settingsPath '--mcp-config' $mcpPath @skillArgs @args
             return
         }
     }

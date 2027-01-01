@@ -106,6 +106,19 @@ async fn settle_exit_tail(endpoint: &str, offset: u64) -> bool {
     true
 }
 
+/// Whether a launch gets Teammate's host Login Shell integration (rc wrappers, live `.env`
+/// refresh). A containerized Login Shell runs the container engine on the host, so nothing
+/// on the host is wrapped or materialized for it.
+fn wants_host_shell_integration(
+    runtime: tmate_domain::RuntimeKind,
+    use_devcontainer: bool,
+    extra_args: &[String],
+) -> bool {
+    runtime == tmate_domain::RuntimeKind::LoginShell
+        && extra_args.is_empty()
+        && !tmate_agent_adapters::is_containerized_launch(runtime, use_devcontainer)
+}
+
 /// Strip transient/machine-local runner diagnostic fields so they are neither replicated over
 /// Mesh causal logs nor treated as semantic changes that trigger redundant `pane` events.
 fn strip_pane_transient_fields(p: &PaneRecord) -> PaneRecord {
@@ -1028,8 +1041,7 @@ impl TmatedEngine {
         self.ssh_relay_launch_env(pane_id, &mut env_vars);
         // Attach Teammate's pane-scoped Login Shell integration (per-launch agent wrappers for
         // copilot/claude/codex/gemini + zero-fork live `.env` refresh when the proxy is active).
-        if runtime == tmate_domain::RuntimeKind::LoginShell
-            && extra_args.is_empty()
+        if wants_host_shell_integration(runtime, use_devcontainer, extra_args)
             && let Ok(hooks) = ensure_shell_env_hooks(&self.config.data_dir)
         {
             let prog_stem = Path::new(&launch.program)
@@ -1192,6 +1204,8 @@ impl TmatedEngine {
                 pane_id: pane_id.to_string(),
                 runner_bin: Some(runner_bin_str.clone()),
                 state_dir: self.config.data_dir.join("agent-hooks").join(pane_id),
+                skill_scope: self.skill_scope_for_workspace(workspace_id),
+                use_devcontainer,
             };
             if let Ok(wiring) = tmate_agent_adapters::materialize_agent_wiring(runtime, &endpoints)
             {
@@ -2769,6 +2783,42 @@ mod probe_interleave_tests {
     }
 }
 
+#[cfg(test)]
+mod host_shell_integration_tests {
+    use super::wants_host_shell_integration;
+    use tmate_domain::RuntimeKind;
+
+    /// A Login Shell run inside a Dev Container must not get host rc wrappers / env files
+    /// (the host process is the container engine), whichever way the container is selected.
+    #[test]
+    fn containerized_login_shells_skip_host_shell_integration() {
+        assert!(wants_host_shell_integration(
+            RuntimeKind::LoginShell,
+            false,
+            &[]
+        ));
+        assert!(!wants_host_shell_integration(
+            RuntimeKind::LoginShell,
+            true,
+            &[]
+        ));
+        assert!(!wants_host_shell_integration(
+            RuntimeKind::DevContainer,
+            false,
+            &[]
+        ));
+        assert!(!wants_host_shell_integration(
+            RuntimeKind::LoginShell,
+            false,
+            &["-c".to_string()]
+        ));
+        assert!(!wants_host_shell_integration(
+            RuntimeKind::CopilotCli,
+            false,
+            &[]
+        ));
+    }
+}
 /// Review round 3 (P2): a live runner whose pane record is final must be neither terminated nor
 /// revived on daemon reattach (zero-disruption upgrades, AGENTS.md §1).
 #[cfg(test)]

@@ -5,13 +5,15 @@
 //! the user to open a Login Shell rather than silently auto-installing third-party binaries.
 
 pub mod hooks;
+mod safe_dir;
+pub mod skills;
 
 pub use hooks::{
     AgentControlEndpoints, AgentControlWiring, agent_kind_slug, build_codex_prepend_args,
     format_agent_hook_response, map_vendor_event_name, materialize_agent_wiring,
-    materialize_copilot_plugin_dir, parse_raw_agent_hook_payload,
-    supports_hidden_context_injection,
+    parse_raw_agent_hook_payload, supports_hidden_context_injection,
 };
+pub use skills::{BUNDLED_SKILLS, BundledSkill, REPO_ONLY_SKILLS, SkillScope, SkillTier};
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -322,6 +324,13 @@ impl AgentAdapter for GeminiCliAdapter {
     }
 }
 
+/// Whether a launch runs inside a Dev Container (the host process is the container engine).
+/// Single source of truth for both [`resolve_launch_command`] and
+/// [`materialize_agent_wiring`], so host-side wiring never targets a container engine.
+pub fn is_containerized_launch(runtime: RuntimeKind, use_devcontainer: bool) -> bool {
+    use_devcontainer || runtime == RuntimeKind::DevContainer
+}
+
 /// Resolve a requested runtime + optional Dev Container security isolation into a runnable command.
 pub fn resolve_launch_command(
     pane_id: &str,
@@ -341,7 +350,7 @@ pub fn resolve_launch_command(
         RuntimeKind::GeminiCli => Box::new(GeminiCliAdapter),
     };
 
-    let want_container = use_devcontainer || runtime == RuntimeKind::DevContainer;
+    let want_container = is_containerized_launch(runtime, use_devcontainer);
 
     if want_container {
         let engine = caps

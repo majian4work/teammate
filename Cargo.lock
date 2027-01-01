@@ -7175,6 +7175,7 @@ dependencies = [
 name = "tmate-agent-adapters"
 version = "0.5.0"
 dependencies = [
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",
@@ -7182,6 +7183,7 @@ dependencies = [
  "tmate-devcontainer",
  "tmate-domain",
  "tmate-protocol",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

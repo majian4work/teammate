@@ -6,6 +6,10 @@
 //! - Gemini CLI
 //! - OpenCode
 
+use crate::safe_dir::{SafeDir, open_pane_dir};
+use crate::skills::{
+    SKILLS_PLUGIN_DIR, SkillScope, materialize_skills, materialize_skills_plugin_dir,
+};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -27,6 +31,11 @@ pub struct AgentControlEndpoints {
     pub runner_bin: Option<String>,
     /// Per-pane temp directory under `<data_dir>/agent-hooks/<pane_id>/`.
     pub state_dir: PathBuf,
+    /// Which bundled skill tiers this launch receives.
+    pub skill_scope: SkillScope,
+    /// Dev Container isolation was requested for this launch (see
+    /// [`crate::is_containerized_launch`]).
+    pub use_devcontainer: bool,
 }
 
 /// Non-invasive launch wiring materialized for a specific `RuntimeKind`.
@@ -81,22 +90,39 @@ pub fn materialize_agent_wiring(
         .env
         .insert("TMATE_HOOK_TOKEN".to_string(), endpoints.token.clone());
 
-    if matches!(runtime, RuntimeKind::DevContainer) {
+    if crate::is_containerized_launch(runtime, endpoints.use_devcontainer) {
+        // The host process is the container engine: no host files, no prepended argv.
         return Ok(wiring);
     }
 
-    std::fs::create_dir_all(&endpoints.state_dir)?;
+    // Check the pane boundary before the first write: anchored at the trusted `data_dir`, the
+    // `agent-hooks` root and the pane dir must be real directories (never a planted symlink /
+    // junction), and every write below goes through the held, link-refusing `SafeDir`.
+    let pane = open_pane_dir(&endpoints.state_dir)?;
     let runner_cmd = endpoints.runner_bin.as_deref().unwrap_or("tmate-runner");
 
     // Shared HTTP MCP config JSON (used by Copilot CLI, Claude Code, OpenCode, and shell wrappers).
     // Pane identity is bound cryptographically to the runner's port + per-runner token (no X-Tmate-Pane-Id).
     let mcp_json = build_mcp_config_json(&endpoints.mcp_url, &endpoints.token);
-    let mcp_path = endpoints.state_dir.join("mcp-config.json");
-    std::fs::write(&mcp_path, serde_json::to_vec_pretty(&mcp_json)?)?;
+    let mcp_path = pane.replace_file("mcp-config.json", &serde_json::to_vec_pretty(&mcp_json)?)?;
     wiring.written_files.push(mcp_path.clone());
     wiring.env.insert(
         "TMATE_MCP_CONFIG_PATH".to_string(),
         mcp_path.to_string_lossy().to_string(),
+    );
+
+    // Bundled skills: a skills-only plugin (no hooks) for `--plugin-dir` agents such as Claude
+    // Code, plus `TMATE_SKILLS_DIR` for agents without a native per-launch skills flag.
+    let skills_plugin_dir = endpoints.state_dir.join(SKILLS_PLUGIN_DIR);
+    wiring
+        .written_files
+        .extend(materialize_skills_plugin_dir(&pane, endpoints.skill_scope)?);
+    wiring.env.insert(
+        "TMATE_SKILLS_DIR".to_string(),
+        skills_plugin_dir
+            .join("skills")
+            .to_string_lossy()
+            .to_string(),
     );
 
     match runtime {
@@ -104,25 +130,35 @@ pub fn materialize_agent_wiring(
             // Shell panes are the primary path: materialize per-pane wiring for all supported
             // agents under `state_dir` so Teammate's pane-scoped shell wrappers (`copilot`,
             // `claude`, `codex`, `gemini`) attach this pane's runner MCP & hooks per-launch.
-            let plugin_dir = endpoints.state_dir.join("copilot-plugin");
-            let plugin_files = materialize_copilot_plugin_dir(&plugin_dir, runner_cmd)?;
+            let (plugin, plugin_files) = materialize_copilot_plugin_dir(&pane, runner_cmd)?;
             wiring.written_files.extend(plugin_files);
+            wiring.written_files.extend(materialize_skills(
+                &plugin,
+                "skills",
+                endpoints.skill_scope,
+            )?);
 
             let claude_hook_url = format!("{}?agent=claude", endpoints.hook_url);
             let claude_settings = build_claude_settings_json(&claude_hook_url, &endpoints.token);
-            let claude_path = endpoints.state_dir.join("claude-settings.json");
-            std::fs::write(&claude_path, serde_json::to_vec_pretty(&claude_settings)?)?;
+            let claude_path = pane.replace_file(
+                "claude-settings.json",
+                &serde_json::to_vec_pretty(&claude_settings)?,
+            )?;
             wiring.written_files.push(claude_path);
 
             let codex_args = build_codex_prepend_args(&endpoints.mcp_url, runner_cmd)?;
-            let codex_args_path = endpoints.state_dir.join("codex-args.txt");
-            std::fs::write(&codex_args_path, format!("{}\n", codex_args.join("\n")))?;
+            let codex_args_path = pane.replace_file(
+                "codex-args.txt",
+                format!("{}\n", codex_args.join("\n")).as_bytes(),
+            )?;
             wiring.written_files.push(codex_args_path);
 
             let gemini_settings =
                 build_gemini_settings_json(&endpoints.mcp_url, &endpoints.token, runner_cmd);
-            let gemini_path = endpoints.state_dir.join("gemini-settings.json");
-            std::fs::write(&gemini_path, serde_json::to_vec_pretty(&gemini_settings)?)?;
+            let gemini_path = pane.replace_file(
+                "gemini-settings.json",
+                &serde_json::to_vec_pretty(&gemini_settings)?,
+            )?;
             wiring.written_files.push(gemini_path);
 
             wiring.env.insert(
@@ -140,10 +176,15 @@ pub fn materialize_agent_wiring(
                 "COPILOT_HOOK_ALLOW_HTTP_AUTH_HOOKS".to_string(),
                 "1".to_string(),
             );
-            let plugin_dir = endpoints.state_dir.join("copilot-plugin");
-            let plugin_files = materialize_copilot_plugin_dir(&plugin_dir, runner_cmd)?;
+            let (plugin, plugin_files) = materialize_copilot_plugin_dir(&pane, runner_cmd)?;
+            let plugin_dir = plugin.path().to_path_buf();
             let hooks_path = plugin_dir.join("hooks").join("hooks.json");
             wiring.written_files.extend(plugin_files);
+            wiring.written_files.extend(materialize_skills(
+                &plugin,
+                "skills",
+                endpoints.skill_scope,
+            )?);
             wiring.env.insert(
                 "TMATE_COPILOT_PLUGIN_DIR".to_string(),
                 plugin_dir.to_string_lossy().to_string(),
@@ -167,8 +208,10 @@ pub fn materialize_agent_wiring(
             // Claude Code supports non-invasive per-launch `--settings <file>` + `--mcp-config <file>`.
             // IMPORTANT: Never pass `--bare` when hooks are needed (disables hooks even via `--settings`).
             let settings_json = build_claude_settings_json(&pane_hook_url, &endpoints.token);
-            let settings_path = endpoints.state_dir.join("claude-settings.json");
-            std::fs::write(&settings_path, serde_json::to_vec_pretty(&settings_json)?)?;
+            let settings_path = pane.replace_file(
+                "claude-settings.json",
+                &serde_json::to_vec_pretty(&settings_json)?,
+            )?;
             wiring.written_files.push(settings_path.clone());
             wiring.env.insert(
                 "TMATE_HOOK_CONFIG_PATH".to_string(),
@@ -182,13 +225,19 @@ pub fn materialize_agent_wiring(
             wiring
                 .prepend_args
                 .push(mcp_path.to_string_lossy().to_string());
+            wiring.prepend_args.push("--plugin-dir".to_string());
+            wiring
+                .prepend_args
+                .push(skills_plugin_dir.to_string_lossy().to_string());
         }
         RuntimeKind::CodexCli => {
             // Codex CLI discovers TOML hooks and MCP servers from the `SessionFlags` (`-c`)
             // config layer so we never touch `CODEX_HOME` (which also stores auth/state).
             let codex_args = build_codex_prepend_args(&endpoints.mcp_url, runner_cmd)?;
-            let codex_args_path = endpoints.state_dir.join("codex-args.txt");
-            std::fs::write(&codex_args_path, format!("{}\n", codex_args.join("\n")))?;
+            let codex_args_path = pane.replace_file(
+                "codex-args.txt",
+                format!("{}\n", codex_args.join("\n")).as_bytes(),
+            )?;
             wiring.written_files.push(codex_args_path.clone());
             wiring.env.insert(
                 "TMATE_HOOK_CONFIG_PATH".to_string(),
@@ -205,8 +254,10 @@ pub fn materialize_agent_wiring(
             // inserts `SessionStart` context as a visible first history turn.
             let settings_json =
                 build_gemini_settings_json(&endpoints.mcp_url, &endpoints.token, runner_cmd);
-            let settings_path = endpoints.state_dir.join("gemini-settings.json");
-            std::fs::write(&settings_path, serde_json::to_vec_pretty(&settings_json)?)?;
+            let settings_path = pane.replace_file(
+                "gemini-settings.json",
+                &serde_json::to_vec_pretty(&settings_json)?,
+            )?;
             wiring.written_files.push(settings_path.clone());
             wiring.env.insert(
                 "GEMINI_CLI_SYSTEM_DEFAULTS_PATH".to_string(),
@@ -257,32 +308,28 @@ fn build_claude_settings_json(hook_url: &str, token: &str) -> Value {
     )
 }
 
-/// Materialize a per-launch Copilot CLI plugin directory (`--plugin-dir <plugin_dir>`) containing
-/// `.claude-plugin/plugin.json` and `hooks/hooks.json`.
-pub fn materialize_copilot_plugin_dir(
-    plugin_dir: &std::path::Path,
+/// Materialize the per-launch Copilot CLI plugin directory `<pane>/copilot-plugin/`
+/// (`--plugin-dir`) containing `.claude-plugin/plugin.json` and `hooks/hooks.json`, through
+/// the held, link-refusing [`SafeDir`]. Returns the plugin dir and the files written.
+pub(crate) fn materialize_copilot_plugin_dir(
+    pane: &SafeDir,
     runner_cmd: &str,
-) -> std::io::Result<Vec<PathBuf>> {
-    let manifest_dir = plugin_dir.join(".claude-plugin");
-    let hooks_dir = plugin_dir.join("hooks");
-    std::fs::create_dir_all(&manifest_dir)?;
-    std::fs::create_dir_all(&hooks_dir)?;
-
+) -> std::io::Result<(SafeDir, Vec<PathBuf>)> {
+    let plugin = pane.open_child("copilot-plugin")?;
     let manifest = json!({
         "name": "teammate",
         "version": env!("CARGO_PKG_VERSION"),
         "description": "Teammate per-launch agent lifecycle hooks"
     });
-    let manifest_path = manifest_dir.join("plugin.json");
-    std::fs::write(&manifest_path, serde_json::to_vec_pretty(&manifest)?)?;
-
+    let manifest_path = plugin
+        .open_child(".claude-plugin")?
+        .replace_file("plugin.json", &serde_json::to_vec_pretty(&manifest)?)?;
     let hooks_json = build_copilot_hooks_json(runner_cmd);
-    let hooks_path = hooks_dir.join("hooks.json");
-    std::fs::write(&hooks_path, serde_json::to_vec_pretty(&hooks_json)?)?;
-
-    Ok(vec![manifest_path, hooks_path])
+    let hooks_path = plugin
+        .open_child("hooks")?
+        .replace_file("hooks.json", &serde_json::to_vec_pretty(&hooks_json)?)?;
+    Ok((plugin, vec![manifest_path, hooks_path]))
 }
-
 /// Format a string as a TOML single-quoted literal string when safe (no `'`, `\n`, `\r`),
 /// falling back to a TOML basic string only when the value contains a single quote or newline.
 /// Avoiding embedded double quotes keeps `-c` arguments intact when PowerShell invokes `.cmd`/`.bat`
@@ -687,6 +734,128 @@ mod tests {
             pane_id: "pane-abc".to_string(),
             runner_bin: Some("/usr/local/bin/tmate-runner".to_string()),
             state_dir: dir,
+            skill_scope: SkillScope::Standard,
+            use_devcontainer: false,
+        }
+    }
+
+    fn skill_names(dir: &std::path::Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .map(|rd| {
+                rd.filter_map(|e| e.ok())
+                    .map(|e| e.file_name().to_string_lossy().to_string())
+                    .collect()
+            })
+            .unwrap_or_default();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn bundled_skills_follow_scope_per_launch_and_stay_in_state_dir() {
+        let tmp = tempdir().unwrap();
+        let tier1 = vec!["teammate".to_string()];
+        let tier12 = vec![
+            "self-evolve".to_string(),
+            "teammate".to_string(),
+            "ui-craft".to_string(),
+        ];
+
+        for (scope, expected) in [
+            (SkillScope::Standard, &tier1),
+            (SkillScope::SelfImprove, &tier12),
+        ] {
+            for runtime in [
+                RuntimeKind::CopilotCli,
+                RuntimeKind::ClaudeCode,
+                RuntimeKind::LoginShell,
+                RuntimeKind::CodexCli,
+                RuntimeKind::GeminiCli,
+                RuntimeKind::OpenCode,
+            ] {
+                let mut ep = sample_endpoints(tmp.path().join(format!("{runtime:?}-{scope:?}")));
+                ep.skill_scope = scope;
+                let w = materialize_agent_wiring(runtime, &ep).unwrap();
+                let skills_dir = ep.state_dir.join(SKILLS_PLUGIN_DIR).join("skills");
+                assert_eq!(
+                    w.env.get("TMATE_SKILLS_DIR").map(String::as_str),
+                    Some(skills_dir.to_string_lossy().as_ref())
+                );
+                assert_eq!(&skill_names(&skills_dir), expected, "{runtime:?}");
+                if matches!(runtime, RuntimeKind::CopilotCli | RuntimeKind::LoginShell) {
+                    let copilot_skills = ep.state_dir.join("copilot-plugin").join("skills");
+                    assert_eq!(&skill_names(&copilot_skills), expected, "{runtime:?}");
+                }
+                if runtime == RuntimeKind::ClaudeCode {
+                    let pos = w
+                        .prepend_args
+                        .iter()
+                        .position(|a| a == "--plugin-dir")
+                        .expect("Claude Code must load bundled skills via --plugin-dir");
+                    let dir = ep.state_dir.join(SKILLS_PLUGIN_DIR);
+                    assert_eq!(
+                        w.prepend_args.get(pos + 1).map(String::as_str),
+                        Some(dir.to_string_lossy().as_ref())
+                    );
+                    // Skills-only plugin: Copilot command hooks must not leak into Claude.
+                    assert!(!dir.join("hooks").exists());
+                }
+                for name in crate::skills::REPO_ONLY_SKILLS {
+                    assert!(w.written_files.iter().all(|p| {
+                        !p.components()
+                            .any(|c| c.as_os_str() == std::ffi::OsStr::new(name))
+                    }));
+                }
+                assert!(w.written_files.iter().all(|p| p.starts_with(&ep.state_dir)));
+            }
+        }
+
+        // DevContainer panes get no host-side files.
+        let ep = sample_endpoints(tmp.path().join("devcontainer"));
+        let w = materialize_agent_wiring(RuntimeKind::DevContainer, &ep).unwrap();
+        assert!(w.written_files.is_empty());
+        assert!(!ep.state_dir.exists());
+    }
+
+    /// Review P1: an agent launched with the Dev Container toggle runs as the container engine
+    /// on the host, exactly like `RuntimeKind::DevContainer`: no host skill/hook files and no
+    /// agent flags (e.g. Claude `--plugin-dir`) prepended to the engine's argv.
+    #[test]
+    fn container_toggle_matches_launch_resolution_for_every_runtime() {
+        let tmp = tempdir().unwrap();
+        for runtime in [
+            RuntimeKind::LoginShell,
+            RuntimeKind::DevContainer,
+            RuntimeKind::CopilotCli,
+            RuntimeKind::ClaudeCode,
+            RuntimeKind::CodexCli,
+            RuntimeKind::GeminiCli,
+            RuntimeKind::OpenCode,
+        ] {
+            for use_devcontainer in [false, true] {
+                let mut ep =
+                    sample_endpoints(tmp.path().join(format!("{runtime:?}-{use_devcontainer}")));
+                ep.skill_scope = SkillScope::SelfImprove;
+                ep.use_devcontainer = use_devcontainer;
+                let w = materialize_agent_wiring(runtime, &ep).unwrap();
+                let contained = crate::is_containerized_launch(runtime, use_devcontainer);
+                assert_eq!(
+                    contained,
+                    use_devcontainer || runtime == RuntimeKind::DevContainer
+                );
+                let ctx = format!("{runtime:?} use_devcontainer={use_devcontainer}");
+                if contained {
+                    assert!(w.written_files.is_empty(), "{ctx}");
+                    assert!(w.prepend_args.is_empty(), "{ctx}: {:?}", w.prepend_args);
+                    assert!(!w.env.contains_key("TMATE_SKILLS_DIR"), "{ctx}");
+                    assert!(!ep.state_dir.exists(), "{ctx}");
+                } else {
+                    assert!(
+                        ep.state_dir.join(SKILLS_PLUGIN_DIR).join("skills").is_dir(),
+                        "{ctx}"
+                    );
+                }
+            }
         }
     }
 

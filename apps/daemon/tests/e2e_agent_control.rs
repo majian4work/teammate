@@ -1198,12 +1198,29 @@ fn f3_shell_wrappers_generated_for_pwsh_bash_and_zsh() {
     }
 }
 
+/// Pane wiring dir with spaces and shell-significant (but path-legal) characters, so the
+/// wrappers must pass each path through as one intact argument.
+const WIRING_DIR_NAME: &str = "pane wiring (x) #1 'q'";
+
+/// The `ARG=` lines a stub agent printed between `<tag><` and `<tag>>`, one per argv item.
+fn argv_block(stdout: &str, tag: &str) -> Vec<String> {
+    let open = format!("{tag}<");
+    let close = format!("{tag}>");
+    stdout
+        .lines()
+        .skip_while(|l| *l != open)
+        .skip(1)
+        .take_while(|l| *l != close)
+        .filter_map(|l| l.strip_prefix("ARG=").map(str::to_string))
+        .collect()
+}
+
 #[cfg(windows)]
 #[test]
 fn f3_pwsh_shell_wrappers_execute_end_to_end() {
     let tmp = tempdir().unwrap();
     let data_dir = tmp.path().join("data");
-    let state_dir = tmp.path().join("pane-wiring");
+    let state_dir = tmp.path().join(WIRING_DIR_NAME);
     let bin_dir = tmp.path().join("bin");
     std::fs::create_dir_all(&bin_dir).unwrap();
 
@@ -1215,6 +1232,8 @@ fn f3_pwsh_shell_wrappers_execute_end_to_end() {
         pane_id: "pane-shell-1".to_string(),
         runner_bin: Some(r"C:\tmate\tmate-runner.exe".to_string()),
         state_dir: state_dir.clone(),
+        skill_scope: tmate_agent_adapters::SkillScope::Standard,
+        use_devcontainer: false,
     };
     let wiring =
         tmate_agent_adapters::materialize_agent_wiring(tmate_domain::RuntimeKind::LoginShell, &ep)
@@ -1230,7 +1249,7 @@ fn f3_pwsh_shell_wrappers_execute_end_to_end() {
         std::fs::write(
             &stub,
             format!(
-                "@echo off\r\necho BIN={name} GEMINI_DEFAULTS=%GEMINI_CLI_SYSTEM_DEFAULTS_PATH% ARGS=%*\r\n"
+                "@echo off\r\necho BIN={name} GEMINI_DEFAULTS=%GEMINI_CLI_SYSTEM_DEFAULTS_PATH% ARGS=%*\r\n:next\r\nif \"%~1\"==\"\" goto :eof\r\necho ARG=%~1\r\nshift\r\ngoto next\r\n"
             ),
         )
         .unwrap();
@@ -1259,8 +1278,8 @@ fn f3_pwsh_shell_wrappers_execute_end_to_end() {
     let ps_init = hooks.pwsh_init.to_string_lossy().replace('\'', "''");
     let script = format!(
         ". '{ps_init}'; \
-         Write-Output ('COPILOT_WRAPPED:' + (copilot --plugin-dir C:\\user\\extra --version)); \
-         Write-Output ('CLAUDE_WRAPPED:' + (claude --version)); \
+         Write-Output 'COPILOT_ARGV<'; copilot --plugin-dir C:\\user\\extra --version; Write-Output 'COPILOT_ARGV>'; \
+         Write-Output 'CLAUDE_ARGV<'; claude --version; Write-Output 'CLAUDE_ARGV>'; \
          Write-Output ('CODEX_WRAPPED:' + (codex --version)); \
          Write-Output ('GEMINI_WRAPPED:' + (gemini --version)); \
          $env:TMATE_NO_AGENT_WRAP = '1'; \
@@ -1290,26 +1309,33 @@ fn f3_pwsh_shell_wrappers_execute_end_to_end() {
             "{shell_exe} wrapper test failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
         );
 
-        let copilot_wrapped = stdout
-            .lines()
-            .find(|l| l.starts_with("COPILOT_WRAPPED:"))
-            .expect("COPILOT_WRAPPED line");
-        assert!(copilot_wrapped.contains("--plugin-dir"));
-        assert!(copilot_wrapped.contains("copilot-plugin"));
-        assert!(copilot_wrapped.contains("--additional-mcp-config"));
-        assert!(copilot_wrapped.contains("mcp-config.json"));
-        assert!(copilot_wrapped.contains(r"C:\user\extra"));
-        assert!(copilot_wrapped.contains("--version"));
-
-        let claude_wrapped = stdout
-            .lines()
-            .find(|l| l.starts_with("CLAUDE_WRAPPED:"))
-            .expect("CLAUDE_WRAPPED line");
-        assert!(claude_wrapped.contains("--settings"));
-        assert!(claude_wrapped.contains("claude-settings.json"));
-        assert!(claude_wrapped.contains("--mcp-config"));
-        assert!(claude_wrapped.contains("mcp-config.json"));
-        assert!(claude_wrapped.contains("--version"));
+        let sd = state_dir.to_string_lossy();
+        assert_eq!(
+            argv_block(&stdout, "COPILOT_ARGV"),
+            [
+                "--plugin-dir".to_string(),
+                format!(r"{sd}\copilot-plugin"),
+                "--additional-mcp-config".to_string(),
+                format!(r"@{sd}\mcp-config.json"),
+                "--plugin-dir".to_string(),
+                r"C:\user\extra".to_string(),
+                "--version".to_string(),
+            ],
+            "{shell_exe} copilot argv"
+        );
+        assert_eq!(
+            argv_block(&stdout, "CLAUDE_ARGV"),
+            [
+                "--settings".to_string(),
+                format!(r"{sd}\claude-settings.json"),
+                "--mcp-config".to_string(),
+                format!(r"{sd}\mcp-config.json"),
+                "--plugin-dir".to_string(),
+                format!(r"{sd}\skills-plugin"),
+                "--version".to_string(),
+            ],
+            "{shell_exe} claude argv"
+        );
 
         let codex_wrapped = stdout
             .lines()
@@ -1371,7 +1397,7 @@ fn f3_bash_shell_wrappers_execute_end_to_end() {
 
     let tmp = tempdir().unwrap();
     let data_dir = tmp.path().join("data");
-    let state_dir = tmp.path().join("pane-wiring");
+    let state_dir = tmp.path().join(WIRING_DIR_NAME);
     let bin_dir = tmp.path().join("bin");
     std::fs::create_dir_all(&bin_dir).unwrap();
 
@@ -1383,6 +1409,8 @@ fn f3_bash_shell_wrappers_execute_end_to_end() {
         pane_id: "pane-shell-1".to_string(),
         runner_bin: Some("/usr/local/bin/tmate-runner".to_string()),
         state_dir: state_dir.clone(),
+        skill_scope: tmate_agent_adapters::SkillScope::Standard,
+        use_devcontainer: false,
     };
     tmate_agent_adapters::materialize_agent_wiring(tmate_domain::RuntimeKind::LoginShell, &ep)
         .unwrap();
@@ -1392,7 +1420,7 @@ fn f3_bash_shell_wrappers_execute_end_to_end() {
         std::fs::write(
             &stub,
             format!(
-                "#!/bin/sh\necho \"BIN={name} GEMINI_DEFAULTS=${{GEMINI_CLI_SYSTEM_DEFAULTS_PATH:-}} ARGS=$*\"\n"
+                "#!/bin/sh\necho \"BIN={name} GEMINI_DEFAULTS=${{GEMINI_CLI_SYSTEM_DEFAULTS_PATH:-}} ARGS=$*\"\nfor a in \"$@\"; do printf 'ARG=%s\\n' \"$a\"; done\n"
             ),
         )
         .unwrap();
@@ -1403,8 +1431,8 @@ fn f3_bash_shell_wrappers_execute_end_to_end() {
 
     let script = format!(
         "source '{}'; \
-         echo \"COPILOT_WRAPPED:$(copilot --plugin-dir /user/extra --version)\"; \
-         echo \"CLAUDE_WRAPPED:$(claude --version)\"; \
+         echo 'COPILOT_ARGV<'; copilot --plugin-dir /user/extra --version; echo 'COPILOT_ARGV>'; \
+         echo 'CLAUDE_ARGV<'; claude --version; echo 'CLAUDE_ARGV>'; \
          echo \"CODEX_WRAPPED:$(codex --version)\"; \
          echo \"GEMINI_WRAPPED:$(gemini --version)\"; \
          TMATE_NO_AGENT_WRAP=1; echo \"COPILOT_OPT_OUT:$(copilot --version)\"; \
@@ -1430,10 +1458,31 @@ fn f3_bash_shell_wrappers_execute_end_to_end() {
         output.status.success(),
         "bash wrapper test failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
     );
-    assert!(stdout.contains("--plugin-dir"));
-    assert!(stdout.contains("--additional-mcp-config"));
-    assert!(stdout.contains("/user/extra"));
-    assert!(stdout.contains("--settings"));
+    let sd = state_dir.to_string_lossy();
+    assert_eq!(
+        argv_block(&stdout, "COPILOT_ARGV"),
+        [
+            "--plugin-dir".to_string(),
+            format!("{sd}/copilot-plugin"),
+            "--additional-mcp-config".to_string(),
+            format!("@{sd}/mcp-config.json"),
+            "--plugin-dir".to_string(),
+            "/user/extra".to_string(),
+            "--version".to_string(),
+        ]
+    );
+    assert_eq!(
+        argv_block(&stdout, "CLAUDE_ARGV"),
+        [
+            "--settings".to_string(),
+            format!("{sd}/claude-settings.json"),
+            "--mcp-config".to_string(),
+            format!("{sd}/mcp-config.json"),
+            "--plugin-dir".to_string(),
+            format!("{sd}/skills-plugin"),
+            "--version".to_string(),
+        ]
+    );
     assert!(stdout.contains("hooks.PreToolUse="));
     assert!(stdout.contains("gemini-settings.json"));
     let opt_out = stdout

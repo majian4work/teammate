@@ -1,5 +1,8 @@
 # Built-in Skills Distribution & Session-Scoped Injection Design
 
+> **Superseded** by [`../SKILLS_DISTRIBUTION.md`](../SKILLS_DISTRIBUTION.md) (user-approved three-tier
+> design, 2027-01-01). This earlier draft was never approved; kept for history only.
+
 ## 1. Vision & Core Principles
 
 Teammate orchestrates coding agents across multiple servers (Windows / Linux / macOS) over a Peer-to-Peer Mesh. For those agents to effectively use `tmate` CLI, collaborate inside a **Team**, or safely run **Self-Evolve**, they need accurate, up-to-date operational skills—without polluting user Git repositories or silently modifying global user configs.
