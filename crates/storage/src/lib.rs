@@ -44,6 +44,7 @@ impl TeamMessagePrune {
     }
 }
 
+mod causal_log;
 /// Authoritative Epoch 1 baseline `v1` table/column contract.
 /// Pre-v0.4.0 dev tables retired before the Epoch 1 baseline tag.
 /// Existing dev databases may still contain these tables; ignore them silently without dropping.
@@ -262,6 +263,7 @@ impl Store {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
+        causal_log::configure_connection(&conn)?;
 
         conn.execute_batch(
             r#"
@@ -392,6 +394,8 @@ impl Store {
         if !has_causal_extra_json {
             conn.execute("ALTER TABLE causal_events ADD COLUMN extra_json TEXT", [])?;
         }
+        // Additive indexes only: older Epoch 1 builds open (and keep maintaining) them as-is.
+        conn.execute_batch(causal_log::CREATE_CAUSAL_EVENT_INDEXES_SQL)?;
 
         // v1 -> v2 Expand: create `todos`, project any `todo` events an older build stored
         // (e.g. relayed from a newer peer) and tag the DB in ONE immediate transaction (SQLite
@@ -1888,15 +1892,14 @@ impl Store {
         let found = match owner_node_id {
             Some(owner) => conn
                 .query_row(
-                    "SELECT 1 FROM causal_events
-                     WHERE entity_type = ?1 AND entity_id = ?2 AND origin_node_id = ?3 LIMIT 1",
+                    causal_log::TOMBSTONE_BY_OWNER_SQL,
                     params![entity_type, entity_id, owner],
                     |_| Ok(()),
                 )
                 .optional()?,
             None => conn
                 .query_row(
-                    "SELECT 1 FROM causal_events WHERE entity_type = ?1 AND entity_id = ?2 LIMIT 1",
+                    causal_log::EVENT_OF_ENTITY_SQL,
                     params![entity_type, entity_id],
                     |_| Ok(()),
                 )
@@ -2707,7 +2710,7 @@ impl Store {
         hlc: HlcTimestamp,
     ) -> Result<CausalEvent, StorageError> {
         let last_seq: i64 = conn.query_row(
-            "SELECT COALESCE(MAX(origin_seq), 0) FROM causal_events WHERE origin_node_id = ?1",
+            causal_log::NEXT_SEQ_BASE_SQL,
             params![origin_node_id],
             |row| row.get(0),
         )?;
@@ -2780,12 +2783,8 @@ impl Store {
             return Ok(None);
         };
         let conn = self.conn.lock().expect("store mutex poisoned");
-        let mut stmt = conn.prepare(
-            "SELECT origin_node_id, hlc_wall_ms, hlc_logical, payload_json
-             FROM causal_events
-             WHERE entity_type = 'server_tombstone'",
-        )?;
-        let rows = stmt.query_map([], |row| {
+        let mut stmt = conn.prepare(causal_log::EVENTS_OF_TYPE_SQL)?;
+        let rows = stmt.query_map(params!["server_tombstone"], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, i64>(1)?,
@@ -2836,19 +2835,16 @@ impl Store {
         let mut updated = 0usize;
         let (ws_ids, sess_ids): (Vec<String>, Vec<String>) = {
             let conn = self.conn.lock().expect("store mutex poisoned");
-            let mut ws_stmt = conn.prepare(
-                "SELECT DISTINCT entity_id FROM causal_events
-                 WHERE origin_node_id = ?1 AND entity_type = 'workspace'",
-            )?;
-            let ws_ids = ws_stmt
-                .query_map(params![origin_node_id], |row| row.get::<_, String>(0))?
+            let mut stmt = conn.prepare(causal_log::ENTITY_IDS_OF_ORIGIN_SQL)?;
+            let ws_ids = stmt
+                .query_map(params![origin_node_id, "workspace"], |row| {
+                    row.get::<_, String>(0)
+                })?
                 .collect::<Result<Vec<_>, _>>()?;
-            let mut sess_stmt = conn.prepare(
-                "SELECT DISTINCT entity_id FROM causal_events
-                 WHERE origin_node_id = ?1 AND entity_type = 'pane'",
-            )?;
-            let sess_ids = sess_stmt
-                .query_map(params![origin_node_id], |row| row.get::<_, String>(0))?
+            let sess_ids = stmt
+                .query_map(params![origin_node_id, "pane"], |row| {
+                    row.get::<_, String>(0)
+                })?
                 .collect::<Result<Vec<_>, _>>()?;
             (ws_ids, sess_ids)
         };
@@ -2876,18 +2872,7 @@ impl Store {
 
     pub fn version_vector(&self) -> Result<VersionVector, StorageError> {
         let conn = self.conn.lock().expect("store mutex poisoned");
-        let mut stmt = conn.prepare(
-            "SELECT origin_node_id, MAX(origin_seq) FROM causal_events GROUP BY origin_node_id",
-        )?;
-        let rows = stmt.query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
-        })?;
-        let mut vv = VersionVector::new();
-        for row in rows {
-            let (node, seq) = row?;
-            vv.insert(node, seq as u64);
-        }
-        Ok(vv)
+        causal_log::version_vector_locked(&conn)
     }
 
     pub fn events_missing_for(
@@ -2895,49 +2880,7 @@ impl Store {
         remote_vv: &VersionVector,
     ) -> Result<Vec<CausalEvent>, StorageError> {
         let conn = self.conn.lock().expect("store mutex poisoned");
-        let mut stmt = conn.prepare(
-            "SELECT origin_node_id, origin_seq, hlc_wall_ms, hlc_logical, entity_type, entity_id, payload_json, extra_json
-             FROM causal_events
-             ORDER BY hlc_wall_ms ASC, hlc_logical ASC, origin_seq ASC",
-        )?;
-        let rows = stmt.query_map([], |row| {
-            let origin_node_id: String = row.get(0)?;
-            let origin_seq: i64 = row.get(1)?;
-            let wall_ms: i64 = row.get(2)?;
-            let logical: i64 = row.get(3)?;
-            let entity_type: String = row.get(4)?;
-            let entity_id: String = row.get(5)?;
-            let payload_json: String = row.get(6)?;
-            let extra_json: Option<String> = row.get(7)?;
-            let extra = extra_json
-                .as_deref()
-                .and_then(|raw| {
-                    serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(raw).ok()
-                })
-                .unwrap_or_default();
-            Ok(CausalEvent {
-                origin_node_id: origin_node_id.clone(),
-                origin_seq: origin_seq as u64,
-                hlc: HlcTimestamp {
-                    wall_ms,
-                    logical: logical as u32,
-                    node_id: origin_node_id,
-                },
-                entity_type,
-                entity_id,
-                payload_json,
-                extra,
-            })
-        })?;
-        let mut missing = Vec::new();
-        for row in rows {
-            let ev = row?;
-            let seen = remote_vv.get(&ev.origin_node_id).copied().unwrap_or(0);
-            if ev.origin_seq > seen {
-                missing.push(ev);
-            }
-        }
-        Ok(missing)
+        causal_log::events_missing_for_locked(&conn, remote_vv)
     }
 
     pub fn upsert_team(&self, team: &tmate_domain::Team) -> Result<(), StorageError> {
@@ -2973,13 +2916,17 @@ impl Store {
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction()?;
         tx.execute(
-            "DELETE FROM team_messages WHERE team_id IN
-                (SELECT entity_id FROM causal_events WHERE entity_type = 'team_deleted')",
+            &format!(
+                "DELETE FROM team_messages WHERE team_id IN ({})",
+                causal_log::TEAM_DELETED_IDS_SQL
+            ),
             [],
         )?;
         let removed = tx.execute(
-            "DELETE FROM teams WHERE id IN
-                (SELECT entity_id FROM causal_events WHERE entity_type = 'team_deleted')",
+            &format!(
+                "DELETE FROM teams WHERE id IN ({})",
+                causal_log::TEAM_DELETED_IDS_SQL
+            ),
             [],
         )?;
         tx.commit()?;
@@ -3261,7 +3208,7 @@ impl Store {
         let conn = self.conn.lock().expect("store mutex poisoned");
         Ok(conn
             .query_row(
-                "SELECT 1 FROM causal_events WHERE entity_type = ?1 AND entity_id = ?2 LIMIT 1",
+                causal_log::EVENT_OF_ENTITY_SQL,
                 params![entity_type, entity_id],
                 |_| Ok(()),
             )
@@ -3301,13 +3248,29 @@ impl Store {
     ///   Team that was idle for weeks keeps its history when it wakes up;
     /// - each Team keeps at most `max_per_team` messages, trimming the oldest first.
     ///
-    /// Freed pages are handed back with `PRAGMA incremental_vacuum` (a no-op unless the DB
-    /// uses `auto_vacuum = INCREMENTAL`; otherwise SQLite reuses them for new rows).
+    /// Free pages are handed back in bounded `PRAGMA incremental_vacuum(N)` slices on every pass,
+    /// also when nothing was deleted, so pages left over by a capped pass follow on the next one
+    /// (a no-op unless the DB uses `auto_vacuum = INCREMENTAL`; otherwise SQLite reuses them).
     pub fn prune_team_messages(
         &self,
         now_ms: i64,
         active_days: usize,
         max_per_team: usize,
+    ) -> Result<TeamMessagePrune, StorageError> {
+        self.prune_team_messages_capped(
+            now_ms,
+            active_days,
+            max_per_team,
+            causal_log::MAX_VACUUM_PAGES_PER_PASS,
+        )
+    }
+
+    pub(crate) fn prune_team_messages_capped(
+        &self,
+        now_ms: i64,
+        active_days: usize,
+        max_per_team: usize,
+        max_vacuum_pages: u32,
     ) -> Result<TeamMessagePrune, StorageError> {
         const DAY_MS: i64 = 86_400_000;
         let mut conn = self.conn.lock().expect("store mutex poisoned");
@@ -3358,9 +3321,8 @@ impl Store {
             }
         }
         tx.commit()?;
-        if out.total() > 0 {
-            conn.execute_batch("PRAGMA incremental_vacuum;")?;
-        }
+        drop(conn);
+        self.vacuum_freelist(causal_log::VACUUM_PAGES_PER_SLICE, max_vacuum_pages)?;
         Ok(out)
     }
 
@@ -3371,10 +3333,7 @@ impl Store {
         after_rowid: i64,
     ) -> Result<Vec<(i64, CausalEvent)>, StorageError> {
         let conn = self.conn.lock().expect("store mutex poisoned");
-        let mut stmt = conn.prepare(
-            "SELECT rowid, origin_node_id, origin_seq, hlc_wall_ms, hlc_logical, entity_id, payload_json
-             FROM causal_events WHERE entity_type = ?1 AND rowid > ?2 ORDER BY rowid ASC",
-        )?;
+        let mut stmt = conn.prepare(causal_log::EVENTS_OF_TYPE_AFTER_SQL)?;
         let rows = stmt.query_map(params![entity_type, after_rowid], |row| {
             let origin_node_id: String = row.get(1)?;
             Ok((
