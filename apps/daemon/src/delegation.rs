@@ -1,4 +1,4 @@
-//! Delegation tree (`docs/design/todo/DELEGATION_TREE.md`): parent → child panes, launch tasks,
+//! Delegation tree (`docs/design/DELEGATION.md`): parent → child panes, launch tasks,
 //! child waits, and lifecycle cascade. The pane owner stays authoritative for `PaneRecord.spawn`
 //! and the launch Dispatch; parents find their children by reverse lookup over `PaneRecord`s.
 
@@ -1151,6 +1151,40 @@ mod tests {
         let v = child_view(&offline, Some(&d_run), String::new());
         assert!(!v.done, "an unreachable child is not finished");
         assert_eq!(v.status, "offline");
+    }
+
+    #[test]
+    fn terminal_launch_task_ignores_a_later_turn_wait() {
+        // Kept in lockstep with the Desktop's `child_task_state` (views/delegation.rs).
+        for status in [
+            DispatchStatus::Done,
+            DispatchStatus::Failed,
+            DispatchStatus::Cancelled,
+        ] {
+            for pane_status in [PaneStatus::NeedsApproval, PaneStatus::WaitingCredential] {
+                let pane = PaneRecord {
+                    id: "pane-c".into(),
+                    status: pane_status,
+                    active_tool: Some("bash".into()),
+                    spawn: Some(Box::new(PaneSpawn {
+                        parent_pane_id: "pane-p".into(),
+                        launch_dispatch_id: Some("dsp-1".into()),
+                        depth: 1,
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                };
+                let d = Dispatch {
+                    id: "dsp-1".into(),
+                    status,
+                    ..Default::default()
+                };
+                let v = child_view(&pane, Some(&d), String::new());
+                assert!(v.done, "{status:?} + {pane_status:?}");
+                assert_eq!(v.blocked, None, "{status:?} + {pane_status:?}");
+                assert_eq!(v.status, status_label(status));
+            }
+        }
     }
 
     #[test]

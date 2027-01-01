@@ -209,7 +209,7 @@ This log records every user-approved architectural or ownership change governed 
 
 ## 2026-12-30 — Agent Delegation Tree (Pane Spawn Provenance)
 
-- **Decision**: Add parent → child pane spawn provenance on top of the existing Dispatch subsystem: `tmate_open_pane` gains `task` / `parent` / `close_when_done`, new MCP tools `tmate_await_children` / `tmate_list_children`, optional `Dispatch.blocked_reason`; children always exit with their parent; depth limit 3 and at most 8 live children per parent; children stay in their real Workspace/Tab (indented under the parent tab in the same Workspace, `↳ parent` marker across Workspaces/Servers). Full draft: `docs/design/todo/DELEGATION_TREE.md`.
+- **Decision**: Add parent → child pane spawn provenance on top of the existing Dispatch subsystem: `tmate_open_pane` gains `task` / `parent` / `close_when_done`, new MCP tools `tmate_await_children` / `tmate_list_children`, optional `Dispatch.blocked_reason`; children always exit with their parent; depth limit 3 and at most 8 live children per parent; children stay in their real Workspace/Tab (indented under the parent tab in the same Workspace, `↳ parent` marker across Workspaces/Servers). Full draft: `docs/design/DELEGATION.md`.
 - **Previous design**: Agents could open panes and send Dispatches, but no structured parent/child relationship, child status aggregation, or lifecycle coupling existed.
 - **Reason**: Lets agents split work into sub-tasks reliably while the user sees who delegated what at a glance, without adding a new panel or a template/role library.
 - **Approver**: `@majian4work` (user)
@@ -232,7 +232,7 @@ This log records every user-approved architectural or ownership change governed 
 
 - **Decision**: Separate CLI `team post` and MCP member reports from explicit task dispatch. Reports never type, paste, submit, or interrupt a PTY, even when addressed, replayed, or delivered to older peers. Explicit task dispatch retains its approval and hop controls. Route by an explicit recipient or verified reply correlation to the originating pane, never by guessing a lead or selecting the most recent sender. Unaddressed chat stays in the team history.
 - **Delivery**: The recipient's `tmated` owns durable pending reports, deduplicated by stable message and recipient IDs, not timestamps. Wake active waiters by event and notify working agents via supported hook context. Without a safe wake interface, show unread state in Desktop and deliver at the next supported interaction; never simulate input after a timeout. Only explicit decision requests use the existing Needs You flow. Preserve the user's draft, caret and IME composition; no automatic focus changes. Use additive, rolling-compatible L1/L3 and storage changes only, with no unsafe fallback.
-- **Previous design**: Team mentions created PTY dispatches even for member reports; ordinary posts stayed in chat without notifying the originating agent. See `AGENTS.md` §§1–2 and the non-PTY return principle in `docs/design/todo/DELEGATION_TREE.md`.
+- **Previous design**: Team mentions created PTY dispatches even for member reports; ordinary posts stayed in chat without notifying the originating agent. See `AGENTS.md` §§1–2 and the non-PTY return principle in `docs/design/DELEGATION.md`.
 - **Reason**: Prevent reports from merging with or submitting unfinished input while keeping remote replies discoverable across disconnects, retries and daemon restarts.
 - **Approver**: `@majian4work` (user)
 

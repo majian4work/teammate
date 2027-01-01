@@ -25,6 +25,7 @@ pub(crate) mod agent_activity;
 mod automation;
 mod chrome;
 mod debug;
+pub(crate) mod delegation;
 pub(crate) mod pane_needs_you;
 pub(crate) mod servers;
 mod settings;

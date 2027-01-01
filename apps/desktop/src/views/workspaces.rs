@@ -283,6 +283,8 @@ impl TmateApp {
                     && !Self::is_self_evolve_pane(s)
             })
             .collect();
+        let live_panes: Vec<&tmate_domain::PaneRecord> =
+            active_panes.iter().map(|&(_, s)| s).collect();
 
         let mut session_list = v_flex()
             .flex_1()
@@ -620,6 +622,9 @@ impl TmateApp {
                     };
                     let attn_ws_key = first_tab.workspace_key().to_string();
                     let ctx_group_id = first_tab.workspace_key().to_string();
+                    let ws_panes: Vec<&tmate_domain::PaneRecord> =
+                        tabs.iter().map(|(_, s)| *s).collect();
+                    let deleg_rows = self.render_delegation_rows(&ws_panes, &live_panes, cx);
 
                     let session_block = v_flex().pl_3().gap(px(2.0)).child(
                         div()
@@ -829,7 +834,7 @@ impl TmateApp {
                             }),
                     );
 
-                    session_list = session_list.child(session_block);
+                    session_list = session_list.child(session_block.children(deleg_rows));
                 }
             }
         }
@@ -2144,6 +2149,208 @@ pub(crate) fn group_sidebar_workspaces<'a>(
         .collect()
 }
 
+impl TmateApp {
+    /// Delegation tree rows under one Workspace row (`docs/design/DELEGATION.md` §7): children
+    /// nest under a same-Workspace parent; a child whose parent lives in another Workspace or
+    /// Server stays here with a `↳` mark that jumps to the parent. Empty for ordinary Workspaces.
+    fn render_delegation_rows(
+        &self,
+        ws_panes: &[&tmate_domain::PaneRecord],
+        live: &[&tmate_domain::PaneRecord],
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        use crate::views::delegation::{
+            self as dg, BlockedReason, ChildTaskState, ParentLink, RowKind,
+        };
+        let loc = self.locale;
+        let mono = cx.theme().mono_font_family.clone();
+        let muted = cx.theme().muted_foreground;
+        let fg = cx.theme().foreground;
+        let hover_bg = cx.theme().secondary;
+        dg::workspace_delegation_rows(ws_panes, live)
+            .into_iter()
+            .map(|row| {
+                let pane = row.pane;
+                let key = pane.id.clone();
+                let online = self.pane_owner_online(pane);
+                let launch = pane
+                    .spawn
+                    .as_deref()
+                    .and_then(|s| s.launch_dispatch_id.as_deref())
+                    .and_then(|id| self.dispatches.iter().find(|d| d.id == id));
+                let state = match &row.kind {
+                    RowKind::Parent => None,
+                    RowKind::Child(_) => Some(dg::child_task_state(pane, online, launch)),
+                };
+                let title = dg::child_row_title(pane, || self.pane_display_title(pane));
+                let selected = self.selected_pane_id.as_deref() == Some(pane.id.as_str());
+                let tab_label = if pane.pane_num > 1 {
+                    format!("t{}/p{}", pane.tab_num, pane.pane_num)
+                } else {
+                    format!("t{}", pane.tab_num)
+                };
+                let row_tip: SharedString =
+                    format!("{title} · {}", self.pane_tab_addr_label(pane)).into();
+                let blocked_text = match &state {
+                    Some(ChildTaskState::Blocked(reason)) => Some(match reason {
+                        BlockedReason::Approval(Some(tool)) => {
+                            format!("{} · {tool}", t(loc, TextKey::AgentWaitingApproval))
+                        }
+                        BlockedReason::Approval(None) => {
+                            t(loc, TextKey::AgentWaitingApproval).to_string()
+                        }
+                        BlockedReason::Credential => {
+                            t(loc, TextKey::PaneStatusWaitingCredential).to_string()
+                        }
+                        BlockedReason::Other(raw) => raw.clone(),
+                    }),
+                    _ => None,
+                };
+
+                // Status mark: the blocked reason is spelled out on its own line, so the dot
+                // carries no tooltip there (single representation).
+                let dot = |color: Hsla, ring: bool, tip: Option<SharedString>| {
+                    let el = div()
+                        .id(SharedString::from(format!("deleg-state-{key}")))
+                        .flex_shrink_0()
+                        .size(px(10.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(div().size(px(6.0)).rounded_full().map(|d| {
+                            if ring {
+                                d.border_1().border_color(color)
+                            } else {
+                                d.bg(color)
+                            }
+                        }));
+                    match tip {
+                        Some(tip) => el
+                            .tooltip(move |window, cx| {
+                                gpui_kit::component::tooltip::Tooltip::new(tip.clone())
+                                    .build(window, cx)
+                            })
+                            .into_any_element(),
+                        None => el.into_any_element(),
+                    }
+                };
+                let label = |k: TextKey| -> Option<SharedString> { Some(t(loc, k).into()) };
+                let mark: AnyElement = match &state {
+                    Some(ChildTaskState::Working) => render_agent_working_glyph(
+                        SharedString::from(format!("deleg-working-{key}")),
+                        cx.theme().info,
+                        loc,
+                    ),
+                    Some(ChildTaskState::Queued) => {
+                        dot(muted, true, label(TextKey::TeamDispatchQueued))
+                    }
+                    Some(ChildTaskState::Blocked(_)) => dot(cx.theme().warning, false, None),
+                    Some(ChildTaskState::Done) => {
+                        dot(cx.theme().success, false, label(TextKey::TeamDispatchDone))
+                    }
+                    Some(ChildTaskState::Failed) => {
+                        dot(cx.theme().danger, false, label(TextKey::TeamDispatchFailed))
+                    }
+                    Some(ChildTaskState::Cancelled) => {
+                        dot(muted, false, label(TextKey::TeamDispatchCancelled))
+                    }
+                    Some(ChildTaskState::Idle) | None => {
+                        div().flex_shrink_0().size(px(10.0)).into_any_element()
+                    }
+                };
+
+                let parent_mark = match &row.kind {
+                    RowKind::Child(ParentLink::Elsewhere(parent_id)) => {
+                        let parent_addr = live
+                            .iter()
+                            .find(|p| &p.id == parent_id)
+                            .map(|p| self.pane_tab_addr_label(p))
+                            .unwrap_or_default();
+                        let tip: SharedString =
+                            format!("{} {parent_addr}", t(loc, TextKey::DelegationParentTooltip))
+                                .into();
+                        let parent_id = parent_id.clone();
+                        Some(
+                            div()
+                                .id(SharedString::from(format!("deleg-parent-{key}")))
+                                .flex_shrink_0()
+                                .px(px(2.0))
+                                .text_size(px(11.0))
+                                .text_color(muted)
+                                .hover(|s| s.text_color(fg))
+                                .child("↳")
+                                .tooltip(move |window, cx| {
+                                    gpui_kit::component::tooltip::Tooltip::new(tip.clone())
+                                        .build(window, cx)
+                                })
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.session_context_menu = None;
+                                        this.select_pane(parent_id.clone(), cx);
+                                        window.focus(&this.term_focus_handle, cx);
+                                    }),
+                                ),
+                        )
+                    }
+                    _ => None,
+                };
+
+                let jump_id = pane.id.clone();
+                v_flex()
+                    .id(SharedString::from(format!("deleg-row-{key}")))
+                    .w_full()
+                    .pl(px(10.0 + 12.0 * f32::from(row.level)))
+                    .pr_2()
+                    .py(px(2.0))
+                    .rounded(cx.theme().radius)
+                    .hover(|s| s.bg(hover_bg))
+                    .tooltip(move |window, cx| {
+                        gpui_kit::component::tooltip::Tooltip::new(row_tip.clone())
+                            .build(window, cx)
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.session_context_menu = None;
+                        this.select_pane(jump_id.clone(), cx);
+                        window.focus(&this.term_focus_handle, cx);
+                    }))
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .min_w_0()
+                            .items_center()
+                            .gap_1p5()
+                            .child(mark)
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .truncate()
+                                    .text_color(if selected { fg } else { muted })
+                                    .when(selected, |d| d.font_medium())
+                                    .child(title),
+                            )
+                            .children(parent_mark)
+                            .child(render_addr_chip(tab_label, cx.theme().blue, mono.clone())),
+                    )
+                    .when_some(blocked_text, |el, txt| {
+                        el.child(
+                            div()
+                                .pl(px(16.0))
+                                .text_size(px(10.0))
+                                .text_color(cx.theme().warning)
+                                .truncate()
+                                .child(txt),
+                        )
+                    })
+                    .into_any_element()
+            })
+            .collect()
+    }
+}
+
 /// Theme token for a Workspace row status mark (see `agent_activity::RowMarkTone`).
 fn row_mark_color(tone: crate::views::agent_activity::RowMarkTone, cx: &App) -> Hsla {
     use crate::views::agent_activity::RowMarkTone;
@@ -2644,5 +2851,27 @@ mod tests {
         assert!(refresh.contains("let search_gen = self.term_search_gen;"));
         assert!(refresh.contains("Self::terminal_search_reply_current("));
         assert!(refresh.contains("this.term_search_gen,"));
+    }
+    #[test]
+    fn sidebar_delegation_rows_come_from_the_shared_tree_and_cached_dispatches() {
+        let src = include_str!("workspaces.rs");
+        let prod = &src[..src.find("#[cfg(test)]").unwrap()];
+        // Every Workspace row appends its delegation subtree, built from live panes only.
+        assert!(prod.contains("session_block.children(deleg_rows)"));
+        assert!(prod.contains("self.render_delegation_rows(&ws_panes, &live_panes, cx)"));
+        let body = &prod[prod.find("fn render_delegation_rows(").unwrap()..];
+        let body = &body[..body.find("\n    }\n").unwrap()];
+        assert!(body.contains("dg::workspace_delegation_rows(ws_panes, live)"));
+        assert!(body.contains("dg::child_task_state(pane, online, launch)"));
+        // Status comes from the Dispatch cache: no IPC or blocking call while rendering.
+        assert!(body.contains("self.dispatches.iter()"));
+        for banned in [
+            "self.client",
+            "block_on",
+            "refresh_sync",
+            "std::process::Command",
+        ] {
+            assert!(!body.contains(banned), "{banned}");
+        }
     }
 }

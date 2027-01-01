@@ -1188,7 +1188,7 @@ pub struct PaneRecord {
     #[serde(default)]
     pub agent_turn_active: bool,
     /// Delegation provenance: set by the owner when this pane was spawned by a parent pane
-    /// (`docs/design/todo/DELEGATION_TREE.md` §4.1). Children are found by reverse lookup.
+    /// (`docs/design/DELEGATION.md` §3). Children are found by reverse lookup.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spawn: Option<Box<PaneSpawn>>,
     #[serde(flatten, default, skip_serializing_if = "serde_json::Map::is_empty")]

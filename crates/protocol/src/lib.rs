@@ -410,7 +410,7 @@ pub enum ClientRequest {
         #[serde(default)]
         new_workspace: bool,
         /// Delegation: open this pane as a child of `spawn.parent_pane_id`
-        /// (`docs/design/todo/DELEGATION_TREE.md` §5). `None` keeps the legacy behavior.
+        /// (`docs/design/DELEGATION.md` §4). `None` keeps the legacy behavior.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         spawn: Option<PaneSpawnRequest>,
     },

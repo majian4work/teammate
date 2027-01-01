@@ -1,4 +1,4 @@
-//! Two-node Mesh E2E for the delegation tree (`docs/design/todo/DELEGATION_TREE.md`):
+//! Two-node Mesh E2E for the delegation tree (`docs/design/DELEGATION.md`):
 //! a parent on node A opens a child with a task on node B; B stores `spawn`, binds the launch
 //! Dispatch and delivers the task to the child's PTY; a foreign parent is rejected; and the
 //! parent's exit cascades to the remote child.

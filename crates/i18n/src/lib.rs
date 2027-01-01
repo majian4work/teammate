@@ -400,6 +400,7 @@ pub enum TextKey {
     TeamAuthorSystem,
     TeamNoteBadge,
     TeamReportBadge,
+    DelegationParentTooltip,
     TeamReportChatOnlyTooltip,
     TeamReportPendingTooltip,
     TeamHopLimitReached,
@@ -1672,6 +1673,8 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
         (Locale::ZhCn, TextKey::TeamNoteBadge) => "备注",
         (Locale::En, TextKey::TeamReportBadge) => "Report",
         (Locale::ZhCn, TextKey::TeamReportBadge) => "回报",
+        (Locale::En, TextKey::DelegationParentTooltip) => "Delegated from",
+        (Locale::ZhCn, TextKey::DelegationParentTooltip) => "委派自",
         (Locale::En, TextKey::TeamReportChatOnlyTooltip) => {
             "No addressed recipient: kept in chat only, never typed into a terminal"
         }

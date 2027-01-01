@@ -1145,16 +1145,49 @@ impl TmateApp {
         cx.notify();
     }
 
+    /// Reloads the recent Dispatch list, then re-reads by id (off the UI thread) the launch
+    /// Dispatches of live delegated children that fell off its cap, so long-lived children keep
+    /// their terminal status after a restart or resync (`docs/design/DELEGATION.md` §7).
     pub(crate) fn refresh_dispatches_async(&mut self, cx: &mut Context<Self>) {
         let client = self.client.clone();
         let runtime = self.runtime.clone();
         cx.spawn(async move |this, cx| {
+            let list_client = client.clone();
             let res = runtime
-                .spawn(async move { client.list_dispatches(None, None).await })
+                .spawn(async move { list_client.list_dispatches(None, None).await })
                 .await;
-            if let Ok(Ok(list)) = res {
+            let Ok(Ok(list)) = res else {
+                return;
+            };
+            let Ok(missing) = this.update(cx, |this, cx| {
+                let live = crate::views::delegation::live_launch_dispatch_ids(
+                    this.snapshot.sessions.iter(),
+                );
+                let missing = crate::views::delegation::apply_recent_dispatches(
+                    &mut this.dispatches,
+                    list,
+                    &live,
+                );
+                this.ensure_dispatch_anim_loop(cx);
+                cx.notify();
+                missing
+            }) else {
+                return;
+            };
+            if missing.is_empty() {
+                return;
+            }
+            let ids = missing.clone();
+            let res = runtime
+                .spawn(async move { client.get_dispatches(ids).await })
+                .await;
+            if let Ok(Ok(found)) = res {
                 let _ = this.update(cx, |this, cx| {
-                    this.dispatches = list;
+                    crate::views::delegation::backfill_launch_dispatches(
+                        &mut this.dispatches,
+                        found,
+                        &missing,
+                    );
                     this.ensure_dispatch_anim_loop(cx);
                     cx.notify();
                 });
@@ -1237,7 +1270,10 @@ impl TmateApp {
         } else {
             self.dispatches.insert(0, dispatch.clone());
             if self.dispatches.len() > 200 {
-                self.dispatches.truncate(200);
+                let keep = crate::views::delegation::live_launch_dispatch_ids(
+                    self.snapshot.sessions.iter(),
+                );
+                crate::views::delegation::trim_dispatch_cache(&mut self.dispatches, 200, &keep);
             }
         }
 
