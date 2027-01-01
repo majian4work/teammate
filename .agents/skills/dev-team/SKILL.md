@@ -50,3 +50,14 @@ When moving work between sessions:
 - Include current state: `main` sha, released versions per machine, open branches, known findings not yet scheduled,
   pending user decisions.
 - The receiving lead restates the backlog back to the user and waits for confirmation before starting work.
+
+## 5. Continuous Dogfooding Reflection
+
+Because the dev team runs inside Teammate itself, every member should surface real friction noticed while using
+Teammate (pane dispatch, Team Chat, terminal rendering, workspace switching, Mesh sync, CLI ergonomics, resource use):
+
+- Record only **observed, reproducible pain points** (include what you were doing and what felt slow, fragile, confusing,
+  or redundant — no speculative feature wishlists).
+- The lead collects these notes in the shared backlog and periodically presents a short, prioritized improvement/subtraction
+  digest to the user (**symptom → impact → proposed fix or cut**) for approval before scheduling.
+
