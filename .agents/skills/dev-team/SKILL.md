@@ -42,6 +42,17 @@ Models are a recommendation; the invariant is **reviewer model ≠ implementer m
 - Implementers reply with: commit sha + branch, tests run with results, anything not verified.
 - Keep messages short; put long specs in a file both machines can read (or paste them in full).
 
+## 3a. Shared Todos
+
+- Keep scheduled work in the shared todo list instead of ad-hoc chat lists. Agents use the MCP tools `tmate_todo_list`
+  / `tmate_todo_add` / `tmate_todo_update` / `tmate_todo_delete` (shells: `tmate todo ls|add|update|rm`).
+- Lead: add one todo per backlog item with a priority, assign it by Team alias (`assignee: "dev-win"`), and put the
+  spec path / base commit in `note`.
+- Implementers: call `tmate_todo_list` with `scope: "mine"` when starting; set `in_progress` when you pick an item up,
+  `blocked` plus a `note` when waiting, and `done` with the commit sha in `note` when delivered. The Team Chat report is
+  still required.
+- The todo list complements, never replaces, the lossless handoff below: it carries status, not the full spec.
+
 ## 4. Lossless Handoff
 
 When moving work between sessions:

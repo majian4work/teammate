@@ -5,5 +5,6 @@ pub(crate) mod lifecycle;
 mod mesh;
 pub(crate) mod panes;
 pub(crate) mod servers;
+pub(crate) mod todos;
 mod updates;
 mod workspaces;

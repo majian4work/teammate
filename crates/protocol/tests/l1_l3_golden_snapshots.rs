@@ -597,3 +597,119 @@ fn l1_and_l3_delegation_golden_snapshots_and_n_minus_1_compat() {
     assert!(reserialized.contains("\"future_spawn_field\":\"keep-me\""));
     assert!(reserialized.contains("\"future_pane_field\":1"));
 }
+
+fn todo_item() -> tmate_domain::TodoItem {
+    tmate_domain::TodoItem {
+        id: "todo-0123456789ab".into(),
+        title: "Wire todo sync".into(),
+        status: tmate_domain::TodoStatus::InProgress,
+        priority: tmate_domain::TodoPriority::P1,
+        note: Some("see TODO_PANEL.md".into()),
+        assignee_pane_id: Some("pane-dev".into()),
+        assignee_label: Some("dev-linux".into()),
+        workspace_id: Some("ws-abc".into()),
+        team_id: Some("team-1".into()),
+        created_by_pane_id: Some("pane-lead".into()),
+        created_at_ms: 1_700_000_000_000,
+        updated_at_ms: 1_700_000_000_500,
+        deleted: false,
+        extra: Default::default(),
+    }
+}
+
+#[test]
+fn l1_and_l3_todo_golden_snapshots_match() {
+    assert_golden(
+        "l1_list_todos",
+        &ClientRequest::ListTodos {
+            team_id: Some("team-1".into()),
+            workspace_id: None,
+            assignee: Some("@dev-linux".into()),
+            include_done: true,
+        },
+    );
+    assert_golden(
+        "l1_create_todo",
+        &ClientRequest::CreateTodo {
+            title: "Wire todo sync".into(),
+            priority: Some(tmate_domain::TodoPriority::P0),
+            note: Some("phase 1".into()),
+            assignee_pane_id: None,
+            assignee_label: Some("dev-linux".into()),
+            workspace_id: Some("ws-abc".into()),
+            team_id: Some("team-1".into()),
+        },
+    );
+    assert_golden(
+        "l1_update_todo",
+        &ClientRequest::UpdateTodo {
+            id: "todo-0123456789ab".into(),
+            title: None,
+            status: Some(tmate_domain::TodoStatus::Done),
+            priority: None,
+            note: Some(String::new()),
+            assignee_pane_id: None,
+            assignee_label: None,
+            workspace_id: None,
+            team_id: None,
+        },
+    );
+    assert_golden(
+        "l1_delete_todo",
+        &ClientRequest::DeleteTodo {
+            id: "todo-0123456789ab".into(),
+        },
+    );
+    let mut item = todo_item();
+    item.extra
+        .insert("future_field".into(), serde_json::json!({"x": 1}));
+    assert_golden("l3_todo_item", &item);
+}
+
+#[test]
+fn l1_and_l3_todo_minimal_defaults_and_n_minus_1_compat() {
+    let list: ClientRequest = serde_json::from_str(r#"{"type":"list_todos"}"#).unwrap();
+    assert!(matches!(
+        list,
+        ClientRequest::ListTodos {
+            team_id: None,
+            workspace_id: None,
+            assignee: None,
+            include_done: false
+        }
+    ));
+    let create: ClientRequest =
+        serde_json::from_str(r#"{"type":"create_todo","title":"t"}"#).unwrap();
+    assert!(matches!(
+        create,
+        ClientRequest::CreateTodo {
+            priority: None,
+            assignee_pane_id: None,
+            ..
+        }
+    ));
+    let update: ClientRequest =
+        serde_json::from_str(r#"{"type":"update_todo","id":"todo-1"}"#).unwrap();
+    assert!(matches!(
+        update,
+        ClientRequest::UpdateTodo {
+            title: None,
+            status: None,
+            ..
+        }
+    ));
+    assert!(serde_json::from_str::<ClientRequest>(r#"{"type":"create_todo"}"#).is_err());
+
+    // Minimal payload from any peer decodes with safe defaults.
+    let minimal: tmate_domain::TodoItem =
+        serde_json::from_str(r#"{"id":"todo-1","title":"t"}"#).unwrap();
+    assert_eq!(minimal.status, tmate_domain::TodoStatus::Pending);
+    assert_eq!(minimal.priority, tmate_domain::TodoPriority::P2);
+    assert!(!minimal.deleted && minimal.assignee_pane_id.is_none());
+
+    // Unknown fields from a newer node survive a relay round-trip.
+    let mut newer = serde_json::to_value(todo_item()).unwrap();
+    newer["future_field"] = serde_json::json!({"x": 1});
+    let parsed: tmate_domain::TodoItem = serde_json::from_value(newer.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&parsed).unwrap(), newer);
+}

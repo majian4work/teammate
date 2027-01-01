@@ -424,32 +424,34 @@ fn schema_downgrade_requires_matching_pre_upgrade_backup() {
     let data_dir = tmp.path();
     let db_path = data_dir.join("tmated.db");
 
-    // Create a v1 DB, take a v1 backup under `backups/`, then bump live DB schema_version to v2.
+    // Create a DB at the real binary's schema, back it up, then bump the live DB one version past
+    // it (simulating a future schema the candidate binary cannot open).
+    let current = tmate_storage::SCHEMA_VERSION;
+    let future = current + 1;
     let backups_dir = data_dir.join("backups");
     std::fs::create_dir_all(&backups_dir).unwrap();
-    let v1_backup = backups_dir.join("tmated-pre-upgrade-v1.db");
+    let backup = backups_dir.join(format!("tmated-pre-upgrade-v{current}.db"));
     {
-        let store = Store::open(&db_path).expect("open v1 store");
+        let store = Store::open(&db_path).expect("open current store");
+        store.checkpoint_and_backup(&backup).expect("backup DB");
         store
-            .checkpoint_and_backup(&v1_backup)
-            .expect("backup v1 DB");
-        // Bump live DB schema_version to 2 (simulating a future schema).
-        store
-            .set_meta("schema_version", "2")
-            .expect("bump schema_version to 2");
+            .set_meta("schema_version", &future.to_string())
+            .expect("bump schema_version");
     }
 
-    // Case 1: With matching v1 backup present -> downgrade is allowed and returns the backup path.
+    // Case 1: With a matching backup present -> downgrade is allowed and returns the backup path.
     let ok = tmated::check_storage_schema_downgrade(data_dir, &real_tmated)
-        .expect("downgrade with matching v1 backup should succeed");
-    assert_eq!(ok.as_deref(), Some(Path::new(&v1_backup)));
+        .expect("downgrade with matching backup should succeed");
+    assert_eq!(ok.as_deref(), Some(Path::new(&backup)));
 
-    // Case 2: Remove the v1 backup -> downgrade MUST be rejected with a clear error!
-    std::fs::remove_file(&v1_backup).unwrap();
+    // Case 2: Remove the backup -> downgrade MUST be rejected with a clear error!
+    std::fs::remove_file(&backup).unwrap();
     let err = tmated::check_storage_schema_downgrade(data_dir, &real_tmated)
-        .expect_err("downgrade without matching v1 backup must be rejected");
+        .expect_err("downgrade without matching backup must be rejected");
     assert!(
-        err.contains("refusing downgrade") && err.contains("v2") && err.contains("v1"),
+        err.contains("refusing downgrade")
+            && err.contains(&format!("v{future}"))
+            && err.contains(&format!("v{current}")),
         "unexpected downgrade rejection error: {err}"
     );
 }

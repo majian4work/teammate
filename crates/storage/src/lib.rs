@@ -12,7 +12,12 @@ use tmate_domain::{
 };
 
 pub const STORAGE_EPOCH: i64 = 1;
-pub const SCHEMA_VERSION: i64 = 1;
+/// Epoch 1 storage schema. History (Expand-only):
+/// - `v1`: Epoch 1 baseline (`BASELINE_V1_TABLES`).
+/// - `v2`: adds the synced `todos` projection (`V2_EXPAND_TABLES`); opening a `v1` DB creates it
+///   and replays `todo` events already in the causal log. A `v1` build refuses a `v2` DB, and
+///   downgrading requires restoring a pre-upgrade `v1` backup.
+pub const SCHEMA_VERSION: i64 = 2;
 
 /// `meta` key prefix of the durable Team report inbox (see [`Store::merge_team_report`]).
 const TEAM_REPORT_META_PREFIX: &str = "team_report:";
@@ -22,6 +27,11 @@ pub const TEAM_REPORT_ENTITY_TYPE: &str = "team_report";
 /// Authoritative Epoch 1 baseline `v1` table/column contract.
 /// Pre-v0.4.0 dev tables retired before the Epoch 1 baseline tag.
 /// Existing dev databases may still contain these tables; ignore them silently without dropping.
+mod remote_events;
+mod todos;
+pub use remote_events::RemoteProjection;
+pub use todos::TODO_ENTITY_TYPE;
+
 const IGNORED_RETIRED_V1_TABLES: &[&str] = &["prs"];
 
 const BASELINE_V1_TABLES: &[(&str, &[&str])] = &[
@@ -85,6 +95,20 @@ const BASELINE_V1_TABLES: &[(&str, &[&str])] = &[
     ),
 ];
 
+/// Tables added after the `v1` baseline, keyed by the schema version that introduced them.
+const V2_EXPAND_TABLES: &[(&str, &[&str])] = &[(
+    "todos",
+    &[
+        "id",
+        "payload_json",
+        "updated_at",
+        "deleted",
+        "hlc_wall_ms",
+        "hlc_logical",
+        "hlc_node",
+    ],
+)];
+
 #[derive(Debug, Error)]
 pub enum StorageError {
     #[error("sqlite error: {0}")]
@@ -101,6 +125,8 @@ pub enum StorageError {
     },
     #[error("record not found: {0}")]
     NotFound(String),
+    #[error("record already exists: {0}")]
+    AlreadyExists(String),
     #[error("incompatible database schema: {0}")]
     IncompatibleSchema(String),
     #[error("approval {id} was already {}", if *approved { "approved" } else { "rejected" })]
@@ -132,12 +158,30 @@ impl ApprovalResolution {
 
 type RecentAllocsMap = std::collections::HashMap<String, Vec<(u32, std::time::Instant)>>;
 
+/// A causal event this node appends about its own state (see
+/// [`Store::update_server_with_local_event`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalCausalEvent {
+    pub origin_node_id: String,
+    pub entity_type: String,
+    pub entity_id: String,
+    pub payload_json: String,
+}
+
 /// Result of [`Store::retire_pane`]: the removed pane and, if it was the last pane of its
 /// workspace and closing was requested, the removed workspace.
 #[derive(Debug, Clone)]
 pub struct RetiredPane {
     pub pane: PaneRecord,
     pub workspace: Option<WorkspaceRecord>,
+}
+
+/// A mirrored record materialized together with its causal event
+/// ([`Store::apply_remote_mirror_event`]).
+#[derive(Clone, Copy)]
+pub enum MirrorRecord<'a> {
+    Workspace(&'a WorkspaceRecord),
+    Pane(&'a PaneRecord),
 }
 
 #[derive(Clone)]
@@ -193,6 +237,7 @@ impl Store {
 
         // Validate BEFORE enabling WAL mode so rejected/incompatible DBs are never mutated on disk.
         Self::validate_existing_schema_against_baseline_v1(&conn)?;
+        let prior_schema = Self::stored_schema_version(&conn)?;
 
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
@@ -328,14 +373,37 @@ impl Store {
             conn.execute("ALTER TABLE causal_events ADD COLUMN extra_json TEXT", [])?;
         }
 
-        conn.execute(
+        // v1 -> v2 Expand: create `todos`, project any `todo` events an older build stored
+        // (e.g. relayed from a newer peer) and tag the DB in ONE immediate transaction (SQLite
+        // DDL is transactional). A failed replay or a crash rolls the table back too, so the DB
+        // stays a plain v1 DB that a v1 build still opens, and the idempotent replay reruns.
+        let tx =
+            rusqlite::Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS todos (
+                id TEXT PRIMARY KEY,
+                payload_json TEXT NOT NULL,
+                updated_at INTEGER NOT NULL,
+                deleted INTEGER NOT NULL DEFAULT 0,
+                hlc_wall_ms INTEGER NOT NULL,
+                hlc_logical INTEGER NOT NULL,
+                hlc_node TEXT NOT NULL
+            );
+            "#,
+        )?;
+        if prior_schema.is_none_or(|v| v < 2) {
+            todos::replay_todo_events(&tx)?;
+        }
+        tx.execute(
             "INSERT OR REPLACE INTO meta (key, value) VALUES ('epoch', ?1)",
             params![STORAGE_EPOCH.to_string()],
         )?;
-        conn.execute(
+        tx.execute(
             "INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', ?1)",
             params![SCHEMA_VERSION.to_string()],
         )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -347,6 +415,32 @@ impl Store {
     /// - Existing database with legacy/unknown tables (e.g. `sessions`), mismatched columns,
     ///   unsupported `epoch`, or newer Epoch 1 `schema_version` (downgrade without backup):
     ///   refused with a clear [`StorageError::IncompatibleSchema`] message.
+    fn known_tables() -> impl Iterator<Item = &'static (&'static str, &'static [&'static str])> {
+        BASELINE_V1_TABLES.iter().chain(V2_EXPAND_TABLES.iter())
+    }
+
+    fn stored_schema_version(conn: &Connection) -> Result<Option<i64>, StorageError> {
+        let has_meta: bool = conn
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'meta'",
+                [],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some();
+        if !has_meta {
+            return Ok(None);
+        }
+        Ok(conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'schema_version'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+            .and_then(|s| s.parse::<i64>().ok()))
+    }
+
     fn validate_existing_schema_against_baseline_v1(conn: &Connection) -> Result<(), StorageError> {
         let mut stmt = conn.prepare(
             "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
@@ -365,10 +459,7 @@ impl Store {
             if IGNORED_RETIRED_V1_TABLES.contains(&table.as_str()) {
                 continue;
             }
-            if !BASELINE_V1_TABLES
-                .iter()
-                .any(|(expected, _)| *expected == table.as_str())
-            {
+            if !Self::known_tables().any(|(expected, _)| *expected == table.as_str()) {
                 unexpected_tables.push(table.clone());
             }
         }
@@ -383,8 +474,7 @@ impl Store {
             if IGNORED_RETIRED_V1_TABLES.contains(&table.as_str()) {
                 continue;
             }
-            let expected_cols = BASELINE_V1_TABLES
-                .iter()
+            let expected_cols = Self::known_tables()
                 .find(|(name, _)| *name == table.as_str())
                 .map(|(_, cols)| *cols)
                 .unwrap_or(&[]);
@@ -615,6 +705,59 @@ impl Store {
             params![server.id, json, Utc::now().to_rfc3339()],
         )?;
         Ok(())
+    }
+
+    /// Read-modify-write the server record `id` in one `IMMEDIATE` transaction: `update` sees
+    /// the record as currently stored and returns the record to write plus, optionally, a
+    /// local causal event announcing the change (or `None` to write nothing). Concurrent
+    /// callers are serialized, so a change is detected, and announced, by exactly one of
+    /// them; the record and its event either both land or neither does. Returns the record
+    /// written, if any.
+    pub fn update_server_with_local_event<F>(
+        &self,
+        id: &str,
+        update: F,
+    ) -> Result<Option<ServerRecord>, StorageError>
+    where
+        F: FnOnce(
+            Option<ServerRecord>,
+        )
+            -> Result<Option<(ServerRecord, Option<LocalCausalEvent>)>, StorageError>,
+    {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let current: Option<String> = tx
+            .query_row(
+                "SELECT payload_json FROM servers WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let current = current
+            .map(|raw| serde_json::from_str::<ServerRecord>(&raw))
+            .transpose()?;
+        let Some((server, local_event)) = update(current)? else {
+            return Ok(None);
+        };
+        tx.execute(
+            "INSERT OR REPLACE INTO servers (id, payload_json, updated_at) VALUES (?1, ?2, ?3)",
+            params![
+                server.id,
+                serde_json::to_string(&server)?,
+                Utc::now().to_rfc3339()
+            ],
+        )?;
+        if let Some(ev) = local_event {
+            Self::append_local_causal_event_locked(
+                &tx,
+                &ev.origin_node_id,
+                &ev.entity_type,
+                &ev.entity_id,
+                &ev.payload_json,
+            )?;
+        }
+        tx.commit()?;
+        Ok(Some(server))
     }
 
     /// Atomically backfill `$.node_id` in `servers.payload_json` for non-local rows whose
@@ -928,44 +1071,10 @@ impl Store {
     /// hierarchy counters. Returns the number of panes removed.
     pub fn delete_workspace_and_panes(&self, workspace_id: &str) -> Result<usize, StorageError> {
         let conn = self.conn.lock().expect("store mutex poisoned");
-        let mut pane_ids = Vec::new();
-        {
-            let mut stmt = conn.prepare("SELECT id, payload_json FROM panes")?;
-            let rows = stmt.query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })?;
-            for row in rows {
-                let (id, json) = row?;
-                if let Ok(pane) = serde_json::from_str::<PaneRecord>(&json)
-                    && pane.workspace_id == workspace_id
-                {
-                    pane_ids.push(id);
-                }
-            }
-        }
-        for pid in &pane_ids {
-            conn.execute("DELETE FROM panes WHERE id = ?1", params![pid])?;
-        }
-        conn.execute(
-            "DELETE FROM workspaces WHERE id = ?1",
-            params![workspace_id],
-        )?;
-        conn.execute(
-            "DELETE FROM meta WHERE key = ?1 OR key LIKE ?2",
-            params![
-                format!("next_num:t:{workspace_id}"),
-                format!("next_num:p:{workspace_id}:%"),
-            ],
-        )?;
+        let deleted = Self::delete_workspace_and_panes_locked(&conn, workspace_id)?;
         drop(conn);
-        let mut recent = self
-            .recent_allocs
-            .lock()
-            .expect("recent_allocs mutex poisoned");
-        recent.remove(&format!("t:{workspace_id}"));
-        let p_prefix = format!("p:{workspace_id}:");
-        recent.retain(|k, _| !k.starts_with(&p_prefix));
-        Ok(pane_ids.len())
+        self.release_workspace_tab_allocs(workspace_id);
+        Ok(deleted)
     }
 
     /// Clear all workspaces, sessions, and `next_num:*` hierarchy counters in this store
@@ -1679,23 +1788,10 @@ impl Store {
 
     pub fn delete_pane(&self, id: &str) -> Result<bool, StorageError> {
         let conn = self.conn.lock().expect("store mutex poisoned");
-        let existing = conn
-            .query_row(
-                "SELECT payload_json FROM panes WHERE id = ?1",
-                params![id],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()?
-            .and_then(|raw| serde_json::from_str::<PaneRecord>(&raw).ok());
-        let deleted = conn.execute("DELETE FROM panes WHERE id = ?1", params![id])? > 0;
+        let (deleted, existing) = Self::delete_pane_locked(&conn, id)?;
         drop(conn);
-        if deleted && let Some(pane) = existing {
-            self.release_recent_alloc(&format!("t:{}", pane.workspace_id), pane.tab_num);
-            self.release_recent_alloc(
-                &format!("p:{}:{}", pane.workspace_id, pane.tab_num),
-                pane.pane_num,
-            );
-            self.release_recent_alloc(&format!("w:{}", pane.server_id), pane.workspace_num);
+        if deleted && let Some(pane) = &existing {
+            self.release_pane_allocs(pane);
         }
         Ok(deleted)
     }
@@ -1771,10 +1867,23 @@ impl Store {
         owner_node_id: Option<&str>,
     ) -> Result<bool, StorageError> {
         let conn = self.conn.lock().expect("store mutex poisoned");
-        if Self::has_tombstone_locked(&conn, "pane_deleted", &pane.id, owner_node_id)?
+        let written = Self::upsert_mirror_pane_locked(&conn, pane, owner_node_id)?;
+        drop(conn);
+        if written && !pane.status.is_live() {
+            self.release_pane_allocs(pane);
+        }
+        Ok(written)
+    }
+
+    fn upsert_mirror_pane_locked(
+        conn: &Connection,
+        pane: &PaneRecord,
+        owner_node_id: Option<&str>,
+    ) -> Result<bool, StorageError> {
+        if Self::has_tombstone_locked(conn, "pane_deleted", &pane.id, owner_node_id)?
             || (!pane.workspace_id.is_empty()
                 && Self::has_tombstone_locked(
-                    &conn,
+                    conn,
                     "workspace_deleted",
                     &pane.workspace_id,
                     owner_node_id,
@@ -1785,7 +1894,7 @@ impl Store {
         // Snapshots from an older owner drop fields it does not know; keep unknown L3 fields
         // the existing mirror already carries.
         let mut merged = pane.clone();
-        if let Some(existing) = Self::load_payload_locked::<PaneRecord>(&conn, "panes", &pane.id)? {
+        if let Some(existing) = Self::load_payload_locked::<PaneRecord>(conn, "panes", &pane.id)? {
             merge_missing_extra(&mut merged.extra, existing.extra);
         }
         let json = serde_json::to_string(&merged)?;
@@ -1793,10 +1902,6 @@ impl Store {
             "INSERT OR REPLACE INTO panes (id, payload_json, updated_at) VALUES (?1, ?2, ?3)",
             params![pane.id, json, pane.updated_at.to_rfc3339()],
         )?;
-        drop(conn);
-        if !pane.status.is_live() {
-            self.release_pane_allocs(pane);
-        }
         Ok(true)
     }
 
@@ -1807,12 +1912,20 @@ impl Store {
         owner_node_id: Option<&str>,
     ) -> Result<bool, StorageError> {
         let conn = self.conn.lock().expect("store mutex poisoned");
-        if Self::has_tombstone_locked(&conn, "workspace_deleted", &ws.id, owner_node_id)? {
+        Self::upsert_mirror_workspace_locked(&conn, ws, owner_node_id)
+    }
+
+    fn upsert_mirror_workspace_locked(
+        conn: &Connection,
+        ws: &WorkspaceRecord,
+        owner_node_id: Option<&str>,
+    ) -> Result<bool, StorageError> {
+        if Self::has_tombstone_locked(conn, "workspace_deleted", &ws.id, owner_node_id)? {
             return Ok(false);
         }
         let mut merged = ws.clone();
         if let Some(existing) =
-            Self::load_payload_locked::<WorkspaceRecord>(&conn, "workspaces", &ws.id)?
+            Self::load_payload_locked::<WorkspaceRecord>(conn, "workspaces", &ws.id)?
         {
             merge_missing_extra(&mut merged.extra, existing.extra);
         }
@@ -1822,6 +1935,39 @@ impl Store {
             params![ws.id, json, ws.updated_at.to_rfc3339()],
         )?;
         Ok(true)
+    }
+
+    /// Record a replicated `workspace` / `pane` causal event and materialize its mirror in ONE
+    /// IMMEDIATE transaction (tombstone rules as in the `upsert_mirror_*_unless_deleted`
+    /// methods), so the version vector never advances past a projection that failed or was
+    /// cut short. Returns `None` when the event was already stored, else whether the mirror
+    /// was written.
+    pub fn apply_remote_mirror_event(
+        &self,
+        ev: &CausalEvent,
+        mirror: MirrorRecord<'_>,
+        owner_node_id: Option<&str>,
+    ) -> Result<Option<bool>, StorageError> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if !Self::insert_causal_event_locked(&tx, ev)? {
+            return Ok(None);
+        }
+        let written = match mirror {
+            MirrorRecord::Workspace(ws) => {
+                Self::upsert_mirror_workspace_locked(&tx, ws, owner_node_id)?
+            }
+            MirrorRecord::Pane(pane) => Self::upsert_mirror_pane_locked(&tx, pane, owner_node_id)?,
+        };
+        tx.commit()?;
+        drop(conn);
+        if let MirrorRecord::Pane(pane) = mirror
+            && written
+            && !pane.status.is_live()
+        {
+            self.release_pane_allocs(pane);
+        }
+        Ok(Some(written))
     }
 
     /// Decode the `payload_json` of row `id` in `table` (`panes` / `workspaces`).
@@ -2047,12 +2193,7 @@ impl Store {
     // --- Bots ---
     pub fn upsert_bot_rule(&self, rule: &BotRule) -> Result<(), StorageError> {
         let conn = self.conn.lock().expect("store mutex poisoned");
-        let json = serde_json::to_string(rule)?;
-        conn.execute(
-            "INSERT OR REPLACE INTO bot_rules (id, payload_json, updated_at) VALUES (?1, ?2, ?3)",
-            params![rule.id, json, rule.updated_at.to_rfc3339()],
-        )?;
-        Ok(())
+        Self::upsert_bot_rule_locked(&conn, rule)
     }
 
     pub fn delete_bot_rule(&self, id: &str) -> Result<bool, StorageError> {
@@ -2278,15 +2419,9 @@ impl Store {
     ) -> Result<Option<ApprovalItem>, StorageError> {
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction()?;
-        let existing = Self::get_approval_locked(&tx, &item.id)?;
-        let Some(merged) =
-            tmate_domain::merge_replicated_approval(existing.as_ref(), item, from_owner)
-        else {
-            return Ok(None);
-        };
-        Self::write_approval_locked(&tx, &merged)?;
+        let merged = Self::merge_replicated_approval_locked(&tx, item, &from_owner)?;
         tx.commit()?;
-        Ok(Some(merged))
+        Ok(merged)
     }
 
     /// Optimistic CAS on a **Pending** card, committed together with its replication event.
@@ -2485,13 +2620,31 @@ impl Store {
         entity_id: &str,
         payload_json: &str,
     ) -> Result<CausalEvent, StorageError> {
+        let hlc = HlcTimestamp::now(origin_node_id);
+        Self::append_local_causal_event_with_hlc_locked(
+            conn,
+            origin_node_id,
+            entity_type,
+            entity_id,
+            payload_json,
+            hlc,
+        )
+    }
+
+    pub(crate) fn append_local_causal_event_with_hlc_locked(
+        conn: &Connection,
+        origin_node_id: &str,
+        entity_type: &str,
+        entity_id: &str,
+        payload_json: &str,
+        hlc: HlcTimestamp,
+    ) -> Result<CausalEvent, StorageError> {
         let last_seq: i64 = conn.query_row(
             "SELECT COALESCE(MAX(origin_seq), 0) FROM causal_events WHERE origin_node_id = ?1",
             params![origin_node_id],
             |row| row.get(0),
         )?;
         let next_seq = (last_seq as u64) + 1;
-        let hlc = HlcTimestamp::now(origin_node_id);
         conn.execute(
             "INSERT INTO causal_events (origin_node_id, origin_seq, hlc_wall_ms, hlc_logical, entity_type, entity_id, payload_json)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
@@ -2518,6 +2671,14 @@ impl Store {
 
     pub fn apply_remote_causal_event(&self, event: &CausalEvent) -> Result<bool, StorageError> {
         let conn = self.conn.lock().expect("store mutex poisoned");
+        Self::insert_causal_event_locked(&conn, event)
+    }
+
+    /// `INSERT OR IGNORE` one causal event; returns whether it was new.
+    fn insert_causal_event_locked(
+        conn: &Connection,
+        event: &CausalEvent,
+    ) -> Result<bool, StorageError> {
         let extra_json: Option<String> = if event.extra.is_empty() {
             None
         } else {
@@ -2714,25 +2875,12 @@ impl Store {
 
     pub fn upsert_team(&self, team: &tmate_domain::Team) -> Result<(), StorageError> {
         let conn = self.conn.lock().expect("store mutex poisoned");
-        let json = serde_json::to_string(team)?;
-        conn.execute(
-            "INSERT OR REPLACE INTO teams (id, payload_json, updated_at) VALUES (?1, ?2, ?3)",
-            params![team.id, json, team.updated_at_ms],
-        )?;
-        Ok(())
+        Self::upsert_team_locked(&conn, team)
     }
 
     pub fn get_team(&self, team_id: &str) -> Result<Option<tmate_domain::Team>, StorageError> {
         let conn = self.conn.lock().expect("store mutex poisoned");
-        let raw: Option<String> = conn
-            .query_row(
-                "SELECT payload_json FROM teams WHERE id = ?1",
-                params![team_id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        raw.map(|j| serde_json::from_str(&j).map_err(StorageError::from))
-            .transpose()
+        Self::get_team_locked(&conn, team_id)
     }
 
     pub fn list_teams(&self) -> Result<Vec<tmate_domain::Team>, StorageError> {
@@ -2748,12 +2896,7 @@ impl Store {
 
     pub fn delete_team(&self, team_id: &str) -> Result<bool, StorageError> {
         let conn = self.conn.lock().expect("store mutex poisoned");
-        conn.execute(
-            "DELETE FROM team_messages WHERE team_id = ?1",
-            params![team_id],
-        )?;
-        let changed = conn.execute("DELETE FROM teams WHERE id = ?1", params![team_id])?;
-        Ok(changed > 0)
+        Self::delete_team_locked(&conn, team_id)
     }
 
     /// Startup recovery: drop Team rows (and their messages) that already carry a
@@ -4745,7 +4888,7 @@ mod tests {
         assert_eq!(store.get_meta("epoch").unwrap().as_deref(), Some("1"));
         assert_eq!(
             store.get_meta("schema_version").unwrap().as_deref(),
-            Some("1")
+            Some(SCHEMA_VERSION.to_string().as_str())
         );
         let srv = store.get_server("gpu-box").unwrap().unwrap();
         assert_eq!(srv.server_slug.as_deref(), Some("gpu-box"));
@@ -4818,13 +4961,13 @@ mod tests {
             conn.execute_batch(
                 "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
                  INSERT INTO meta (key, value) VALUES ('epoch', '1');
-                 INSERT INTO meta (key, value) VALUES ('schema_version', '2');",
+                 INSERT INTO meta (key, value) VALUES ('schema_version', '3');",
             )
             .unwrap();
         }
         let err = Store::open(&future_schema_path)
             .err()
-            .expect("downgrade from schema v2 to v1 must fail");
+            .expect("downgrade from schema v3 to v2 must fail");
         assert!(matches!(err, StorageError::IncompatibleSchema(_)));
         assert!(err.to_string().contains("schema_version"), "err={err}");
     }
@@ -4843,15 +4986,14 @@ mod tests {
             store.set_meta("node_id", "node-downgrade-test").unwrap();
             store.checkpoint_and_backup(&v1_backup).unwrap();
         }
-        // Simulate DB upgraded to schema v2.
-        {
-            let conn = Connection::open(&db_path).unwrap();
-            conn.execute(
-                "INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', '2')",
+        // The backup stands in for the pre-upgrade v1 copy; the live DB is at v2.
+        Connection::open(&v1_backup)
+            .unwrap()
+            .execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', '1')",
                 [],
             )
             .unwrap();
-        }
         assert_eq!(Store::read_schema_version(&db_path).unwrap(), Some(2));
 
         // Same-or-higher schema is not a downgrade -> Ok(None).

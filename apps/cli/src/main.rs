@@ -1,6 +1,8 @@
 //! Standalone `tmate` CLI — shares `crates/client` with the GPUI desktop app
 //! and talks strictly to the local auto-spawned `tmated`.
 
+mod todo;
+
 use clap::{Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
 use tmate_client::{ClientOptions, TmateClient, default_client_ipc_endpoint};
@@ -245,6 +247,11 @@ enum Commands {
     Team {
         #[command(subcommand)]
         action: TeamCmd,
+    },
+    /// Shared, synced todos for agents and Teams (list/add/update/rm).
+    Todo {
+        #[command(subcommand)]
+        action: todo::TodoCmd,
     },
     /// Inspect local, sanitized Layer 1/2 Agent Hook & MCP diagnostics.
     Diagnostics,
@@ -743,6 +750,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             let log_path = data_dir.join(tmate_protocol::ssh_contract::LOG_FILENAME);
             run_logs_command(&log_path, lines, follow, path, cli.json).await?;
         }
+        Commands::Todo { action } => todo::run(&client, action, cli.json).await?,
         Commands::Diagnostics => {
             let snap = client.get_agent_diagnostics().await?;
             if cli.json {

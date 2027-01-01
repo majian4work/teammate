@@ -161,6 +161,8 @@ pub struct MeshSyncEngine {
     /// Set when an owner's mirror-deleting tombstone was recorded but deleting the mirror
     /// failed; cleared by [`Self::retry_dirty_mirror_deletes`].
     mirror_reconcile_dirty: Arc<AtomicBool>,
+    /// Ids of Todos whose projection changed from an inbound causal event (any path).
+    todo_changes: tokio::sync::broadcast::Sender<String>,
     store: Store,
     transport: TlsMeshTransport,
 }
@@ -205,9 +207,15 @@ impl MeshSyncEngine {
             upgrade_candidates: Arc::new(Mutex::new(Vec::new())),
             gossip_cursor: Arc::new(AtomicUsize::new(0)),
             mirror_reconcile_dirty: Arc::new(AtomicBool::new(false)),
+            todo_changes: tokio::sync::broadcast::channel(256).0,
             store,
             transport,
         })
+    }
+
+    /// Subscribe to ids of Todos changed by replicated events (after their transaction commits).
+    pub fn subscribe_todo_changes(&self) -> tokio::sync::broadcast::Receiver<String> {
+        self.todo_changes.subscribe()
     }
 
     pub fn local_server_slug(&self) -> String {
@@ -556,47 +564,56 @@ impl MeshSyncEngine {
         if clean.is_empty() || tmate_domain::is_reserved_server_name(&clean) {
             return Ok(());
         }
-        let mut local_srv = self
+        // Decided inside the write's transaction: of concurrent deliveries of the same rename
+        // (a Push racing a Pull) exactly one sees a change and announces it. The rename and its
+        // announcement commit together: a retry after a failed write sees the old record
+        // (still a change) and announces it then, never a silently lost echo.
+        let local_node_id = self.local_node_id.clone();
+        let written = self
             .store
-            .get_server("local")?
-            .unwrap_or_else(|| ServerRecord {
-                id: "local".to_string(),
-                node_id: Some(self.local_node_id.clone()),
-                source: ServerSource::Local,
-                status: ServerStatus::Online,
-                ..Default::default()
-            });
-        if name_updated_at_ms > 0 && local_srv.name_updated_at_ms > name_updated_at_ms {
+            .update_server_with_local_event("local", |current| {
+                let mut local_srv = current.unwrap_or_else(|| ServerRecord {
+                    id: "local".to_string(),
+                    node_id: Some(local_node_id.clone()),
+                    source: ServerSource::Local,
+                    status: ServerStatus::Online,
+                    ..Default::default()
+                });
+                if name_updated_at_ms > 0 && local_srv.name_updated_at_ms > name_updated_at_ms {
+                    return Ok(None);
+                }
+                let changed = local_srv.server_slug.as_deref() != Some(clean.as_str())
+                    || (claimed && !local_srv.server_slug_claimed)
+                    || name_updated_at_ms > local_srv.name_updated_at_ms;
+                local_srv.server_slug = Some(clean.clone());
+                local_srv.display_name = clean.clone();
+                local_srv.server_slug_claimed = claimed || local_srv.server_slug_claimed;
+                if name_updated_at_ms > local_srv.name_updated_at_ms {
+                    local_srv.name_updated_at_ms = name_updated_at_ms;
+                }
+                let echo = if changed {
+                    let wire = sanitize_server_for_wire(local_srv.clone(), true);
+                    Some(tmate_storage::LocalCausalEvent {
+                        origin_node_id: local_node_id.clone(),
+                        entity_type: "server".into(),
+                        entity_id: "local".into(),
+                        payload_json: serde_json::to_string(&wire)?,
+                    })
+                } else {
+                    None
+                };
+                Ok(Some((local_srv, echo)))
+            })?;
+        let Some(local_srv) = written else {
             return Ok(());
-        }
-        let changed = local_srv.server_slug.as_deref() != Some(clean.as_str())
-            || (claimed && !local_srv.server_slug_claimed)
-            || name_updated_at_ms > local_srv.name_updated_at_ms;
-        local_srv.server_slug = Some(clean.clone());
-        local_srv.display_name = clean.clone();
-        local_srv.server_slug_claimed = claimed || local_srv.server_slug_claimed;
-        if name_updated_at_ms > local_srv.name_updated_at_ms {
-            local_srv.name_updated_at_ms = name_updated_at_ms;
-        }
-        self.store.upsert_server(&local_srv)?;
+        };
         self.set_local_server_slug(clean.clone(), local_srv.server_slug_claimed);
-        if changed {
-            let wire = sanitize_server_for_wire(local_srv.clone(), true);
-            if let Ok(json) = serde_json::to_string(&wire) {
-                let _ = self.store.append_local_causal_event(
-                    &self.local_node_id,
-                    "server",
-                    "local",
-                    &json,
-                );
-            }
-        }
         // Prune only nameless or same-node_id stale MeshPeer ghosts that collide with our
         // canonical local slug. Never remove an Online or distinct-node_id paired peer —
         // real peer name collisions are resolved via the `-2` suffix path.
         let _bindings = self.store.lock_server_bindings();
-        if let Ok(existing) = self.store.list_servers() {
-            for srv in existing {
+        {
+            for srv in self.store.list_servers()? {
                 let is_unpaired_or_same_node = srv.node_id.is_none()
                     || srv.node_id.as_deref() == Some(self.local_node_id.as_str());
                 if srv.source == ServerSource::MeshPeer
@@ -609,7 +626,7 @@ impl MeshSyncEngine {
                             .as_deref()
                             .is_some_and(|s| s.eq_ignore_ascii_case(&clean)))
                 {
-                    let _ = self.store.remove_server(&srv.id);
+                    self.store.remove_server(&srv.id)?;
                 }
             }
         }
@@ -1248,15 +1265,29 @@ impl MeshSyncEngine {
         expected_node_id: Option<&str>,
         update: impl FnOnce(&mut ServerRecord) -> bool,
     ) -> Option<ServerRecord> {
+        self.try_update_server_if_bound(id, expected_node_id, update)
+            .ok()
+            .flatten()
+    }
+
+    /// [`Self::update_server_if_bound`] that returns storage errors instead of `None`.
+    fn try_update_server_if_bound(
+        &self,
+        id: &str,
+        expected_node_id: Option<&str>,
+        update: impl FnOnce(&mut ServerRecord) -> bool,
+    ) -> Result<Option<ServerRecord>, MeshSyncError> {
         let _bindings = self.store.lock_server_bindings();
-        let mut latest = self.store.get_server(id).ok().flatten()?;
+        let Some(mut latest) = self.store.get_server(id)? else {
+            return Ok(None);
+        };
         if expected_node_id.is_some_and(|nid| latest.node_id.as_deref() != Some(nid)) {
-            return None;
+            return Ok(None);
         }
         if update(&mut latest) {
-            self.store.upsert_server(&latest).ok()?;
+            self.store.upsert_server(&latest)?;
         }
-        Some(latest)
+        Ok(Some(latest))
     }
 
     /// Same as [`upsert_remote_peer`], and when `reclaim_by_id` is `true` (verified one-time
@@ -1498,7 +1529,7 @@ impl MeshSyncEngine {
         let mut active_written = false;
         if let Some(new_nid) = peer.node_id.as_deref()
             && peer.id != "local"
-            && let Ok(Some(mut old)) = self.store.get_server(&peer.id)
+            && let Some(mut old) = self.store.get_server(&peer.id)?
             && let Some(old_nid) = old.node_id.clone().filter(|old_nid| old_nid != new_nid)
             && match old.source {
                 ServerSource::MeshPeer => true,
@@ -1534,9 +1565,8 @@ impl MeshSyncEngine {
                 .map(tmate_domain::normalize_server_id)
                 .filter(|s| !s.is_empty()),
         ) && peer.id != "local"
-            && let Ok(all) = self.store.list_servers()
         {
-            for mut other in all {
+            for mut other in self.store.list_servers()? {
                 if other.id == "local"
                     || other.id == peer.id
                     || other.source != ServerSource::MeshPeer
@@ -1555,7 +1585,7 @@ impl MeshSyncEngine {
                     .is_some_and(|s| s == new_slug);
                 if distinct_node && same_slug {
                     other.superseded = true;
-                    let _ = self.store.upsert_server(&other);
+                    self.store.upsert_server(&other)?;
                 }
             }
         }
@@ -1563,7 +1593,7 @@ impl MeshSyncEngine {
         if let Some(nid) = peer.node_id.as_deref()
             && peer.id != "local"
         {
-            let _ = self.store.remap_remote_local_entities(nid, &peer.id);
+            self.store.remap_remote_local_entities(nid, &peer.id)?;
         }
         Ok(peer)
     }
@@ -2749,29 +2779,20 @@ impl MeshSyncEngine {
                 {
                     let to_push: Vec<CausalEvent> =
                         to_push.iter().map(sanitize_causal_event_for_wire).collect();
-                    if matches!(
-                        tokio::time::timeout(
-                            PEER_PROBE_TIMEOUT,
-                            self.transport.send_and_recv_pinned(
-                                &peer_addr,
-                                peer_pin.as_deref(),
-                                &MeshFrame::SyncBatch {
-                                    events: to_push.clone(),
-                                },
-                            ),
-                        )
-                        .await,
-                        Ok(Ok(_))
-                    ) {
+                    if let Ok(Ok((reply, _))) = tokio::time::timeout(
+                        PEER_PROBE_TIMEOUT,
+                        self.transport.send_and_recv_pinned(
+                            &peer_addr,
+                            peer_pin.as_deref(),
+                            &MeshFrame::SyncBatch {
+                                events: to_push.clone(),
+                            },
+                        ),
+                    )
+                    .await
+                        && self.record_push_ack(&peer_addr, &reply, &to_push)
+                    {
                         summary.events_pushed += to_push.len();
-                        let mut map = self.peer_vvs.lock().expect("peer_vvs lock");
-                        let entry = map.entry(peer_addr.clone()).or_default();
-                        for ev in &to_push {
-                            let cur = entry.entry(ev.origin_node_id.clone()).or_insert(0);
-                            if ev.origin_seq > *cur {
-                                *cur = ev.origin_seq;
-                            }
-                        }
                     }
                 }
             }
@@ -2878,9 +2899,7 @@ impl MeshSyncEngine {
             return false;
         };
         // Resolve the origin alias before the merge holds the store lock.
-        let origin_alias = (ev.origin_node_id != self.local_node_id)
-            .then(|| self.resolve_origin_server_id(&ev.origin_node_id))
-            .flatten();
+        let origin_alias = self.remote_origin_alias(&ev.origin_node_id);
         self.store
             .merge_replicated_approval(&apr, |sid| {
                 self.is_origin_owner_given_alias(&ev.origin_node_id, origin_alias.as_deref(), sid)
@@ -3056,19 +3075,38 @@ impl MeshSyncEngine {
         }
         self.reconcile_tombstoned_mirrors()
     }
+    /// Advance the cached peer version vector for a pushed batch only when the peer
+    /// acknowledged it (`Heartbeat`). A `Reject` (the peer failed to store some event) or any
+    /// other reply leaves the cache alone so the next pass resends the batch.
+    fn record_push_ack(&self, peer_addr: &str, reply: &MeshFrame, pushed: &[CausalEvent]) -> bool {
+        if !matches!(reply, MeshFrame::Heartbeat { .. }) {
+            return false;
+        }
+        let mut map = self.peer_vvs.lock().expect("peer_vvs lock");
+        let entry = map.entry(peer_addr.to_string()).or_default();
+        for ev in pushed {
+            let cur = entry.entry(ev.origin_node_id.clone()).or_insert(0);
+            if ev.origin_seq > *cur {
+                *cur = ev.origin_seq;
+            }
+        }
+        true
+    }
+
     pub fn apply_causal_batch(&self, events: &[CausalEvent]) -> Result<usize, MeshSyncError> {
         let mut applied = 0usize;
-        // Apply `"server_tombstone"` first, then `"server"` events so removals and remote
-        // `origin_node_id -> server_id` mappings are settled before materializing workspaces/panes.
-        let ordered =
-            events
-                .iter()
-                .filter(|ev| ev.entity_type == "server_tombstone")
-                .chain(events.iter().filter(|ev| ev.entity_type == "server"))
-                .chain(events.iter().filter(|ev| {
-                    !matches!(ev.entity_type.as_str(), "server_tombstone" | "server")
-                }));
-        for ev in ordered {
+        // Every event is stored AND materialized before the next one is looked at, in
+        // [`causal_apply_order`]. The version vector is the per-origin MAX(seq) of stored
+        // events, so once an event fails, no later event of that origin may be stored in this
+        // batch: it would move the vector past the gap and the peer would never resend the
+        // failed one. Other origins are unaffected.
+        let mut failed_origins: HashSet<&str> = HashSet::new();
+        let mut first_err: Option<MeshSyncError> = None;
+        for i in causal_apply_order(events) {
+            let ev = &events[i];
+            if failed_origins.contains(ev.origin_node_id.as_str()) {
+                continue;
+            }
             // Strip any local-only SSH/Custom fields from remote "server" payloads BEFORE
             // persisting to causal_events so SyncBatch never relays them to other peers.
             let stored_ev = if ev.origin_node_id != self.local_node_id {
@@ -3076,328 +3114,393 @@ impl MeshSyncEngine {
             } else {
                 ev.clone()
             };
-            if self.store.apply_remote_causal_event(&stored_ev)? {
-                applied += 1;
-                let is_remote = stored_ev.origin_node_id != self.local_node_id;
-                // Materialize replicated entity snapshots where recognized.
-                match stored_ev.entity_type.as_str() {
-                    "server_tombstone" => {
-                        if let Ok(tomb) = serde_json::from_str::<tmate_domain::ServerTombstone>(
-                            &stored_ev.payload_json,
-                        ) && let Some(tomb_nid) = tomb
-                            .node_id
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            && tomb.server_id != "local"
-                            && !tomb_nid.eq_ignore_ascii_case(&self.local_node_id)
-                        {
-                            self.forget_peer(&tomb.server_id, Some(tomb_nid), None);
-                            let _bindings = self.store.lock_server_bindings();
-                            if let Ok(all) = self.store.list_servers() {
-                                for existing in all {
-                                    if existing.id == "local"
-                                        || existing.source != ServerSource::MeshPeer
-                                    {
-                                        continue;
-                                    }
-                                    if tomb.matches(&existing.id, existing.node_id.as_deref()) {
-                                        let _ = self.store.remove_server(&existing.id);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    "server" => {
-                        if let Ok(mut srv) =
-                            serde_json::from_str::<ServerRecord>(&stored_ev.payload_json)
-                        {
-                            if srv.node_id.as_deref() == Some(self.local_node_id.as_str()) {
-                                // Remote peer renamed THIS node: apply newer LWW rename locally.
-                                if let Some(slug) =
-                                    srv.server_slug.as_deref().filter(|s| !s.trim().is_empty())
-                                {
-                                    let _ = self.apply_local_server_name(
-                                        slug,
-                                        true,
-                                        srv.name_updated_at_ms,
-                                    );
-                                }
-                            } else {
-                                let is_origin_self = srv.id == "local"
-                                    || srv.node_id.as_deref()
-                                        == Some(stored_ev.origin_node_id.as_str());
-                                let is_self_announcement = is_origin_self
-                                    && srv.node_id.as_deref()
-                                        == Some(stored_ev.origin_node_id.as_str());
-                                if srv.id == "local" {
-                                    srv.id = srv
-                                        .server_slug
-                                        .clone()
-                                        .unwrap_or_else(|| stored_ev.origin_node_id.clone());
-                                }
-
-                                // A. Tombstone check: ignore server upserts unless this is a fresh
-                                //    self-announcement strictly newer than the latest tombstone.
-                                if let Ok(Some(tomb_hlc)) = self
-                                    .store
-                                    .latest_server_tombstone_hlc(&srv.id, srv.node_id.as_deref())
-                                {
-                                    if !(is_self_announcement && stored_ev.hlc > tomb_hlc) {
-                                        continue;
-                                    }
-                                    self.unforget_peer(
-                                        Some(&srv.id),
-                                        srv.node_id.as_deref(),
-                                        srv.mesh_addr.as_deref(),
-                                    );
-                                }
-
-                                let existing = srv
-                                    .node_id
-                                    .as_deref()
-                                    .and_then(|nid| {
-                                        self.store
-                                            .list_servers()
-                                            .ok()?
-                                            .into_iter()
-                                            .find(|cur| cur.node_id.as_deref() == Some(nid))
-                                    })
-                                    .or_else(|| self.store.get_server(&srv.id).ok().flatten());
-
-                                // B. Self-authority: third-party relays may only seed a server
-                                //    record we do not have yet; when a record already exists,
-                                //    identity/liveness/version/capabilities stay strictly
-                                //    self-authoritative, while a newer LWW rename (`name_updated_at_ms`)
-                                //    is allowed to update ONLY `server_slug`/`display_name`/`name_updated_at_ms`.
-                                if is_remote
-                                    && !is_self_announcement
-                                    && let Some(cur) = existing
-                                {
-                                    if srv.name_updated_at_ms > cur.name_updated_at_ms
-                                        && let Some(new_slug) = srv
-                                            .server_slug
-                                            .as_deref()
-                                            .map(tmate_domain::sanitize_server_slug)
-                                            .filter(|s| {
-                                                !s.is_empty()
-                                                    && !tmate_domain::is_reserved_server_name(s)
-                                            })
-                                    {
-                                        let renamed_at = srv.name_updated_at_ms;
-                                        self.update_server_if_bound(
-                                            &cur.id,
-                                            cur.node_id.as_deref(),
-                                            |fresh| {
-                                                if renamed_at <= fresh.name_updated_at_ms {
-                                                    return false;
-                                                }
-                                                fresh.server_slug = Some(new_slug.clone());
-                                                fresh.server_slug_claimed = true;
-                                                fresh.display_name = new_slug;
-                                                fresh.name_updated_at_ms = renamed_at;
-                                                true
-                                            },
-                                        );
-                                    }
-                                    continue;
-                                }
-
-                                if is_remote {
-                                    srv = sanitize_server_for_wire(srv, is_origin_self);
-                                    // Historical causal events do not prove current liveness;
-                                    // live status comes from Hello/Welcome/GossipPeers. Keep
-                                    // Online only if we already know this exact node_id is Online,
-                                    // and never downgrade an existing Foreign record to Offline.
-                                    match existing.as_ref().map(|e| e.status) {
-                                        Some(ServerStatus::Foreign) => {
-                                            srv.status = ServerStatus::Foreign;
-                                        }
-                                        Some(ServerStatus::Online) => {}
-                                        _ if srv.status == ServerStatus::Online => {
-                                            srv.status = ServerStatus::Offline;
-                                        }
-                                        _ => {}
-                                    }
-                                } else if srv.source == ServerSource::Local {
-                                    srv.source = ServerSource::MeshPeer;
-                                }
-                                if !self.is_self_server_record(&srv)
-                                    && !self.is_peer_forgotten(&srv)
-                                {
-                                    let _ = self.upsert_remote_peer(srv, is_self_announcement);
-                                }
-                            }
-                        }
-                    }
-                    "workspace" => {
-                        let _bindings = self.store.lock_server_bindings();
-                        if let Ok(mut ws) =
-                            serde_json::from_str::<tmate_domain::WorkspaceRecord>(&ev.payload_json)
-                        {
-                            if is_remote
-                                && let Some(sid) =
-                                    self.mirror_server_id(&ws.primary_server_id, &ev.origin_node_id)
-                            {
-                                ws.primary_server_id = sid;
-                            }
-                            // Only the owner appends `"workspace"` events, so its own tombstone
-                            // (checked atomically with the write) is final: a late replay or
-                            // snapshot never revives a deleted workspace.
-                            if let Ok(true) = self.store.upsert_mirror_workspace_unless_deleted(
-                                &ws,
-                                Some(stored_ev.origin_node_id.as_str()),
-                            ) && is_remote
-                            {
-                                self.rebind_teams_referencing_mirror(None, &ws.id);
-                            }
-                        }
-                    }
-                    "pane" => {
-                        let _bindings = self.store.lock_server_bindings();
-                        if let Ok(mut pane) =
-                            serde_json::from_str::<tmate_domain::PaneRecord>(&ev.payload_json)
-                        {
-                            if is_remote
-                                && let Some(sid) =
-                                    self.mirror_server_id(&pane.server_id, &ev.origin_node_id)
-                            {
-                                pane.server_id = sid;
-                            }
-                            // Never treat a remote runner's local socket path as local on another node.
-                            pane.runner_socket = None;
-                            // N-1 compatibility: an older remote daemon omits workspace_id /
-                            // wX/tY/pZ (deserialized as "" / 0). Preserve locally assigned
-                            // hierarchy numbers instead of wiping them back to 0.
-                            if (pane.workspace_id.is_empty()
-                                || pane.workspace_num == 0
-                                || pane.tab_num == 0
-                                || pane.pane_num == 0)
-                                && let Ok(Some(existing)) = self.store.get_pane(&pane.id)
-                            {
-                                if pane.workspace_id.is_empty() {
-                                    pane.workspace_id = existing.workspace_id;
-                                }
-                                if pane.workspace_num == 0 {
-                                    pane.workspace_num = existing.workspace_num;
-                                }
-                                if pane.tab_num == 0 {
-                                    pane.tab_num = existing.tab_num;
-                                }
-                                if pane.pane_num == 0 {
-                                    pane.pane_num = existing.pane_num;
-                                }
-                            }
-                            if let Ok(true) = self.store.upsert_mirror_pane_unless_deleted(
-                                &pane,
-                                Some(stored_ev.origin_node_id.as_str()),
-                            ) && is_remote
-                            {
-                                self.rebind_teams_referencing_mirror(
-                                    Some(&pane.id),
-                                    &pane.workspace_id,
-                                );
-                            }
-                        }
-                    }
-                    "bot_rule" => {
-                        if let Ok(rule) = serde_json::from_str(&ev.payload_json) {
-                            let _ = self.store.upsert_bot_rule(&rule);
-                        }
-                    }
-                    "approval" => {
-                        self.materialize_approval_event(ev);
-                    }
-                    "team" => {
-                        if let Ok(mut team) =
-                            serde_json::from_str::<tmate_domain::Team>(&ev.payload_json)
-                        {
-                            let _bindings = self.store.lock_server_bindings();
-                            // Tombstone barrier: Team ids are random and never reused, so once a
-                            // `team_deleted` is recorded no snapshot may revive the Team — even
-                            // one ordered after the delete by a wall-clock step back or arriving
-                            // in a later batch.
-                            if self
-                                .store
-                                .has_causal_event("team_deleted", &team.id)
-                                .unwrap_or(true)
-                            {
-                                continue;
-                            }
-                            self.rebind_team_members_to_local_mirrors(&mut team);
-                            let should_apply = self
-                                .store
-                                .get_team(&team.id)
-                                .ok()
-                                .flatten()
-                                .is_none_or(|cur| team.updated_at_ms >= cur.updated_at_ms);
-                            if should_apply {
-                                let _ = self.store.upsert_team(&team);
-                            }
-                        }
-                    }
-                    "team_deleted" => {
-                        let _bindings = self.store.lock_server_bindings();
-                        let _ = self.store.delete_team(&ev.entity_id);
-                    }
-                    "workspace_deleted" => {
-                        let _bindings = self.store.lock_server_bindings();
-                        // A failed read is as unresolved as a failed delete: retry later.
-                        let failed = match self.store.get_workspace(&ev.entity_id) {
-                            Ok(Some(ws)) => {
-                                self.is_origin_owner(&ev.origin_node_id, &ws.primary_server_id)
-                                    && self
-                                        .store
-                                        .delete_workspace_and_panes(&ev.entity_id)
-                                        .is_err()
-                            }
-                            Ok(None) => false,
-                            Err(_) => true,
-                        };
-                        if failed {
-                            self.mirror_reconcile_dirty.store(true, Ordering::SeqCst);
-                        }
-                    }
-                    "pane_deleted" => {
-                        let _bindings = self.store.lock_server_bindings();
-                        let failed = match self.store.get_pane(&ev.entity_id) {
-                            Ok(Some(pane)) => {
-                                self.is_origin_owner(&ev.origin_node_id, &pane.server_id)
-                                    && self.store.delete_pane(&ev.entity_id).is_err()
-                            }
-                            Ok(None) => false,
-                            Err(_) => true,
-                        };
-                        if failed {
-                            self.mirror_reconcile_dirty.store(true, Ordering::SeqCst);
-                        }
-                    }
-                    "team_message" => {
-                        if let Ok(msg) =
-                            serde_json::from_str::<tmate_domain::TeamMessage>(&ev.payload_json)
-                        {
-                            let _ = self.store.upsert_team_message(&msg);
-                        }
-                    }
-                    _ => {}
-                }
-            } else if stored_ev.entity_type == "team_deleted" {
-                // Idempotent finish: a crash between recording the tombstone and deleting the row
-                // (or a row revived by an older build) must still be cleared on redelivery. A
-                // dedup only proves the `(origin, seq)` slot is taken — possibly by another event
-                // after a restore reused it — so delete only if this Team's tombstone is stored.
-                let _bindings = self.store.lock_server_bindings();
-                if self
+            let result = match stored_ev.entity_type.as_str() {
+                // Event + projection commit together in one transaction.
+                tmate_storage::TODO_ENTITY_TYPE => self
                     .store
-                    .has_causal_event("team_deleted", &stored_ev.entity_id)
-                    .unwrap_or(false)
-                {
-                    let _ = self.store.delete_team(&stored_ev.entity_id);
+                    .apply_remote_todo_event(&stored_ev)
+                    .map_err(MeshSyncError::from)
+                    .map(|outcome| match outcome {
+                        Some(changed) => {
+                            if changed {
+                                let _ = self.todo_changes.send(stored_ev.entity_id.clone());
+                            }
+                            true
+                        }
+                        None => false,
+                    }),
+                "workspace" | "pane" => self.apply_remote_mirror(&stored_ev).map_err(Into::into),
+                _ => self.apply_remote_projected(&stored_ev),
+            };
+            match result {
+                Ok(true) => applied += 1,
+                Ok(false) => {}
+                Err(e) => {
+                    failed_origins.insert(ev.origin_node_id.as_str());
+                    first_err.get_or_insert(e);
                 }
             }
         }
+        if let Some(e) = first_err {
+            return Err(e);
+        }
         Ok(applied)
     }
+
+    /// Store a `workspace` / `pane` event together with its mirror (one transaction). Returns
+    /// whether the event was new.
+    fn apply_remote_mirror(&self, ev: &CausalEvent) -> Result<bool, tmate_storage::StorageError> {
+        let is_remote = ev.origin_node_id != self.local_node_id;
+        let owner = Some(ev.origin_node_id.as_str());
+        let _bindings = self.store.lock_server_bindings();
+        if ev.entity_type == "workspace" {
+            let Ok(mut ws) =
+                serde_json::from_str::<tmate_domain::WorkspaceRecord>(&ev.payload_json)
+            else {
+                return self.store.apply_remote_causal_event(ev);
+            };
+            if is_remote
+                && let Some(sid) = self.mirror_server_id(&ws.primary_server_id, &ev.origin_node_id)
+            {
+                ws.primary_server_id = sid;
+            }
+            // Only the owner appends `"workspace"` events, so its own tombstone (checked
+            // atomically with the write) is final: a late replay or snapshot never revives a
+            // deleted workspace.
+            let outcome = self.store.apply_remote_mirror_event(
+                ev,
+                tmate_storage::MirrorRecord::Workspace(&ws),
+                owner,
+            )?;
+            if outcome == Some(true) && is_remote {
+                self.rebind_teams_referencing_mirror(None, &ws.id);
+            }
+            return Ok(outcome.is_some());
+        }
+        let Ok(mut pane) = serde_json::from_str::<tmate_domain::PaneRecord>(&ev.payload_json)
+        else {
+            return self.store.apply_remote_causal_event(ev);
+        };
+        if is_remote && let Some(sid) = self.mirror_server_id(&pane.server_id, &ev.origin_node_id) {
+            pane.server_id = sid;
+        }
+        // Never treat a remote runner's local socket path as local on another node.
+        pane.runner_socket = None;
+        // N-1 compatibility: an older remote daemon omits workspace_id / wX/tY/pZ
+        // (deserialized as "" / 0). Preserve locally assigned hierarchy numbers instead of
+        // wiping them back to 0.
+        if (pane.workspace_id.is_empty()
+            || pane.workspace_num == 0
+            || pane.tab_num == 0
+            || pane.pane_num == 0)
+            && let Ok(Some(existing)) = self.store.get_pane(&pane.id)
+        {
+            if pane.workspace_id.is_empty() {
+                pane.workspace_id = existing.workspace_id;
+            }
+            if pane.workspace_num == 0 {
+                pane.workspace_num = existing.workspace_num;
+            }
+            if pane.tab_num == 0 {
+                pane.tab_num = existing.tab_num;
+            }
+            if pane.pane_num == 0 {
+                pane.pane_num = existing.pane_num;
+            }
+        }
+        let outcome = self.store.apply_remote_mirror_event(
+            ev,
+            tmate_storage::MirrorRecord::Pane(&pane),
+            owner,
+        )?;
+        if outcome == Some(true) && is_remote {
+            self.rebind_teams_referencing_mirror(Some(&pane.id), &pane.workspace_id);
+        }
+        Ok(outcome.is_some())
+    }
+
+    /// Store a causal event other than `todo` / `workspace` / `pane` together with its local
+    /// projection: every SQLite projection commits in the same transaction as its event, and
+    /// `"server"` (see [`Self::apply_remote_server_event`]) is projected before it is stored.
+    /// Any storage error is returned with nothing stored, so the version vector never passes
+    /// an unprojected event. Returns whether the event was new.
+    fn apply_remote_projected(&self, ev: &CausalEvent) -> Result<bool, MeshSyncError> {
+        use tmate_storage::RemoteProjection as P;
+        let store = &self.store;
+        let outcome = match ev.entity_type.as_str() {
+            "server" => return self.apply_remote_server_event(ev),
+            "server_tombstone" => {
+                let tomb = serde_json::from_str::<tmate_domain::ServerTombstone>(&ev.payload_json)
+                    .ok()
+                    .filter(|tomb| {
+                        tomb.server_id != "local"
+                            && tomb
+                                .node_id
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .is_some_and(|nid| !nid.eq_ignore_ascii_case(&self.local_node_id))
+                    });
+                match tomb {
+                    Some(tomb) => {
+                        if store.has_causal_event_slot(&ev.origin_node_id, ev.origin_seq)? {
+                            return Ok(false);
+                        }
+                        self.forget_peer(&tomb.server_id, tomb.node_id.as_deref(), None);
+                        let _bindings = store.lock_server_bindings();
+                        store.apply_remote_event(ev, P::ServerTombstone(&tomb))?
+                    }
+                    None => store.apply_remote_event(ev, P::None)?,
+                }
+            }
+            "bot_rule" => match serde_json::from_str(&ev.payload_json) {
+                Ok(rule) => store.apply_remote_event(ev, P::BotRule(&rule))?,
+                Err(_) => store.apply_remote_event(ev, P::None)?,
+            },
+            "approval" => match serde_json::from_str::<ApprovalItem>(&ev.payload_json) {
+                Ok(item) => {
+                    let origin_alias = self.remote_origin_alias(&ev.origin_node_id);
+                    let from_owner = |sid: &str| {
+                        self.is_origin_owner_given_alias(
+                            &ev.origin_node_id,
+                            origin_alias.as_deref(),
+                            sid,
+                        )
+                    };
+                    store.apply_remote_event(
+                        ev,
+                        P::Approval {
+                            item: &item,
+                            from_owner: &from_owner,
+                        },
+                    )?
+                }
+                Err(_) => store.apply_remote_event(ev, P::None)?,
+            },
+            "team" => match serde_json::from_str::<tmate_domain::Team>(&ev.payload_json) {
+                Ok(mut team) => {
+                    let _bindings = store.lock_server_bindings();
+                    self.rebind_team_members_to_local_mirrors(&mut team);
+                    store.apply_remote_event(ev, P::Team(&team))?
+                }
+                Err(_) => store.apply_remote_event(ev, P::None)?,
+            },
+            "team_deleted" => {
+                let _bindings = store.lock_server_bindings();
+                let outcome = store.apply_remote_event(ev, P::TeamDeleted(&ev.entity_id))?;
+                // Idempotent finish on redelivery: a Team revived by an older build must still
+                // be cleared. A dedup only proves the `(origin, seq)` slot is taken - possibly
+                // by another event after a restore reused it - so delete only if this Team's
+                // tombstone is stored.
+                if outcome.is_none() && store.has_causal_event("team_deleted", &ev.entity_id)? {
+                    store.delete_team(&ev.entity_id)?;
+                }
+                outcome
+            }
+            "workspace_deleted" | "pane_deleted" => {
+                let origin_alias = self.remote_origin_alias(&ev.origin_node_id);
+                let owned_by_origin = |sid: &str| {
+                    self.is_origin_owner_given_alias(
+                        &ev.origin_node_id,
+                        origin_alias.as_deref(),
+                        sid,
+                    )
+                };
+                let projection = if ev.entity_type == "workspace_deleted" {
+                    P::WorkspaceDeleted {
+                        workspace_id: &ev.entity_id,
+                        owned_by_origin: &owned_by_origin,
+                    }
+                } else {
+                    P::PaneDeleted {
+                        pane_id: &ev.entity_id,
+                        owned_by_origin: &owned_by_origin,
+                    }
+                };
+                let _bindings = store.lock_server_bindings();
+                store.apply_remote_event(ev, projection)?
+            }
+            "team_message" => {
+                match serde_json::from_str::<tmate_domain::TeamMessage>(&ev.payload_json) {
+                    Ok(msg) => store.apply_remote_event(ev, P::TeamMessage(&msg))?,
+                    Err(_) => store.apply_remote_event(ev, P::None)?,
+                }
+            }
+            _ => store.apply_remote_event(ev, P::None)?,
+        };
+        Ok(outcome.is_some())
+    }
+
+    /// The local server slug of a remote origin (`None` for this node). Resolve it before a
+    /// projection holds the store lock.
+    fn remote_origin_alias(&self, origin_node_id: &str) -> Option<String> {
+        (origin_node_id != self.local_node_id)
+            .then(|| self.resolve_origin_server_id(origin_node_id))
+            .flatten()
+    }
+
+    /// Apply a `"server"` event. Its projection spans peer-binding migrations, in-memory
+    /// forget state and local rename events, so it cannot share the event's transaction;
+    /// instead it runs first (skipped when the slot is already stored) and the event is stored
+    /// only once it succeeded. An error stores nothing; a crash in between re-projects the same
+    /// snapshot on redelivery, which converges to the same record.
+    fn apply_remote_server_event(&self, stored_ev: &CausalEvent) -> Result<bool, MeshSyncError> {
+        if self
+            .store
+            .has_causal_event_slot(&stored_ev.origin_node_id, stored_ev.origin_seq)?
+        {
+            return Ok(false);
+        }
+        if let Ok(srv) = serde_json::from_str::<ServerRecord>(&stored_ev.payload_json) {
+            self.project_server_event(stored_ev, srv)?;
+        }
+        Ok(self.store.apply_remote_causal_event(stored_ev)?)
+    }
+
+    fn project_server_event(
+        &self,
+        stored_ev: &CausalEvent,
+        mut srv: ServerRecord,
+    ) -> Result<(), MeshSyncError> {
+        let is_remote = stored_ev.origin_node_id != self.local_node_id;
+        if srv.node_id.as_deref() == Some(self.local_node_id.as_str()) {
+            // Remote peer renamed THIS node: apply newer LWW rename locally.
+            if let Some(slug) = srv.server_slug.as_deref().filter(|s| !s.trim().is_empty()) {
+                self.apply_local_server_name(slug, true, srv.name_updated_at_ms)?;
+            }
+            return Ok(());
+        }
+        let is_origin_self =
+            srv.id == "local" || srv.node_id.as_deref() == Some(stored_ev.origin_node_id.as_str());
+        let is_self_announcement =
+            is_origin_self && srv.node_id.as_deref() == Some(stored_ev.origin_node_id.as_str());
+        if srv.id == "local" {
+            srv.id = srv
+                .server_slug
+                .clone()
+                .unwrap_or_else(|| stored_ev.origin_node_id.clone());
+        }
+
+        // A. Tombstone check: ignore server upserts unless this is a fresh
+        //    self-announcement strictly newer than the latest tombstone.
+        if let Some(tomb_hlc) = self
+            .store
+            .latest_server_tombstone_hlc(&srv.id, srv.node_id.as_deref())?
+        {
+            if !(is_self_announcement && stored_ev.hlc > tomb_hlc) {
+                return Ok(());
+            }
+            self.unforget_peer(
+                Some(&srv.id),
+                srv.node_id.as_deref(),
+                srv.mesh_addr.as_deref(),
+            );
+        }
+
+        let existing = match srv.node_id.as_deref() {
+            Some(nid) => self
+                .store
+                .list_servers()?
+                .into_iter()
+                .find(|cur| cur.node_id.as_deref() == Some(nid)),
+            None => None,
+        };
+        let existing = match existing {
+            Some(cur) => Some(cur),
+            None => self.store.get_server(&srv.id)?,
+        };
+
+        // B. Self-authority: third-party relays may only seed a server record we do not have
+        //    yet; when a record already exists, identity/liveness/version/capabilities stay
+        //    strictly self-authoritative, while a newer LWW rename (`name_updated_at_ms`) is
+        //    allowed to update ONLY `server_slug`/`display_name`/`name_updated_at_ms`.
+        if is_remote
+            && !is_self_announcement
+            && let Some(cur) = existing
+        {
+            if srv.name_updated_at_ms > cur.name_updated_at_ms
+                && let Some(new_slug) = srv
+                    .server_slug
+                    .as_deref()
+                    .map(tmate_domain::sanitize_server_slug)
+                    .filter(|s| !s.is_empty() && !tmate_domain::is_reserved_server_name(s))
+            {
+                let renamed_at = srv.name_updated_at_ms;
+                self.try_update_server_if_bound(&cur.id, cur.node_id.as_deref(), |fresh| {
+                    if renamed_at <= fresh.name_updated_at_ms {
+                        return false;
+                    }
+                    fresh.server_slug = Some(new_slug.clone());
+                    fresh.server_slug_claimed = true;
+                    fresh.display_name = new_slug;
+                    fresh.name_updated_at_ms = renamed_at;
+                    true
+                })?;
+            }
+            return Ok(());
+        }
+
+        if is_remote {
+            srv = sanitize_server_for_wire(srv, is_origin_self);
+            // Historical causal events do not prove current liveness; live status comes from
+            // Hello/Welcome/GossipPeers. Keep Online only if we already know this exact
+            // node_id is Online, and never downgrade an existing Foreign record to Offline.
+            match existing.as_ref().map(|e| e.status) {
+                Some(ServerStatus::Foreign) => {
+                    srv.status = ServerStatus::Foreign;
+                }
+                Some(ServerStatus::Online) => {}
+                _ if srv.status == ServerStatus::Online => {
+                    srv.status = ServerStatus::Offline;
+                }
+                _ => {}
+            }
+        } else if srv.source == ServerSource::Local {
+            srv.source = ServerSource::MeshPeer;
+        }
+        if !self.is_self_server_record(&srv) && !self.is_peer_forgotten(&srv) {
+            self.upsert_remote_peer(srv, is_self_announcement)?;
+        }
+        Ok(())
+    }
+}
+
+/// Order in which [`MeshSyncEngine::apply_causal_batch`] applies a batch: each origin's
+/// events strictly by `origin_seq` (so a failure never lets a later event of that origin pass
+/// the gap), interleaved across origins so that, whenever possible, `"server_tombstone"` and
+/// then `"server"` events come first: removals and remote `origin_node_id -> server_id`
+/// mappings are settled before other origins' workspaces/panes are materialized.
+fn causal_apply_order(events: &[CausalEvent]) -> Vec<usize> {
+    fn rank(entity_type: &str) -> u8 {
+        match entity_type {
+            "server_tombstone" => 0,
+            "server" => 1,
+            _ => 2,
+        }
+    }
+    let mut by_origin: std::collections::BTreeMap<&str, Vec<usize>> = Default::default();
+    for (i, ev) in events.iter().enumerate() {
+        by_origin
+            .entry(ev.origin_node_id.as_str())
+            .or_default()
+            .push(i);
+    }
+    let mut queues: Vec<std::collections::VecDeque<usize>> = by_origin
+        .into_values()
+        .map(|mut idx| {
+            idx.sort_by_key(|&i| events[i].origin_seq);
+            idx.into()
+        })
+        .collect();
+    let mut order = Vec::with_capacity(events.len());
+    while let Some(q) = queues
+        .iter_mut()
+        .filter(|q| !q.is_empty())
+        .min_by_key(|q| rank(&events[q[0]].entity_type))
+    {
+        order.push(q.pop_front().expect("non-empty"));
+    }
+    order
 }
 
 fn server_replicated_fields_differ(prev: &ServerRecord, next: &ServerRecord) -> bool {
@@ -5152,7 +5255,7 @@ mod tests {
     }
 
     #[test]
-    fn mirror_read_errors_mark_tombstones_for_retry() {
+    fn mirror_read_errors_keep_tombstones_unstored_and_mark_old_ones_for_retry() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("mesh.db");
         let store = Store::open(&db).unwrap();
@@ -5195,15 +5298,23 @@ mod tests {
         let side = rusqlite::Connection::open(&db).unwrap();
         side.execute_batch("ALTER TABLE workspaces RENAME TO workspaces_hidden;")
             .unwrap();
-        engine
-            .apply_causal_batch(&[event(1, "workspace_deleted", "ws-gone")])
-            .unwrap();
         assert!(
-            engine.mirror_reconcile_dirty.load(Ordering::SeqCst),
-            "a failed read is retried, not swallowed"
+            engine
+                .apply_causal_batch(&[event(1, "workspace_deleted", "ws-gone")])
+                .is_err(),
+            "a failed read is reported, not swallowed"
         );
-        // The startup rescan does not swallow it either.
-        engine.mirror_reconcile_dirty.store(false, Ordering::SeqCst);
+        assert!(
+            !store
+                .has_causal_event("workspace_deleted", "ws-gone")
+                .unwrap(),
+            "the tombstone stays unstored so the owner resends it"
+        );
+        assert!(!store.version_vector().unwrap().contains_key(owner_node));
+        // A tombstone journaled without its delete (older build) is retried by the rescan.
+        store
+            .apply_remote_causal_event(&event(1, "workspace_deleted", "ws-gone"))
+            .unwrap();
         assert_eq!(engine.reconcile_tombstoned_mirrors(), 0);
         assert!(engine.mirror_reconcile_dirty.load(Ordering::SeqCst));
 
@@ -5672,6 +5783,967 @@ mod tests {
             store.get_team("team-d").unwrap().is_some(),
             "a seq collision must not delete a Team without its own tombstone"
         );
+    }
+    #[test]
+    fn todo_events_replicate_with_hlc_lww_tombstone_and_extra_in_any_order() {
+        let receiver = || {
+            let store = Store::open_in_memory().unwrap();
+            let id = NodeIdentity::generate_ephemeral().unwrap();
+            let engine =
+                MeshSyncEngine::new(id, "local".into(), "0.4.0".into(), store.clone()).unwrap();
+            (store, engine)
+        };
+        let events_of = |store: &Store| -> Vec<CausalEvent> {
+            store
+                .list_causal_events_of_type_after("todo", 0)
+                .unwrap()
+                .into_iter()
+                .map(|(_, ev)| ev)
+                .collect()
+        };
+        let mut item = tmate_domain::TodoItem {
+            id: "todo-1".into(),
+            title: "first".into(),
+            ..Default::default()
+        };
+        item.extra
+            .insert("future_field".into(), serde_json::json!(7));
+
+        // Node A creates, node C (having synced) edits, node A deletes later.
+        let node_a = Store::open_in_memory().unwrap();
+        node_a.insert_local_todo("node-a", &item).unwrap();
+        let (node_c, engine_c) = receiver();
+        engine_c.apply_causal_batch(&events_of(&node_a)).unwrap();
+        node_c
+            .mutate_local_todo("node-c", "todo-1", |t| t.title = "edited on c".into())
+            .unwrap()
+            .unwrap();
+        let mut history = events_of(&node_a);
+        history.extend(
+            events_of(&node_c)
+                .into_iter()
+                .filter(|e| e.origin_node_id == "node-c"),
+        );
+
+        for batch in [history.clone(), history.iter().rev().cloned().collect()] {
+            let (store, engine) = receiver();
+            engine.apply_causal_batch(&batch).unwrap();
+            let got = store.get_todo("todo-1").unwrap().unwrap();
+            assert_eq!(got.title, "edited on c", "newer HLC wins in any order");
+            assert_eq!(got.extra["future_field"], 7, "unknown fields survive relay");
+        }
+
+        node_a
+            .mutate_local_todo("node-a", "todo-1", |t| t.deleted = true)
+            .unwrap()
+            .unwrap();
+        let delete: Vec<_> = events_of(&node_a)
+            .into_iter()
+            .filter(|e| e.payload_json.contains("\"deleted\":true"))
+            .collect();
+        assert_eq!(delete.len(), 1);
+        for batch in [
+            [history.clone(), delete.clone()].concat(),
+            [delete.clone(), history.clone()].concat(),
+        ] {
+            let (store, engine) = receiver();
+            engine.apply_causal_batch(&batch).unwrap();
+            assert!(store.get_todo("todo-1").unwrap().unwrap().deleted);
+            assert!(store.list_todos().unwrap().is_empty());
+        }
+    }
+    #[test]
+    fn inbound_todo_events_announce_only_projection_changes() {
+        let store = Store::open_in_memory().unwrap();
+        let id = NodeIdentity::generate_ephemeral().unwrap();
+        let engine =
+            MeshSyncEngine::new(id, "local".into(), "0.4.0".into(), store.clone()).unwrap();
+        let mut changes = engine.subscribe_todo_changes();
+        let ev = |seq: u64, wall_ms: i64, title: &str| CausalEvent {
+            origin_node_id: "node-b".into(),
+            origin_seq: seq,
+            hlc: tmate_domain::HlcTimestamp {
+                wall_ms,
+                logical: 0,
+                node_id: "node-b".into(),
+            },
+            entity_type: "todo".into(),
+            entity_id: "todo-1".into(),
+            payload_json: serde_json::to_string(&tmate_domain::TodoItem {
+                id: "todo-1".into(),
+                title: title.into(),
+                ..Default::default()
+            })
+            .unwrap(),
+            extra: Default::default(),
+        };
+        let newer = ev(2, 2_000, "new");
+        assert_eq!(
+            engine
+                .apply_causal_batch(std::slice::from_ref(&newer))
+                .unwrap(),
+            1
+        );
+        assert_eq!(changes.try_recv().unwrap(), "todo-1");
+        // A duplicate, or an older write that loses LWW, changes nothing visible.
+        assert_eq!(engine.apply_causal_batch(&[newer]).unwrap(), 0);
+        assert_eq!(
+            engine.apply_causal_batch(&[ev(1, 1_000, "old")]).unwrap(),
+            1
+        );
+        assert!(changes.try_recv().is_err());
+        assert_eq!(store.get_todo("todo-1").unwrap().unwrap().title, "new");
+        assert_eq!(store.version_vector().unwrap()["node-b"], 2);
+    }
+    #[test]
+    fn failed_todo_projection_fails_the_batch_without_advancing_the_vector() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("t.db");
+        let store = Store::open(&db).unwrap();
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER fail_todo BEFORE INSERT ON todos
+                 BEGIN SELECT RAISE(ABORT, 'injected'); END;",
+            )
+            .unwrap();
+        let id = NodeIdentity::generate_ephemeral().unwrap();
+        let engine =
+            MeshSyncEngine::new(id, "local".into(), "0.4.0".into(), store.clone()).unwrap();
+        let ev = CausalEvent {
+            origin_node_id: "node-b".into(),
+            origin_seq: 1,
+            hlc: tmate_domain::HlcTimestamp {
+                wall_ms: 1_000,
+                logical: 0,
+                node_id: "node-b".into(),
+            },
+            entity_type: "todo".into(),
+            entity_id: "todo-1".into(),
+            payload_json: serde_json::to_string(&tmate_domain::TodoItem {
+                id: "todo-1".into(),
+                title: "t".into(),
+                ..Default::default()
+            })
+            .unwrap(),
+            extra: Default::default(),
+        };
+        assert!(engine.apply_causal_batch(&[ev]).is_err());
+        assert!(!store.version_vector().unwrap().contains_key("node-b"));
+        assert!(store.get_todo("todo-1").unwrap().is_none());
+    }
+    #[test]
+    fn a_failed_todo_never_lets_a_later_event_of_its_origin_pass_the_gap() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("t.db");
+        let store = Store::open(&db).unwrap();
+        let fault = rusqlite::Connection::open(&db).unwrap();
+        fault
+            .execute_batch(
+                "CREATE TRIGGER fail_todo BEFORE INSERT ON todos
+                 BEGIN SELECT RAISE(ABORT, 'injected'); END;",
+            )
+            .unwrap();
+        let id = NodeIdentity::generate_ephemeral().unwrap();
+        let engine =
+            MeshSyncEngine::new(id, "local".into(), "0.4.0".into(), store.clone()).unwrap();
+
+        // The origin node's own log: todo (seq 1) then a server update (seq 2).
+        let source = Store::open_in_memory().unwrap();
+        source
+            .insert_local_todo(
+                "node-b",
+                &tmate_domain::TodoItem {
+                    id: "todo-1".into(),
+                    title: "t".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let server = ServerRecord {
+            id: "peer-b".into(),
+            node_id: Some("node-b".into()),
+            display_name: "peer-b".into(),
+            source: ServerSource::MeshPeer,
+            status: ServerStatus::Online,
+            ..Default::default()
+        };
+        source
+            .apply_remote_causal_event(&CausalEvent {
+                origin_node_id: "node-b".into(),
+                origin_seq: 2,
+                hlc: tmate_domain::HlcTimestamp {
+                    wall_ms: 2_000,
+                    logical: 0,
+                    node_id: "node-b".into(),
+                },
+                entity_type: "server".into(),
+                entity_id: "peer-b".into(),
+                payload_json: serde_json::to_string(&server).unwrap(),
+                extra: Default::default(),
+            })
+            .unwrap();
+        // An unrelated origin in the same batch is unaffected by node-b's failure.
+        let other = CausalEvent {
+            origin_node_id: "node-c".into(),
+            origin_seq: 1,
+            hlc: tmate_domain::HlcTimestamp {
+                wall_ms: 3_000,
+                logical: 0,
+                node_id: "node-c".into(),
+            },
+            entity_type: "team_message".into(),
+            entity_id: "tmsg-x".into(),
+            payload_json: "{}".into(),
+            extra: Default::default(),
+        };
+        let pull = |vv: &VersionVector| source.events_missing_for(vv).unwrap();
+
+        let mut batch = pull(&VersionVector::new());
+        assert_eq!(batch.len(), 2);
+        batch.push(other);
+        assert!(engine.apply_causal_batch(&batch).is_err());
+        let vv = store.version_vector().unwrap();
+        assert!(
+            !vv.contains_key("node-b"),
+            "seq 2 must not be stored ahead of the failed seq 1: {vv:?}"
+        );
+        assert_eq!(vv.get("node-c"), Some(&1));
+
+        // Fault cleared: the next incremental pull resends everything missing and recovers.
+        fault.execute_batch("DROP TRIGGER fail_todo;").unwrap();
+        let retry = pull(&store.version_vector().unwrap());
+        assert_eq!(retry.len(), 2);
+        engine.apply_causal_batch(&retry).unwrap();
+        assert_eq!(store.get_todo("todo-1").unwrap().unwrap().title, "t");
+        assert_eq!(store.version_vector().unwrap()["node-b"], 2);
+    }
+    #[test]
+    fn a_failed_workspace_projection_never_lets_a_later_event_of_its_origin_pass_the_gap() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("t.db");
+        let store = Store::open(&db).unwrap();
+        let fault = rusqlite::Connection::open(&db).unwrap();
+        // Materializing the first workspace fails (storage error / cut short).
+        fault
+            .execute_batch(
+                "CREATE TRIGGER fail_ws BEFORE INSERT ON workspaces WHEN NEW.id = 'ws-1'
+                 BEGIN SELECT RAISE(ABORT, 'injected'); END;",
+            )
+            .unwrap();
+        let id = NodeIdentity::generate_ephemeral().unwrap();
+        let engine =
+            MeshSyncEngine::new(id, "local".into(), "0.4.0".into(), store.clone()).unwrap();
+
+        // The origin node's own log: two workspaces (seq 1, seq 2).
+        let source = Store::open_in_memory().unwrap();
+        for seq in 1..=2u64 {
+            let ws = tmate_domain::WorkspaceRecord {
+                id: format!("ws-{seq}"),
+                name: "repo".into(),
+                primary_server_id: "peer-b".into(),
+                workspace_num: seq as u32,
+                ..Default::default()
+            };
+            source
+                .apply_remote_causal_event(&CausalEvent {
+                    origin_node_id: "node-b".into(),
+                    origin_seq: seq,
+                    hlc: tmate_domain::HlcTimestamp {
+                        wall_ms: 1_000 * seq as i64,
+                        logical: 0,
+                        node_id: "node-b".into(),
+                    },
+                    entity_type: "workspace".into(),
+                    entity_id: ws.id.clone(),
+                    payload_json: serde_json::to_string(&ws).unwrap(),
+                    extra: Default::default(),
+                })
+                .unwrap();
+        }
+        let pull = |vv: &VersionVector| source.events_missing_for(vv).unwrap();
+
+        let batch = pull(&VersionVector::new());
+        assert_eq!(batch.len(), 2);
+        assert!(engine.apply_causal_batch(&batch).is_err());
+        let vv = store.version_vector().unwrap();
+        assert!(
+            !vv.contains_key("node-b"),
+            "neither the failed seq 1 nor seq 2 may be logged: {vv:?}"
+        );
+        assert!(store.get_workspace("ws-2").unwrap().is_none());
+
+        // Fault cleared: the next incremental pull resends both and materializes them.
+        fault.execute_batch("DROP TRIGGER fail_ws;").unwrap();
+        let retry = pull(&store.version_vector().unwrap());
+        assert_eq!(retry.len(), 2);
+        assert_eq!(engine.apply_causal_batch(&retry).unwrap(), 2);
+        assert!(store.get_workspace("ws-1").unwrap().is_some());
+        assert!(store.get_workspace("ws-2").unwrap().is_some());
+        assert_eq!(store.version_vector().unwrap()["node-b"], 2);
+    }
+    /// One projection-writing event type under an injected SQLite fault.
+    struct ProjectionFaultCase {
+        kind: &'static str,
+        entity_id: &'static str,
+        payload: String,
+        /// Local state present before the event arrives.
+        seed: fn(&Store),
+        /// Trigger making the projection's write fail.
+        fault: &'static str,
+        /// Whether the event's projection is in place.
+        projected: fn(&Store) -> bool,
+    }
+
+    fn projection_fault_cases() -> Vec<ProjectionFaultCase> {
+        fn no_seed(_: &Store) {}
+        fn seed_team(store: &Store) {
+            store
+                .upsert_team(&tmate_domain::Team {
+                    id: "team-1".into(),
+                    name: "core".into(),
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        fn seed_peer(store: &Store) {
+            for (id, node) in [("peer-x", "node-x"), ("peer-y", "node-y")] {
+                store
+                    .upsert_server(&ServerRecord {
+                        id: id.into(),
+                        node_id: Some(node.into()),
+                        display_name: id.into(),
+                        source: ServerSource::MeshPeer,
+                        status: ServerStatus::Offline,
+                        ..Default::default()
+                    })
+                    .unwrap();
+            }
+        }
+        fn seed_mirrors(store: &Store) {
+            store
+                .upsert_workspace(&tmate_domain::WorkspaceRecord {
+                    id: "ws-1".into(),
+                    name: "repo".into(),
+                    primary_server_id: "node-b".into(),
+                    workspace_num: 1,
+                    ..Default::default()
+                })
+                .unwrap();
+            store
+                .upsert_pane(&tmate_domain::PaneRecord {
+                    id: "pane-1".into(),
+                    server_id: "node-b".into(),
+                    workspace_id: "ws-1".into(),
+                    workspace_num: 1,
+                    tab_num: 1,
+                    pane_num: 1,
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        let json = |v: serde_json::Value| v.to_string();
+        vec![
+            ProjectionFaultCase {
+                kind: "team_message",
+                entity_id: "msg-1",
+                payload: json(
+                    serde_json::json!({"id": "msg-1", "team_id": "team-1", "body": "hi"}),
+                ),
+                seed: no_seed,
+                fault: "BEFORE INSERT ON team_messages WHEN NEW.id = 'msg-1'",
+                projected: |s| s.get_team_message("msg-1").unwrap().is_some(),
+            },
+            ProjectionFaultCase {
+                kind: "team",
+                entity_id: "team-1",
+                payload: json(
+                    serde_json::json!({"id": "team-1", "name": "core", "updated_at_ms": 5}),
+                ),
+                seed: no_seed,
+                fault: "BEFORE INSERT ON teams",
+                projected: |s| s.get_team("team-1").unwrap().is_some(),
+            },
+            ProjectionFaultCase {
+                kind: "team_deleted",
+                entity_id: "team-1",
+                payload: "{}".into(),
+                seed: seed_team,
+                fault: "BEFORE DELETE ON teams",
+                projected: |s| s.get_team("team-1").unwrap().is_none(),
+            },
+            ProjectionFaultCase {
+                kind: "bot_rule",
+                entity_id: "rule-1",
+                payload: json(serde_json::json!({"id": "rule-1", "name": "nightly"})),
+                seed: no_seed,
+                fault: "BEFORE INSERT ON bot_rules",
+                projected: |s| s.list_bot_rules().unwrap().iter().any(|r| r.id == "rule-1"),
+            },
+            ProjectionFaultCase {
+                kind: "approval",
+                entity_id: "apr-1",
+                payload: json(serde_json::json!({
+                    "id": "apr-1", "bot_run_id": "run-1", "server_id": "node-b",
+                    "kind": "push", "summary": "push", "status": "pending", "version": 1
+                })),
+                seed: no_seed,
+                fault: "BEFORE INSERT ON approvals",
+                projected: |s| s.get_approval("apr-1").unwrap().is_some(),
+            },
+            ProjectionFaultCase {
+                kind: "workspace_deleted",
+                entity_id: "ws-1",
+                payload: "{}".into(),
+                seed: seed_mirrors,
+                fault: "BEFORE DELETE ON workspaces",
+                projected: |s| s.get_workspace("ws-1").unwrap().is_none(),
+            },
+            ProjectionFaultCase {
+                kind: "pane_deleted",
+                entity_id: "pane-1",
+                payload: "{}".into(),
+                seed: seed_mirrors,
+                fault: "BEFORE DELETE ON panes",
+                projected: |s| s.get_pane("pane-1").unwrap().is_none(),
+            },
+            ProjectionFaultCase {
+                kind: "server_tombstone",
+                entity_id: "peer-x",
+                payload: json(serde_json::json!({"server_id": "peer-x", "node_id": "node-x"})),
+                seed: seed_peer,
+                fault: "BEFORE DELETE ON servers",
+                // Only the tombstoned peer goes.
+                projected: |s| {
+                    s.get_server("peer-x").unwrap().is_none()
+                        && s.get_server("peer-y").unwrap().is_some()
+                },
+            },
+            ProjectionFaultCase {
+                kind: "server",
+                entity_id: "local",
+                payload: json(serde_json::json!({
+                    "id": "local", "node_id": "node-b", "server_slug": "peer-b",
+                    "display_name": "peer-b", "source": "local", "status": "online"
+                })),
+                seed: no_seed,
+                fault: "BEFORE INSERT ON servers",
+                projected: |s| {
+                    s.list_servers()
+                        .unwrap()
+                        .iter()
+                        .any(|srv| srv.node_id.as_deref() == Some("node-b"))
+                },
+            },
+        ]
+    }
+
+    /// Every causal type that writes a local projection: when the projection fails, the event
+    /// and every later event of its origin stay unstored (the version vector never passes the
+    /// gap), and once the fault is gone both an incremental re-pull on the same engine and a
+    /// full resend after reopening the database restore the complete projection.
+    #[test]
+    fn a_failed_projection_of_any_type_never_lets_its_origin_pass_the_gap() {
+        for case in projection_fault_cases() {
+            for reopen_and_resend_all in [false, true] {
+                let kind = case.kind;
+                let dir = tempfile::tempdir().unwrap();
+                let db = dir.path().join("t.db");
+                let store = Store::open(&db).unwrap();
+                (case.seed)(&store);
+                let fault = rusqlite::Connection::open(&db).unwrap();
+                fault
+                    .execute_batch(&format!(
+                        "CREATE TRIGGER fail_projection {} BEGIN SELECT RAISE(ABORT, 'injected'); END;",
+                        case.fault
+                    ))
+                    .unwrap();
+                let engine = MeshSyncEngine::new(
+                    NodeIdentity::generate_ephemeral().unwrap(),
+                    "local".into(),
+                    "0.4.0".into(),
+                    store.clone(),
+                )
+                .unwrap();
+
+                // The origin's log: the faulty event (seq 1), then a Team message (seq 2).
+                let source = Store::open_in_memory().unwrap();
+                let later = serde_json::json!({"id": "msg-2", "team_id": "team-9"}).to_string();
+                for (seq, ty, id, payload) in [
+                    (1u64, kind, case.entity_id, case.payload.as_str()),
+                    (2, "team_message", "msg-2", later.as_str()),
+                ] {
+                    source
+                        .apply_remote_causal_event(&CausalEvent {
+                            origin_node_id: "node-b".into(),
+                            origin_seq: seq,
+                            hlc: tmate_domain::HlcTimestamp {
+                                wall_ms: 1_000 * seq as i64,
+                                logical: 0,
+                                node_id: "node-b".into(),
+                            },
+                            entity_type: ty.into(),
+                            entity_id: id.into(),
+                            payload_json: payload.into(),
+                            extra: Default::default(),
+                        })
+                        .unwrap();
+                }
+                let pull = |vv: &VersionVector| source.events_missing_for(vv).unwrap();
+
+                assert!(
+                    engine
+                        .apply_causal_batch(&pull(&VersionVector::new()))
+                        .is_err(),
+                    "{kind}: a failed projection is reported"
+                );
+                let vv = store.version_vector().unwrap();
+                assert!(
+                    !vv.contains_key("node-b"),
+                    "{kind}: origin passed the gap: {vv:?}"
+                );
+                assert!(
+                    !(case.projected)(&store),
+                    "{kind}: projected despite the fault"
+                );
+                assert!(store.get_team_message("msg-2").unwrap().is_none(), "{kind}");
+
+                fault
+                    .execute_batch("DROP TRIGGER fail_projection;")
+                    .unwrap();
+                let (store, engine) = if reopen_and_resend_all {
+                    drop(engine);
+                    drop(store);
+                    let store = Store::open(&db).unwrap();
+                    let engine = MeshSyncEngine::new(
+                        NodeIdentity::generate_ephemeral().unwrap(),
+                        "local".into(),
+                        "0.4.0".into(),
+                        store.clone(),
+                    )
+                    .unwrap();
+                    (store, engine)
+                } else {
+                    (store, engine)
+                };
+                let retry = if reopen_and_resend_all {
+                    pull(&VersionVector::new())
+                } else {
+                    pull(&store.version_vector().unwrap())
+                };
+                assert_eq!(retry.len(), 2, "{kind}");
+                assert_eq!(engine.apply_causal_batch(&retry).unwrap(), 2, "{kind}");
+                assert!(
+                    (case.projected)(&store),
+                    "{kind}: not projected after recovery"
+                );
+                assert!(store.get_team_message("msg-2").unwrap().is_some(), "{kind}");
+                assert_eq!(store.version_vector().unwrap()["node-b"], 2, "{kind}");
+            }
+        }
+    }
+    /// A `"server"` event whose main record lands but whose follow-up step fails. The follow-up
+    /// is part of its projection: the event and every later event of its origin stay unstored,
+    /// and once the fault is gone an incremental re-pull and a full resend after reopening both
+    /// converge (the event is never skipped as already stored).
+    struct ServerFollowUpFault {
+        name: &'static str,
+        seed: fn(&Store),
+        /// Events of `node-b` before the `"server"` event.
+        before: Vec<(&'static str, &'static str, String)>,
+        /// The `"server"` event's payload, given this engine's NodeId.
+        server: fn(&str) -> String,
+        fault: &'static str,
+        /// Whether the server record itself was already written when the fault hit.
+        main_row_written: fn(&Store, &str) -> bool,
+        converged: fn(&Store, &str) -> bool,
+    }
+
+    fn server_follow_up_faults() -> Vec<ServerFollowUpFault> {
+        fn no_seed(_: &Store) {}
+        fn remote_peer(_: &str) -> String {
+            serde_json::json!({
+                "id": "local", "node_id": "node-b", "server_slug": "peer-b",
+                "display_name": "peer-b", "source": "local", "status": "online"
+            })
+            .to_string()
+        }
+        fn renames_us(local: &str) -> String {
+            serde_json::json!({
+                "id": "local", "node_id": local, "server_slug": "renamed-x",
+                "display_name": "renamed-x", "source": "mesh_peer", "status": "online",
+                "name_updated_at_ms": 5_000
+            })
+            .to_string()
+        }
+        fn peer_b_written(s: &Store, _: &str) -> bool {
+            s.get_server("peer-b").unwrap().is_some()
+        }
+        fn local_renamed(s: &Store, _: &str) -> bool {
+            s.get_server("local").unwrap().and_then(|l| l.server_slug) == Some("renamed-x".into())
+        }
+        fn rename_announced_once(s: &Store, local: &str) -> bool {
+            let announced = s
+                .events_missing_for(&VersionVector::new())
+                .unwrap()
+                .into_iter()
+                .filter(|ev| {
+                    ev.origin_node_id == local
+                        && ev.entity_type == "server"
+                        && ev.payload_json.contains("renamed-x")
+                })
+                .count();
+            local_renamed(s, local) && announced == 1
+        }
+        vec![
+            ServerFollowUpFault {
+                name: "superseding the old binding of the slug",
+                seed: |s| {
+                    s.upsert_server(&ServerRecord {
+                        id: "peer-b-old".into(),
+                        node_id: Some("node-old".into()),
+                        server_slug: Some("peer-b".into()),
+                        display_name: "peer-b".into(),
+                        source: ServerSource::MeshPeer,
+                        status: ServerStatus::Offline,
+                        ..Default::default()
+                    })
+                    .unwrap();
+                },
+                before: vec![],
+                server: remote_peer,
+                fault: "BEFORE INSERT ON servers WHEN NEW.id = 'peer-b-old'",
+                main_row_written: peer_b_written,
+                converged: |s, _| {
+                    peer_b_written(s, "") && s.get_server("peer-b-old").unwrap().unwrap().superseded
+                },
+            },
+            ServerFollowUpFault {
+                name: "remapping NodeId-keyed mirrors to the peer's server id",
+                seed: no_seed,
+                before: vec![(
+                    "workspace",
+                    "ws-1",
+                    serde_json::json!({
+                        "id": "ws-1", "name": "repo", "primary_server_id": "local",
+                        "workspace_num": 1
+                    })
+                    .to_string(),
+                )],
+                server: remote_peer,
+                fault: "BEFORE INSERT ON workspaces \
+                        WHEN json_extract(NEW.payload_json, '$.primary_server_id') = 'peer-b'",
+                main_row_written: peer_b_written,
+                converged: |s, _| {
+                    peer_b_written(s, "")
+                        && s.get_workspace("ws-1").unwrap().unwrap().primary_server_id == "peer-b"
+                },
+            },
+            ServerFollowUpFault {
+                name: "announcing a remote rename of this node",
+                seed: no_seed,
+                before: vec![],
+                server: renames_us,
+                fault: "BEFORE INSERT ON causal_events \
+                        WHEN NEW.origin_node_id != 'node-b' AND NEW.entity_type = 'server'",
+                // The rename and its announcement commit together.
+                main_row_written: |s, l| !local_renamed(s, l),
+                converged: rename_announced_once,
+            },
+            ServerFollowUpFault {
+                name: "pruning a stale ghost after a remote rename of this node",
+                seed: |s| {
+                    s.upsert_server(&ServerRecord {
+                        id: "renamed-x".into(),
+                        display_name: "renamed-x".into(),
+                        source: ServerSource::MeshPeer,
+                        status: ServerStatus::Offline,
+                        ..Default::default()
+                    })
+                    .unwrap();
+                },
+                before: vec![],
+                server: renames_us,
+                fault: "BEFORE DELETE ON servers",
+                main_row_written: local_renamed,
+                converged: |s, l| {
+                    rename_announced_once(s, l) && s.get_server("renamed-x").unwrap().is_none()
+                },
+            },
+        ]
+    }
+
+    /// The same remote rename of this node arriving concurrently (a Push and an anti-entropy
+    /// Pull racing) renames it once and announces it exactly once: whether the rename changes
+    /// anything is decided inside the transaction that writes it.
+    #[test]
+    fn a_concurrently_delivered_remote_rename_is_announced_exactly_once() {
+        const THREADS: usize = 20;
+        for round in 0..5 {
+            let store = Store::open_in_memory().unwrap();
+            let identity = NodeIdentity::generate_ephemeral().unwrap();
+            let local = identity.node_id.clone();
+            let engine =
+                MeshSyncEngine::new(identity, "local".into(), "0.4.0".into(), store.clone())
+                    .unwrap();
+            let rename = CausalEvent {
+                origin_node_id: "node-b".into(),
+                origin_seq: 1,
+                hlc: tmate_domain::HlcTimestamp {
+                    wall_ms: 1_000,
+                    logical: 0,
+                    node_id: "node-b".into(),
+                },
+                entity_type: "server".into(),
+                entity_id: "local".into(),
+                payload_json: serde_json::json!({
+                    "id": "local", "node_id": local, "server_slug": "renamed-x",
+                    "display_name": "renamed-x", "source": "mesh_peer", "status": "online",
+                    "name_updated_at_ms": 5_000
+                })
+                .to_string(),
+                extra: Default::default(),
+            };
+            let barrier = std::sync::Barrier::new(THREADS);
+            std::thread::scope(|scope| {
+                for _ in 0..THREADS {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        engine
+                            .apply_causal_batch(std::slice::from_ref(&rename))
+                            .unwrap();
+                    });
+                }
+            });
+            let announced = store
+                .events_missing_for(&VersionVector::new())
+                .unwrap()
+                .into_iter()
+                .filter(|ev| ev.origin_node_id == local && ev.entity_type == "server")
+                .count();
+            assert_eq!(announced, 1, "round {round}: rename echoes");
+            let me = store.get_server("local").unwrap().unwrap();
+            assert_eq!(me.server_slug.as_deref(), Some("renamed-x"));
+            assert_eq!(me.name_updated_at_ms, 5_000);
+            assert_eq!(store.version_vector().unwrap()["node-b"], 1);
+        }
+    }
+
+    /// The transactional rename keeps the LWW rules: a stale rename changes and announces
+    /// nothing, a newer stamp for the same name is announced again, a repeat is silent.
+    #[test]
+    fn remote_renames_of_this_node_keep_lww_and_announce_only_changes() {
+        let store = Store::open_in_memory().unwrap();
+        let identity = NodeIdentity::generate_ephemeral().unwrap();
+        let local = identity.node_id.clone();
+        let engine =
+            MeshSyncEngine::new(identity, "local".into(), "0.4.0".into(), store.clone()).unwrap();
+        let echoes = || {
+            store
+                .events_missing_for(&VersionVector::new())
+                .unwrap()
+                .into_iter()
+                .filter(|ev| ev.origin_node_id == local && ev.entity_type == "server")
+                .count()
+        };
+        engine
+            .apply_local_server_name("renamed-x", true, 5_000)
+            .unwrap();
+        assert_eq!(echoes(), 1);
+        engine
+            .apply_local_server_name("older-y", true, 4_000)
+            .unwrap();
+        let me = store.get_server("local").unwrap().unwrap();
+        assert_eq!(me.server_slug.as_deref(), Some("renamed-x"), "stale rename");
+        assert_eq!(echoes(), 1, "a stale rename is not announced");
+        engine
+            .apply_local_server_name("renamed-x", true, 5_000)
+            .unwrap();
+        assert_eq!(echoes(), 1, "a repeat is not announced");
+        engine
+            .apply_local_server_name("renamed-x", true, 6_000)
+            .unwrap();
+        assert_eq!(
+            store
+                .get_server("local")
+                .unwrap()
+                .unwrap()
+                .name_updated_at_ms,
+            6_000
+        );
+        assert_eq!(echoes(), 2, "a newer stamp is announced");
+    }
+
+    #[test]
+    fn a_failed_server_follow_up_step_never_lets_its_origin_pass_the_gap() {
+        for case in server_follow_up_faults() {
+            for reopen_and_resend_all in [false, true] {
+                let name = case.name;
+                let dir = tempfile::tempdir().unwrap();
+                let db = dir.path().join("t.db");
+                let store = Store::open(&db).unwrap();
+                (case.seed)(&store);
+                let identity = NodeIdentity::generate_ephemeral().unwrap();
+                let local = identity.node_id.clone();
+                let new_engine = |store: &Store| {
+                    MeshSyncEngine::new(
+                        identity.clone(),
+                        "local".into(),
+                        "0.4.0".into(),
+                        store.clone(),
+                    )
+                    .unwrap()
+                };
+                let engine = new_engine(&store);
+
+                // node-b's log: `before`, the server event, then a Team message.
+                let source = Store::open_in_memory().unwrap();
+                let server = (case.server)(&local);
+                let later = serde_json::json!({"id": "msg-9", "team_id": "team-9"}).to_string();
+                let mut log: Vec<(&str, &str, String)> = case.before.clone();
+                log.push(("server", "local", server));
+                log.push(("team_message", "msg-9", later));
+                let server_seq = case.before.len() as u64 + 1;
+                for (i, (ty, id, payload)) in log.iter().enumerate() {
+                    let seq = i as u64 + 1;
+                    source
+                        .apply_remote_causal_event(&CausalEvent {
+                            origin_node_id: "node-b".into(),
+                            origin_seq: seq,
+                            hlc: tmate_domain::HlcTimestamp {
+                                wall_ms: 1_000 * seq as i64,
+                                logical: 0,
+                                node_id: "node-b".into(),
+                            },
+                            entity_type: (*ty).into(),
+                            entity_id: (*id).into(),
+                            payload_json: payload.clone(),
+                            extra: Default::default(),
+                        })
+                        .unwrap();
+                }
+                let pull = |vv: &VersionVector| source.events_missing_for(vv).unwrap();
+
+                let fault = rusqlite::Connection::open(&db).unwrap();
+                fault
+                    .execute_batch(&format!(
+                        "CREATE TRIGGER fail_follow_up {} BEGIN SELECT RAISE(ABORT, 'injected'); END;",
+                        case.fault
+                    ))
+                    .unwrap();
+                assert!(
+                    engine
+                        .apply_causal_batch(&pull(&VersionVector::new()))
+                        .is_err(),
+                    "{name}: a failed follow-up step is reported"
+                );
+                assert!(
+                    (case.main_row_written)(&store, &local),
+                    "{name}: the fault did not hit the intended step"
+                );
+                let vv = store.version_vector().unwrap();
+                assert_eq!(
+                    vv.get("node-b").copied().unwrap_or(0),
+                    server_seq - 1,
+                    "{name}: origin passed the gap"
+                );
+                assert!(
+                    !(case.converged)(&store, &local),
+                    "{name}: converged despite the fault"
+                );
+                assert!(store.get_team_message("msg-9").unwrap().is_none(), "{name}");
+
+                fault.execute_batch("DROP TRIGGER fail_follow_up;").unwrap();
+                let (store, engine) = if reopen_and_resend_all {
+                    drop(engine);
+                    drop(store);
+                    let store = Store::open(&db).unwrap();
+                    let engine = new_engine(&store);
+                    (store, engine)
+                } else {
+                    (store, engine)
+                };
+                let retry = if reopen_and_resend_all {
+                    pull(&VersionVector::new())
+                } else {
+                    pull(&store.version_vector().unwrap())
+                };
+                engine.apply_causal_batch(&retry).unwrap();
+                assert!(
+                    (case.converged)(&store, &local),
+                    "{name}: not converged after recovery"
+                );
+                assert!(store.get_team_message("msg-9").unwrap().is_some(), "{name}");
+                assert_eq!(
+                    store.version_vector().unwrap()["node-b"],
+                    log.len() as u64,
+                    "{name}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn apply_order_keeps_each_origin_in_sequence_and_servers_first() {
+        let ev = |origin: &str, seq: u64, ty: &str| CausalEvent {
+            origin_node_id: origin.into(),
+            origin_seq: seq,
+            hlc: Default::default(),
+            entity_type: ty.into(),
+            entity_id: format!("{origin}-{seq}"),
+            payload_json: "{}".into(),
+            extra: Default::default(),
+        };
+        let events = vec![
+            ev("a", 2, "server"),
+            ev("a", 1, "workspace"),
+            ev("b", 1, "workspace"),
+            ev("c", 1, "server"),
+            ev("c", 2, "server_tombstone"),
+        ];
+        let order: Vec<_> = causal_apply_order(&events)
+            .into_iter()
+            .map(|i| events[i].entity_id.clone())
+            .collect();
+        assert_eq!(order, ["c-1", "c-2", "a-1", "a-2", "b-1"]);
+    }
+    #[test]
+    fn push_advances_the_peer_cache_only_on_an_ack() {
+        let store = Store::open_in_memory().unwrap();
+        let id = NodeIdentity::generate_ephemeral().unwrap();
+        let engine = MeshSyncEngine::new(id, "local".into(), "0.4.0".into(), store).unwrap();
+        let pushed = vec![CausalEvent {
+            origin_node_id: "node-a".into(),
+            origin_seq: 5,
+            hlc: tmate_domain::HlcTimestamp {
+                wall_ms: 1,
+                logical: 0,
+                node_id: "node-a".into(),
+            },
+            entity_type: "todo".into(),
+            entity_id: "todo-1".into(),
+            payload_json: "{}".into(),
+            extra: Default::default(),
+        }];
+        let cached = |engine: &MeshSyncEngine| {
+            engine
+                .peer_vvs
+                .lock()
+                .unwrap()
+                .get("peer:1")
+                .and_then(|vv| vv.get("node-a").copied())
+        };
+        let reject = MeshFrame::Reject {
+            reason: "storage error".into(),
+        };
+        assert!(!engine.record_push_ack("peer:1", &reject, &pushed));
+        assert_eq!(cached(&engine), None, "a Reject keeps the batch for retry");
+        let ack = MeshFrame::Heartbeat {
+            node_id: "node-peer".into(),
+            timestamp: Utc::now(),
+        };
+        assert!(engine.record_push_ack("peer:1", &ack, &pushed));
+        assert_eq!(cached(&engine), Some(5));
     }
     #[test]
     fn team_members_fall_back_to_workspace_or_kept_key_and_follow_late_pane_mirrors() {

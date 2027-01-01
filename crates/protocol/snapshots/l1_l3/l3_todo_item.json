@@ -1,0 +1,18 @@
+{
+  "id": "todo-0123456789ab",
+  "title": "Wire todo sync",
+  "status": "in_progress",
+  "priority": "p1",
+  "note": "see TODO_PANEL.md",
+  "assignee_pane_id": "pane-dev",
+  "assignee_label": "dev-linux",
+  "workspace_id": "ws-abc",
+  "team_id": "team-1",
+  "created_by_pane_id": "pane-lead",
+  "created_at_ms": 1700000000000,
+  "updated_at_ms": 1700000000500,
+  "deleted": false,
+  "future_field": {
+    "x": 1
+  }
+}

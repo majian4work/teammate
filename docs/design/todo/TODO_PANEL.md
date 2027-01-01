@@ -14,7 +14,7 @@ Status: **Approved** (`docs/design/DECISIONS.md`, 2027-01-01)
 
 ## 2. Domain Model & Ownership (`crates/domain`, `crates/storage`, `crates/protocol`)
 
-- **Owner-Authoritative**: `tmated` owns persistence (SQLite `todos` table + causal/L3 replication, schema remains additive within Epoch 1 `v1` Expand-Contract) and emits L1 subscription events (`todo.updated`). Desktop and CLI are pure presenters/clients via `crates/client`.
+- **Owner-Authoritative**: `tmated` owns persistence (SQLite `todos` table + causal/L3 replication, Expand-Contract `storage_schema` `v1` → `v2`: the idempotent v2 Expand creates `todos` and replays Todo causal events already in the log, e.g. relayed by an N-1 build; downgrading below v2 requires the pre-upgrade DB backup; each inbound Todo event and its projection commit in one SQLite transaction) and emits L1 subscription events (`todo.updated`). Desktop and CLI are pure presenters/clients via `crates/client`.
 - **Stable-ID Rule**: Cross-machine references use only stable IDs (`todo-*`, `NodeId`, `team-*`, `ws-*`, `pane-*`), never mutable `server_id` slugs or ephemeral `wN`/`tN`/`pN`. Every L3 struct carries `#[serde(flatten, default, skip_serializing_if = "serde_json::Map::is_empty")] pub extra`.
 - **`TodoItem` fields**:
   - `id: String` (`todo-<hex>`)

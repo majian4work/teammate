@@ -18,7 +18,7 @@ use tmate_domain::{
     ApprovalId, ApprovalItem, AuditEntry, BotRule, BotRuleId, BotRun, Dispatch, DispatchMode,
     DispatchOrigin, DispatchStatus, DynamicCredentialKind, LocalVenv, MentionTarget, PaneId,
     PaneRecord, PathAlias, RuntimeKind, ServerId, ServerRecord, Team, TeamId, TeamMember,
-    TeamMessage, TeamMessageAuthor, TeamPostIntent, TeamReportDelivery, WorkspaceId,
+    TeamMessage, TeamMessageAuthor, TeamPostIntent, TeamReportDelivery, TodoItem, WorkspaceId,
     WorkspaceRecord,
 };
 use tmate_protocol::{
@@ -1675,6 +1675,46 @@ impl TmateClient {
             .await?
         {
             ClientResponse::Server(s) => Ok(*s),
+            _ => Err(ClientError::UnexpectedResponse),
+        }
+    }
+
+    pub async fn list_todos(
+        &self,
+        team_id: Option<TeamId>,
+        workspace_id: Option<WorkspaceId>,
+        assignee: Option<String>,
+        include_done: bool,
+    ) -> Result<Vec<TodoItem>, ClientError> {
+        self.ensure_connected().await?;
+        match self
+            .send(ClientRequest::ListTodos {
+                team_id,
+                workspace_id,
+                assignee,
+                include_done,
+            })
+            .await?
+        {
+            ClientResponse::Todos(todos) => Ok(todos),
+            _ => Err(ClientError::UnexpectedResponse),
+        }
+    }
+
+    /// Send a `CreateTodo` / `UpdateTodo` / `DeleteTodo` request and return the resulting item
+    /// (a deleted item comes back as its tombstone).
+    pub async fn mutate_todo(&self, request: ClientRequest) -> Result<TodoItem, ClientError> {
+        if !matches!(
+            request,
+            ClientRequest::CreateTodo { .. }
+                | ClientRequest::UpdateTodo { .. }
+                | ClientRequest::DeleteTodo { .. }
+        ) {
+            return Err(ClientError::UnexpectedResponse);
+        }
+        self.ensure_connected().await?;
+        match self.send(request).await? {
+            ClientResponse::Todo(todo) => Ok(*todo),
             _ => Err(ClientError::UnexpectedResponse),
         }
     }

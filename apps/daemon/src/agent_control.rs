@@ -1567,7 +1567,7 @@ async fn handle_mcp_jsonrpc(
 }
 
 fn mcp_tool_definitions() -> Value {
-    json!([
+    let mut defs = json!([
         {
             "name": "tmate_list_servers",
             "description": "List live Teammate Mesh servers (local + remote servers) with their online status, OS/arch, and detected coding agents. Call on demand before cross-server operations.",
@@ -1817,7 +1817,11 @@ fn mcp_tool_definitions() -> Value {
                 }
             }
         }
-    ])
+    ]);
+    if let Some(arr) = defs.as_array_mut() {
+        arr.extend(crate::handlers::todos::todo_mcp_tool_definitions());
+    }
+    defs
 }
 
 async fn execute_mcp_tool(
@@ -1826,6 +1830,11 @@ async fn execute_mcp_tool(
     args: &Value,
     caller_pane: Option<&str>,
 ) -> (String, bool) {
+    if let Some(result) =
+        crate::handlers::todos::execute_todo_mcp_tool(engine, tool_name, args, caller_pane)
+    {
+        return result;
+    }
     match tool_name {
         "tmate_list_servers" => {
             let servers = engine.store.list_servers().unwrap_or_default();
@@ -3268,6 +3277,9 @@ mod tests {
             .collect();
         assert!(names.contains(&"tmate_open_pane"));
         assert!(names.contains(&"tmate_list_servers"));
+        for todo_tool in crate::handlers::todos::TODO_MCP_TOOLS {
+            assert!(names.contains(&todo_tool), "{todo_tool} missing");
+        }
         assert!(names.contains(&"tmate_dispatch_pane"));
         assert!(names.contains(&"tmate_await_dispatch"));
         assert!(names.contains(&"tmate_list_dispatches"));

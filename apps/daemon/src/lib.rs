@@ -677,6 +677,7 @@ impl TmatedEngine {
         }
         engine.recover_owned_approvals();
         engine.spawn_delegation_reconcile(Vec::new());
+        engine.spawn_remote_todo_events();
         if let Ok(initial_servers) = engine.store.list_servers()
             && initial_servers.iter().any(|s| {
                 !engine.is_local_server_id(&s.id)
@@ -3564,6 +3565,10 @@ impl TmatedEngine {
                     server_id,
                     display_name,
                 } => self.handle_rename_server(server_id, display_name),
+                request @ (ClientRequest::ListTodos { .. }
+                | ClientRequest::CreateTodo { .. }
+                | ClientRequest::UpdateTodo { .. }
+                | ClientRequest::DeleteTodo { .. }) => self.handle_todo_request(request, None),
                 ClientRequest::ListTeams => self.handle_list_teams(),
                 ClientRequest::CreateTeam {
                     name,

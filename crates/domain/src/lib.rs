@@ -10,9 +10,11 @@ use uuid::Uuid;
 pub mod authz;
 pub mod layout;
 pub mod pty_submit;
+pub mod todo;
 pub mod user_settings;
 pub use layout::*;
 pub use pty_submit::*;
+pub use todo::*;
 pub use user_settings::*;
 
 pub type NodeId = String;
@@ -3164,6 +3166,7 @@ EMPTY=
         has_extra_map(&TabLayout::default().extra);
         has_extra_map(&TeamMember::default().extra);
         has_extra_map(&PaneSpawn::default().extra);
+        has_extra_map(&TodoItem::default().extra);
         let ev = CausalEvent {
             origin_node_id: String::new(),
             origin_seq: 0,
@@ -3180,8 +3183,13 @@ EMPTY=
         has_extra_map(&ev.extra);
 
         // Source-level check: each of the 20 structs annotates `extra` with flatten + default + skip_serializing_if.
-        let combined = format!("{}\n{}", include_str!("lib.rs"), include_str!("layout.rs"))
-            .replace("\r\n", "\n");
+        let combined = format!(
+            "{}\n{}\n{}",
+            include_str!("lib.rs"),
+            include_str!("layout.rs"),
+            include_str!("todo.rs")
+        )
+        .replace("\r\n", "\n");
         let expected_structs = [
             "ServerRecord",
             "ServerTombstone",
@@ -3202,6 +3210,7 @@ EMPTY=
             "TabLayout",
             "TeamMember",
             "CausalEvent",
+            "TodoItem",
         ];
         for name in expected_structs {
             let marker = format!("pub struct {name} {{");

@@ -1,0 +1,9 @@
+{
+  "type": "create_todo",
+  "title": "Wire todo sync",
+  "priority": "p0",
+  "note": "phase 1",
+  "assignee_label": "dev-linux",
+  "workspace_id": "ws-abc",
+  "team_id": "team-1"
+}

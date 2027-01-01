@@ -38,8 +38,8 @@ use tmate_domain::{
     DispatchMode, DispatchOrigin, DispatchStatus, DynamicCredentialKind, DynamicCredentialState,
     LocalVenv, MentionTarget, NodeId, PaneId, PaneRecord, PathAlias, RuntimeKind,
     ServerCapabilities, ServerId, ServerRecord, Team, TeamId, TeamMember, TeamMessage,
-    TeamMessageAuthor, TeamPostIntent, TeamReportDelivery, VersionVector, WorkspaceId,
-    WorkspaceRecord,
+    TeamMessageAuthor, TeamPostIntent, TeamReportDelivery, TodoItem, TodoPriority, TodoStatus,
+    VersionVector, WorkspaceId, WorkspaceRecord,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
@@ -590,6 +590,57 @@ pub enum ClientRequest {
     RenameServer {
         server_id: ServerId,
         display_name: String,
+    },
+    /// List live synced Todos (`docs/design/todo/TODO_PANEL.md`). Filters are optional.
+    ListTodos {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        team_id: Option<TeamId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace_id: Option<WorkspaceId>,
+        /// `pane-*` or Team alias (with or without a leading `@`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        assignee: Option<String>,
+        #[serde(default)]
+        include_done: bool,
+    },
+    CreateTodo {
+        title: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        priority: Option<TodoPriority>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        assignee_pane_id: Option<PaneId>,
+        /// Team alias; resolved by the owner `tmated` to a stable `pane-*` when possible.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        assignee_label: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace_id: Option<WorkspaceId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        team_id: Option<TeamId>,
+    },
+    /// Partial update: `None` keeps a field; an empty string clears an optional text field.
+    UpdateTodo {
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        status: Option<TodoStatus>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        priority: Option<TodoPriority>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        assignee_pane_id: Option<PaneId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        assignee_label: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace_id: Option<WorkspaceId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        team_id: Option<TeamId>,
+    },
+    DeleteTodo {
+        id: String,
     },
     ListTeams,
     CreateTeam {
@@ -1233,6 +1284,8 @@ pub enum ClientResponse {
     MeshSync(MeshSyncReport),
     Teams(Vec<Team>),
     Team(Box<Team>),
+    Todos(Vec<TodoItem>),
+    Todo(Box<TodoItem>),
     TeamMessages(Vec<TeamMessage>),
     TeamMessage(Box<TeamMessage>),
     TeamReports(Vec<TeamReportDelivery>),
