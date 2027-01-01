@@ -267,8 +267,11 @@ mod windows_tests {
             .unwrap();
         }
         let init = hooks.pwsh_init.to_string_lossy().replace('\'', "''");
+        // Pin BOM-less UTF-8 for native stdin: on GitHub's Windows runners PowerShell prefixes piped
+        // stdin with a BOM, which the fake tools' `findstr` echo would show as `\u{feff}piped`.
         let script = format!(
-            ". '{init}'\n\
+            "$OutputEncoding = New-Object System.Text.UTF8Encoding $false\n\
+             . '{init}'\n\
              Write-Output ('A:' + ((ssh host uptime) -join ' '))\n\
              Write-Output ('B:' + ((ssh -F C:/x host) -join ' '))\n\
              Write-Output ('C:' + ((scp -Fcfg a b) -join ' '))\n\
@@ -294,7 +297,7 @@ mod windows_tests {
             .stdin(std::process::Stdio::null())
             .output()
             .unwrap();
-        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stdout = String::from_utf8_lossy(&out.stdout).replace('\u{feff}', "");
         let line = |p: &str| {
             stdout
                 .lines()

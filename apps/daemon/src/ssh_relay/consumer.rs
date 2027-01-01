@@ -1411,7 +1411,8 @@ mod tests {
         let client = connect(&name).await;
         let sid = win_pipe::current_user_sid().unwrap();
         let sddl = win_pipe::handle_owner_and_dacl_sddl(client.as_raw_handle() as _).unwrap();
-        assert_eq!(sddl, format!("O:{sid}D:P(A;;FA;;;{sid})"));
+        let tok = win_pipe::sddl_sid_token(&sid).unwrap();
+        assert_eq!(sddl, format!("O:{tok}D:P(A;;FA;;;{tok})"));
         *engine.ssh_relay.pipe_name_override.lock().unwrap() =
             Some(name.to_string_lossy().to_string());
         assert!(

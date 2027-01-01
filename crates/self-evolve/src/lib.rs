@@ -347,18 +347,21 @@ fn read_identity_file(file: &Path) -> Option<String> {
     (!id.is_empty()).then_some(id)
 }
 
-/// `path` canonicalized, or — when it no longer exists — its canonical parent joined with its
-/// file name, so a vanished worktree still compares equal to its recorded location.
+/// `path` canonicalized, or — when it no longer exists — its nearest existing ancestor
+/// canonicalized and joined with the vanished rest, so a vanished worktree (even under a
+/// vanished worktrees root) still compares equal to its recorded location whatever spelling
+/// (Windows 8.3 short names, case, `/` vs `\`) either side used.
 fn canonical_lossy(path: &Path) -> PathBuf {
-    if let Ok(c) = std::fs::canonicalize(path) {
-        return c;
+    for ancestor in path.ancestors() {
+        if let Ok(canon) = std::fs::canonicalize(ancestor) {
+            return match path.strip_prefix(ancestor) {
+                Ok(rest) if rest.as_os_str().is_empty() => canon,
+                Ok(rest) => canon.join(rest),
+                Err(_) => path.to_path_buf(),
+            };
+        }
     }
-    match (path.parent(), path.file_name()) {
-        (Some(parent), Some(name)) => std::fs::canonicalize(parent)
-            .map(|p| p.join(name))
-            .unwrap_or_else(|_| path.to_path_buf()),
-        _ => path.to_path_buf(),
-    }
+    path.to_path_buf()
 }
 
 /// Private git dir (`<common-dir>/worktrees/<name>`) registering a worktree at `path`, found
@@ -812,6 +815,30 @@ fn remove_worktree_and_branch_with(
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    /// Windows CI regression: with the whole worktrees root gone, a worktree path spelled
+    /// differently from git's record (8.3 short name / case / `..`) still resolves to the
+    /// same location, so its registration and branch are found and cleaned up.
+    #[test]
+    fn canonical_lossy_matches_differently_spelled_paths_below_vanished_dirs() {
+        let dir = tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        let plain = dir.path().join("gone-root").join("tmate--x");
+        let dotted = dir
+            .path()
+            .join("sub")
+            .join("..")
+            .join("gone-root")
+            .join("tmate--x");
+        assert_eq!(canonical_lossy(&dotted), canonical_lossy(&plain));
+        #[cfg(windows)]
+        {
+            let upper = PathBuf::from(dir.path().to_string_lossy().to_uppercase())
+                .join("gone-root")
+                .join("tmate--x");
+            assert_eq!(canonical_lossy(&upper), canonical_lossy(&plain));
+        }
+    }
 
     #[test]
     fn classifies_ui_only_vs_daemon_changes_safely() {

@@ -240,6 +240,49 @@ pub(crate) fn handle_owner_and_dacl_sddl(handle: HANDLE) -> io::Result<String> {
     }
 }
 
+/// How Windows spells `sid` inside SDDL output: well-known SIDs are abbreviated (the built-in
+/// Administrator `S-1-5-21-…-500`, which GitHub's Windows runners run as, becomes `LA`).
+/// Obtained by round-tripping `O:<sid>` through Windows itself, so tests compare exactly.
+#[cfg(test)]
+pub(crate) fn sddl_sid_token(sid: &str) -> io::Result<String> {
+    use windows_sys::Win32::Security::Authorization::ConvertSecurityDescriptorToStringSecurityDescriptorW;
+    use windows_sys::Win32::Security::OWNER_SECURITY_INFORMATION;
+    let wide: Vec<u16> = format!("O:{sid}")
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: `wide` is NUL-terminated; both allocations are released with LocalFree.
+    unsafe {
+        let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            wide.as_ptr(),
+            SDDL_REVISION_1,
+            &mut sd,
+            std::ptr::null_mut(),
+        ) == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let mut s: *mut u16 = std::ptr::null_mut();
+        let ok = ConvertSecurityDescriptorToStringSecurityDescriptorW(
+            sd,
+            SDDL_REVISION_1,
+            OWNER_SECURITY_INFORMATION,
+            &mut s,
+            std::ptr::null_mut(),
+        );
+        LocalFree(sd.cast());
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let out = wide_to_string(s);
+        LocalFree(s.cast());
+        out.strip_prefix("O:")
+            .map(str::to_string)
+            .ok_or_else(|| io::Error::other(format!("unexpected owner SDDL {out}")))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::os::windows::io::AsRawHandle;
@@ -290,8 +333,25 @@ mod tests {
         server.connect().await.unwrap();
         let sddl = handle_owner_and_dacl_sddl(client.as_raw_handle() as HANDLE).unwrap();
         // GENERIC_ALL is stored as FILE_ALL_ACCESS ("FA") on the pipe object.
-        assert_eq!(sddl, format!("O:{sid}D:P(A;;FA;;;{sid})"));
+        let tok = sddl_sid_token(&sid).unwrap();
+        assert_eq!(sddl, format!("O:{tok}D:P(A;;FA;;;{tok})"));
         assert_eq!(sddl.matches('(').count(), 1, "exactly one ACE: {sddl}");
+    }
+
+    /// GitHub's Windows runners run as the built-in Administrator (RID 500), which SDDL
+    /// abbreviates to `LA`; ordinary users keep their full string SID.
+    #[test]
+    fn sddl_sid_token_uses_windows_abbreviations() {
+        let admin = "S-1-5-21-1111111111-2222222222-3333333333-500";
+        let user = "S-1-5-21-1111111111-2222222222-3333333333-1001";
+        // A foreign domain's RID 500 is only abbreviated for the local machine's domain.
+        let t = sddl_sid_token(admin).unwrap();
+        assert!(t == "LA" || t == admin, "{t}");
+        assert_eq!(sddl_sid_token(user).unwrap(), user);
+        assert_eq!(sddl_sid_token("S-1-5-18").unwrap(), "SY");
+        let me = current_user_sid().unwrap();
+        let mine = sddl_sid_token(&me).unwrap();
+        assert!(mine == me || mine.len() == 2, "{me} -> {mine}");
     }
 
     #[tokio::test]
