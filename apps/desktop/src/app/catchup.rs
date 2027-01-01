@@ -137,6 +137,14 @@ struct PaneCatchup {
     failures: u32,
     /// Set only while a backoff timer for this generation is scheduled.
     retry_seq: Option<u64>,
+    /// Bytes the runner reported are not on the screen yet: a reply landed while newer frames
+    /// were deferred behind it, or a read failed (even once its retries ran out). Only a
+    /// successful read with nothing deferred, or a live frame continuing the stream through
+    /// `reported_end`, settles it.
+    bytes_owed: bool,
+    /// Highest end of this generation's stream the runner reported (a gap frame, frames deferred
+    /// behind a read): a live frame settles owed bytes only once it advances to this end.
+    reported_end: u64,
 }
 
 impl PaneCatchup {
@@ -190,6 +198,66 @@ impl CatchupTracker {
             .is_some_and(|p| p.in_flight || p.from_zero)
     }
 
+    /// Whether the pane's screen may still lack bytes the runner already reported: a read is in
+    /// flight, a read from 0 is owed, or bytes are owed (see `bytes_owed`). A search over the
+    /// screen must wait until this clears.
+    pub(crate) fn catching_up(&self, pane_id: &str) -> bool {
+        self.panes
+            .get(pane_id)
+            .is_some_and(|p| p.in_flight || p.from_zero || p.bytes_owed)
+    }
+
+    /// The runner reported the stream reaches `end` (a frame that could not be applied in place).
+    pub(crate) fn note_reported_end(&mut self, pane_id: &str, end: u64) {
+        let p = self.pane(pane_id);
+        p.reported_end = p.reported_end.max(end);
+    }
+
+    /// The daemon announced output through `end`. An in-flight read may have taken its snapshot
+    /// before that, so an end past every one reported so far runs it once more afterwards.
+    pub(crate) fn note_announced_end(&mut self, pane_id: &str, end: u64) {
+        let p = self.pane(pane_id);
+        if p.in_flight && end > p.reported_end {
+            p.needs_rerun = true;
+        }
+        p.reported_end = p.reported_end.max(end);
+    }
+
+    /// Whether an authoritative reply ending at `end` reaches every end the runner reported.
+    pub(crate) fn reply_reaches_reported_end(&self, pane_id: &str, end: u64) -> bool {
+        self.panes
+            .get(pane_id)
+            .is_none_or(|p| end >= p.reported_end)
+    }
+
+    /// An authoritative read rebuilt the screen for a stream ending at `end` (it went back behind
+    /// the cached end, or replaced it from 0): ends reported for the old stream no longer apply.
+    /// The generation stays, so what `finish` decided for this very reply (an owed rerun or
+    /// read from 0) still holds.
+    pub(crate) fn stream_rebuilt(&mut self, pane_id: &str, end: u64) {
+        if let Some(p) = self.panes.get_mut(pane_id) {
+            p.reported_end = end;
+        }
+    }
+
+    /// A live frame continuing the stream was applied (never while reads are deferred), moving
+    /// the local end from `from` to `to`. Only bytes that actually advance the screen to every
+    /// end the runner reported settle owed bytes, the failure budget and any pending retry timer
+    /// of a failed read; a metadata/exit frame or a prefix short of that end settles nothing.
+    /// Returns whether the screen is caught up (so the pane is no longer dirty).
+    pub(crate) fn caught_up_live(&mut self, pane_id: &str, from: u64, to: u64) -> bool {
+        let Some(p) = self.panes.get_mut(pane_id) else {
+            return to > from;
+        };
+        if p.in_flight || p.from_zero || to <= from || to < p.reported_end {
+            return false;
+        }
+        p.bytes_owed = false;
+        p.failures = 0;
+        p.retry_seq = None;
+        true
+    }
+
     /// Classify a live frame deferred by `defers_live`. A frame restarting the stream behind our
     /// end (bytes from 0, or an empty end announcement) voids the in-flight read (issued at the
     /// old stream's offset, so its reply could be appended to the wrong screen or come back empty
@@ -226,6 +294,7 @@ impl CatchupTracker {
         let Some(p) = self.panes.get_mut(pane_id) else {
             return DeferredLive::Ignore;
         };
+        p.reported_end = p.reported_end.max(chunk.next_offset);
         if p.in_flight {
             if action == LiveChunkAction::Ignore && !chunk.exited {
                 return DeferredLive::Ignore;
@@ -286,6 +355,7 @@ impl CatchupTracker {
         if ok {
             p.failures = 0;
             p.from_zero = rerun_from_zero;
+            p.bytes_owed = rerun;
             return CatchupReply::Apply {
                 rerun: rerun || rerun_from_zero,
             };
@@ -294,6 +364,7 @@ impl CatchupTracker {
         // it gets a fresh bounded budget instead of being swallowed by an exhausted one. A
         // repeated restart frame does not (the failed read was already from 0), so a runner
         // that keeps announcing while unreadable still runs out of retries.
+        p.bytes_owed = true;
         p.failures = if rerun { 1 } else { p.failures + 1 };
         let Some(delay) = catchup_retry_delay(p.failures) else {
             p.failures = 0;
@@ -394,6 +465,98 @@ mod tests {
     }
 
     #[test]
+    fn an_owed_rerun_keeps_the_pane_catching_up_until_it_settles() {
+        let mut t = CatchupTracker::default();
+        let first = t.begin("p").expect("read");
+        assert_eq!(
+            t.defer_live("p", 0, &chunk(10, b"0123456789")),
+            DeferredLive::Rerun
+        );
+        assert_eq!(t.finish(&first, true), CatchupReply::Apply { rerun: true });
+        assert!(!t.defers_live("p"));
+        assert!(t.catching_up("p"), "the deferred frame's bytes are owed");
+        // The owed rerun starts, and its retries run out: nothing is pending any more.
+        let mut ticket = t.begin("p").expect("rerun");
+        loop {
+            match t.finish(&ticket, false) {
+                CatchupReply::Failed {
+                    retry: Some((_, timer)),
+                } => {
+                    assert!(t.catching_up("p"));
+                    assert!(t.retry_due(&timer));
+                    ticket = t.begin("p").expect("retry");
+                }
+                CatchupReply::Failed { retry: None } => break,
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        // Retries ran out without the clear's bytes: no more automatic reads, but the screen
+        // still lacks them, so an owed re-search keeps waiting.
+        assert!(
+            t.catching_up("p"),
+            "an exhausted rerun has not delivered the bytes"
+        );
+        // A metadata/exit frame moves nothing, and a continuous prefix stops short of the
+        // deferred frame's end: the bytes are still owed.
+        assert!(!t.caught_up_live("p", 0, 0));
+        assert!(!t.caught_up_live("p", 0, 6));
+        assert!(t.catching_up("p"));
+        // The frame reaching the reported end delivers them.
+        assert!(t.caught_up_live("p", 6, 10));
+        assert!(!t.catching_up("p"));
+    }
+
+    #[test]
+    fn a_live_frame_after_a_failed_read_settles_its_retry() {
+        let mut t = CatchupTracker::default();
+        let read = t.begin("p").expect("read");
+        let CatchupReply::Failed {
+            retry: Some((_, timer)),
+        } = t.finish(&read, false)
+        else {
+            panic!("retry scheduled");
+        };
+        assert!(t.catching_up("p"));
+        // While a read is in flight nothing settles it, so its failure still counts on.
+        let q = t.begin("q").expect("read");
+        assert!(matches!(
+            t.finish(&q, false),
+            CatchupReply::Failed { retry: Some(_) }
+        ));
+        let q = t.begin("q").expect("retry");
+        assert!(!t.caught_up_live("q", 0, 5));
+        assert!(t.catching_up("q"));
+        assert!(matches!(
+            t.finish(&q, false),
+            CatchupReply::Failed { retry: Some(_) }
+        ));
+        assert_eq!(t.panes["q"].failures, 2);
+        // The read was for a gap up to 20. A metadata frame and a prefix short of it settle
+        // nothing: the timer stays armed and the pane keeps catching up.
+        assert!(
+            !t.caught_up_live("p", 10, 10),
+            "a metadata/exit frame proves no bytes"
+        );
+        t.note_reported_end("p", 20);
+        assert!(!t.caught_up_live("p", 0, 0));
+        assert!(!t.caught_up_live("p", 0, 12));
+        assert!(t.catching_up("p"));
+        assert_eq!(t.panes["p"].retry_seq, Some(timer.seq));
+        // A continuous live frame through that end lands before the timer: it settles the
+        // failed read, and the timer finds nothing left to retry.
+        assert!(t.caught_up_live("p", 12, 20));
+        assert!(!t.catching_up("p"), "the search debt can settle");
+        assert!(!t.retry_due(&timer));
+        // The failure budget starts afresh.
+        let read = t.begin("p").expect("read");
+        assert!(matches!(
+            t.finish(&read, false),
+            CatchupReply::Failed { retry: Some(_) }
+        ));
+        assert_eq!(t.panes["p"].failures, 1);
+    }
+
+    #[test]
     fn failed_catch_up_retries_are_bounded() {
         let delays: Vec<_> = (1..10).map_while(catchup_retry_delay).collect();
         assert_eq!(delays.len(), 5);
@@ -408,6 +571,124 @@ mod tests {
         assert!(!runner_replaced(Some("run-a"), Some("run-a")));
         assert!(!runner_replaced(None, Some("run-a")));
         assert!(!runner_replaced(Some("run-a"), None));
+    }
+
+    #[test]
+    fn a_pane_without_catch_up_state_settles_only_on_advancing_bytes() {
+        let mut t = CatchupTracker::default();
+        assert!(!t.caught_up_live("p", 10, 10), "metadata/exit frame");
+        assert!(t.caught_up_live("p", 10, 12));
+        // A reported end is per stream generation: a reset starts from nothing owed.
+        t.note_reported_end("p", 50);
+        assert!(!t.caught_up_live("p", 12, 40));
+        t.reset("p");
+        assert!(t.caught_up_live("p", 0, 40));
+    }
+
+    #[test]
+    fn an_authoritative_rebuild_drops_the_old_streams_reported_end() {
+        let mut t = CatchupTracker::default();
+        t.note_reported_end("p", 1_000);
+        let read = t.begin("p").expect("read");
+        assert!(matches!(
+            t.finish(&read, true),
+            CatchupReply::Apply { rerun: false }
+        ));
+        // The reply went back to 40: the runner's stream is another one now.
+        t.stream_rebuilt("p", 40);
+        // Its next read fails, then live bytes of the new stream catch up past the reply.
+        let read = t.begin("p").expect("read");
+        let CatchupReply::Failed {
+            retry: Some((_, timer)),
+        } = t.finish(&read, false)
+        else {
+            panic!("retry scheduled");
+        };
+        t.note_reported_end("p", 60);
+        assert!(!t.caught_up_live("p", 40, 50));
+        assert!(
+            t.caught_up_live("p", 50, 60),
+            "not held to the old stream's end"
+        );
+        assert!(!t.catching_up("p"));
+        assert!(!t.retry_due(&timer));
+        // A rerun owed by the same reply survives the rebuild.
+        let read = t.begin("p").expect("read");
+        assert!(t.begin("p").is_none());
+        assert!(matches!(
+            t.finish(&read, true),
+            CatchupReply::Apply { rerun: true }
+        ));
+        t.stream_rebuilt("p", 10);
+        assert!(t.catching_up("p"));
+    }
+
+    #[test]
+    fn an_announcement_newer_than_an_in_flight_read_keeps_the_pane_owed() {
+        let mut t = CatchupTracker::default();
+        t.note_announced_end("p", 20);
+        // The read takes its snapshot at 20; the pane is hidden and more output is announced.
+        let read = t.begin("p").expect("read");
+        t.note_announced_end("p", 20);
+        assert!(matches!(
+            t.finish(&read, true),
+            CatchupReply::Apply { rerun: false }
+        ));
+        assert!(t.reply_reaches_reported_end("p", 20));
+        let read = t.begin("p").expect("read");
+        t.note_announced_end("p", 35);
+        assert!(matches!(
+            t.finish(&read, true),
+            CatchupReply::Apply { rerun: true }
+        ));
+        // The older reply never settles the pane: it stays dirty and owes bytes until a read
+        // reaches the announced end.
+        assert!(!t.reply_reaches_reported_end("p", 20));
+        assert!(t.catching_up("p"));
+        let read = t.begin("p").expect("read on show");
+        assert!(matches!(
+            t.finish(&read, true),
+            CatchupReply::Apply { rerun: false }
+        ));
+        assert!(t.reply_reaches_reported_end("p", 35));
+        assert!(!t.catching_up("p"));
+        assert!(
+            t.reply_reaches_reported_end("q", 0),
+            "no state, nothing owed"
+        );
+    }
+
+    #[test]
+    fn an_empty_reply_at_the_announced_end_settles_the_pane() {
+        let mut t = CatchupTracker::default();
+        // The announcement arrives while a read is in flight; the read's snapshot already covers
+        // it, yet the pane (hidden meanwhile) owes one more read.
+        let read = t.begin("p").expect("read");
+        t.note_announced_end("p", 20);
+        assert!(matches!(
+            t.finish(&read, true),
+            CatchupReply::Apply { rerun: true }
+        ));
+        // Shown again: the reply repeats offset 20 with no bytes and no new metadata. It paints
+        // nothing, but it reaches the announced end, so the pane settles and the next show
+        // issues no read.
+        let read = t.begin("p").expect("read on show");
+        assert!(matches!(
+            t.finish(&read, true),
+            CatchupReply::Apply { rerun: false }
+        ));
+        assert!(t.reply_reaches_reported_end("p", 20));
+        assert!(!t.catching_up("p"));
+        assert!(!t.in_flight("p"));
+    }
+
+    #[test]
+    fn an_announced_end_keeps_an_earlier_live_prefix_from_settling() {
+        let mut t = CatchupTracker::default();
+        // A hidden pane announced output through 30; a live prefix of the same batch ends at 20.
+        t.note_reported_end("p", 30);
+        assert!(!t.caught_up_live("p", 10, 20));
+        assert!(t.caught_up_live("p", 20, 30));
     }
 
     fn ok(t: &mut CatchupTracker, ticket: &CatchupTicket) -> CatchupReply {

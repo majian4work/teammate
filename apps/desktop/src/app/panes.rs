@@ -1234,7 +1234,7 @@ impl TmateApp {
                 }
 
                 let mut terminal_chunks: Vec<tmate_protocol::TerminalChunk> = Vec::new();
-                let mut dirty_panes: Vec<(String, bool)> = Vec::new();
+                let mut dirty_panes: Vec<(String, u64, bool)> = Vec::new();
                 let mut bootstrap_progress_updates: Vec<(String, Option<BootstrapProgressUi>)> =
                     Vec::new();
                 let mut files_changed_events: Vec<(String, String)> = Vec::new();
@@ -1332,11 +1332,12 @@ impl TmateApp {
                         DesktopSubSignal::Message(
                             tmate_client::SubscriptionMessage::PaneOutputAvailable {
                                 pane_id,
+                                next_offset,
                                 exited,
                                 ..
                             },
                         ) => {
-                            dirty_panes.push((pane_id, exited));
+                            dirty_panes.push((pane_id, next_offset, exited));
                         }
                         DesktopSubSignal::Message(
                             tmate_client::SubscriptionMessage::ProtocolMismatch { .. }
@@ -1381,7 +1382,10 @@ impl TmateApp {
                         }
                     }
                     let mut visible_catchup_ids: Vec<String> = Vec::new();
-                    for (pid, exited) in dirty_panes {
+                    for (pid, end, exited) in dirty_panes {
+                        // The announced end keeps an earlier live prefix of this batch from
+                        // clearing the pane's dirty mark before the screen reaches it.
+                        this.catchup.note_announced_end(&pid, end);
                         this.dirty_output_panes.insert(pid.clone());
                         if exited && let Some(buf) = this.terminal_buffers.get_mut(&pid) {
                             buf.exited = true;
@@ -1560,6 +1564,7 @@ impl TmateApp {
         let mut all_answerbacks: Vec<(String, Vec<u8>)> = Vec::new();
         let viewport_size = self.last_viewport_size;
         let mut gap_panes: Vec<String> = Vec::new();
+        let mut scrolled_back_panes: Vec<String> = Vec::new();
         let mut sync_panes: Vec<String> = Vec::new();
 
         for chunk in chunks {
@@ -1572,12 +1577,19 @@ impl TmateApp {
                     .get(&chunk.pane_id)
                     .map(|b| b.next_offset)
                     .unwrap_or(0);
+                let deferred = self.catchup.defer_live(&chunk.pane_id, cur_offset, chunk);
                 if matches!(
-                    self.catchup.defer_live(&chunk.pane_id, cur_offset, chunk),
+                    deferred,
                     DeferredLive::RestartFromZero | DeferredLive::ResumeFromZero
                 ) {
                     self.dirty_output_panes.insert(chunk.pane_id.clone());
                     gap_panes.push(chunk.pane_id.clone());
+                } else if let Some(buf) = self.terminal_buffers.get_mut(&chunk.pane_id)
+                    && buf.absorb_deferred_history_generation(chunk.history_generation)
+                    && buf.virtual_display_offset > 0
+                {
+                    // The old generation's pages are gone: re-read the view's rows.
+                    scrolled_back_panes.push(chunk.pane_id.clone());
                 }
                 continue;
             }
@@ -1602,6 +1614,8 @@ impl TmateApp {
                         // Never feed bytes that do not continue our stream into VT state; read
                         // authoritatively from `buf.next_offset` instead (missing bytes, or a
                         // fresh snapshot when the runner was replaced).
+                        self.catchup
+                            .note_reported_end(&chunk.pane_id, chunk.next_offset);
                         self.dirty_output_panes.insert(chunk.pane_id.clone());
                         gap_panes.push(chunk.pane_id.clone());
                         continue;
@@ -1624,10 +1638,27 @@ impl TmateApp {
                 buf.reset_for_runner_restart(cols as usize, rows as usize);
                 if is_live_push {
                     self.catchup.reset(&chunk.pane_id);
+                } else {
+                    self.catchup
+                        .stream_rebuilt(&chunk.pane_id, chunk.next_offset);
                 }
             }
 
-            self.dirty_output_panes.remove(&chunk.pane_id);
+            // A catch-up reply is authoritative, yet one whose snapshot predates a newer
+            // announcement keeps the pane dirty. A live frame settles a dirty pane (a failed
+            // read's retry, owed bytes, an owed re-search below) only once its bytes advance the
+            // screen through every end the runner reported; metadata, exit or a short prefix
+            // keeps it dirty.
+            let settled = if is_live_push {
+                self.catchup
+                    .caught_up_live(&chunk.pane_id, buf.next_offset, chunk.next_offset)
+            } else {
+                self.catchup
+                    .reply_reaches_reported_end(&chunk.pane_id, chunk.next_offset)
+            };
+            if settled {
+                self.dirty_output_panes.remove(&chunk.pane_id);
+            }
             if chunk.next_offset > buf.next_offset {
                 let is_initial_replay = buf.next_offset == 0;
                 let slice: &[u8] = if is_live_push && start_offset < buf.next_offset {
@@ -1637,7 +1668,7 @@ impl TmateApp {
                     &chunk.data
                 };
                 if !slice.is_empty() {
-                    let generated = buf.grid.feed(slice);
+                    let generated = buf.feed_output(slice);
                     buf.scrollbar.sync_alt_screen(buf.grid.is_alt_screen());
                     if !is_initial_replay {
                         for bytes in generated {
@@ -1646,19 +1677,25 @@ impl TmateApp {
                     }
                 }
                 buf.next_offset = chunk.next_offset;
+                if buf.virtual_display_offset > 0 {
+                    scrolled_back_panes.push(chunk.pane_id.clone());
+                }
                 if buf.grid.is_sync_updating() {
                     sync_panes.push(chunk.pane_id.clone());
                 }
             }
-            if chunk.total_history_lines.is_some()
+            if (chunk.total_history_lines.is_some()
                 || chunk.history_oldest_seq.is_some()
-                || chunk.history_generation.is_some()
-            {
-                buf.apply_history_metadata(
+                || chunk.history_generation.is_some())
+                && buf.apply_history_metadata(
                     chunk.total_history_lines,
                     chunk.history_oldest_seq,
                     chunk.history_generation,
-                );
+                )
+                && buf.virtual_display_offset > 0
+            {
+                // A reflow or clear at the same byte offset still replaces the paged rows.
+                scrolled_back_panes.push(chunk.pane_id.clone());
             }
             buf.exited = chunk.exited;
             if chunk.exited {
@@ -1672,10 +1709,54 @@ impl TmateApp {
         for pid in gap_panes {
             self.request_pane_catchup(pid, cx);
         }
+        // Output may push visible local rows past the local/page seam; re-read any that the
+        // seam retention did not keep instead of leaving placeholders until the next scroll.
+        scrolled_back_panes.sort();
+        scrolled_back_panes.dedup();
+        for pid in scrolled_back_panes {
+            self.maybe_prefetch_terminal_history(&pid, cx);
+        }
         for pid in sync_panes {
             self.schedule_sync_update_flush(pid, cx);
         }
+        self.merge_caught_up_search_hits(cx);
         all_answerbacks
+    }
+
+    /// Fold held-back runner search hits into the current search once output covers them. The
+    /// hold is bound to one search: a closed search, another pane, another query, or another
+    /// generation drops it.
+    fn merge_caught_up_search_hits(&mut self, cx: &mut Context<Self>) {
+        let Some(ahead) = self.term_search_ahead.as_ref() else {
+            return;
+        };
+        let current = self.terminal_search_pane() == Some(ahead.pane_id.as_str())
+            && self.term_search_input.read(cx).value().as_str() == ahead.query;
+        let Some(buf) = self
+            .terminal_buffers
+            .get(&ahead.pane_id)
+            .filter(|_| current)
+        else {
+            self.term_search_ahead = None;
+            self.term_search_refresh_owed = false;
+            return;
+        };
+        let regenerated = ahead.generation != buf.history_generation;
+        let catching_up = self.catchup.catching_up(&ahead.pane_id);
+        let Some(ahead) = self.term_search_ahead.as_mut() else {
+            return;
+        };
+        if ahead.merge_caught_up(
+            buf,
+            &mut self.term_search_matches,
+            &mut self.term_search_active_idx,
+        ) {
+            cx.notify();
+        }
+        // Old-generation matches were dropped: search the new history for the same query.
+        if crate::search_refresh_due(&mut self.term_search_refresh_owed, regenerated, catching_up) {
+            self.refresh_terminal_search(cx);
+        }
     }
 
     /// One-shot safety timer for DEC Mode 2026 synchronized output (flushes stale `sync_buf`
@@ -1691,7 +1772,7 @@ impl TmateApp {
             let _ = weak.update(cx, |this, cx| {
                 this.sync_flush_timers.remove(&pane_id);
                 if let Some(buf) = this.terminal_buffers.get_mut(&pane_id) {
-                    if buf.grid.flush_stale_sync_update() {
+                    if buf.flush_stale_sync_update() {
                         cx.notify();
                     } else if buf.grid.is_sync_updating() {
                         this.schedule_sync_update_flush(pane_id, cx);
@@ -1816,13 +1897,30 @@ impl TmateApp {
                             if let Some(buf) = this.terminal_buffers.get_mut(&pane_id) {
                                 buf.reset_for_runner_restart(cols as usize, rows as usize);
                             }
+                            if let Ok(chunk) = &chunk_res {
+                                this.catchup.stream_rebuilt(&pane_id, chunk.next_offset);
+                            }
                             this.dirty_output_panes.remove(&pane_id);
                             cx.notify();
+                        }
+                        // Settling does not depend on painting: a reply with nothing new that
+                        // reaches every reported end clears the pane, or each show reads again.
+                        if !rerun
+                            && let Ok(chunk) = &chunk_res
+                            && this
+                                .catchup
+                                .reply_reaches_reported_end(&pane_id, chunk.next_offset)
+                        {
+                            this.dirty_output_panes.remove(&pane_id);
                         }
                         if let Ok(chunk) = chunk_res
                             && (!chunk.data.is_empty()
                                 || chunk.exited
-                                || chunk.next_offset != offset)
+                                || chunk.next_offset != offset
+                                || this
+                                    .terminal_buffers
+                                    .get(&pane_id)
+                                    .is_none_or(|b| b.history_metadata_differs(&chunk)))
                         {
                             let answerbacks = this.apply_terminal_chunks(&[chunk], false, cx);
                             for (sid, bytes) in answerbacks {
@@ -1849,6 +1947,9 @@ impl TmateApp {
                         this.dirty_output_panes.insert(pane_id);
                     }
                 }
+                // A re-search owed to a history clear runs once the catch-up settles, even when
+                // its last reply carried nothing new.
+                this.merge_caught_up_search_hits(cx);
             });
         })
         .detach();
@@ -2055,8 +2156,8 @@ impl TmateApp {
                 if let Some(buf) = this.terminal_buffers.get_mut(&pane_id) {
                     buf.history_fetch_in_flight = false;
                     match result {
-                        Ok((lines, total, oldest_seq, generation, _has_more)) => {
-                            buf.insert_history_page(&lines, total, oldest_seq, generation);
+                        Ok((lines, _total, _oldest_seq, generation, _has_more)) => {
+                            buf.insert_history_page(&lines, generation);
                             // If a newer scroll arrived while in-flight, coalesce and dispatch it now.
                             if let Some(pending_before) = buf.history_pending_before_seq.take() {
                                 buf.history_fetch_in_flight = true;
@@ -2699,6 +2800,8 @@ impl TmateApp {
         self.term_search_gen = self.term_search_gen.wrapping_add(1);
         self.term_search_pane_id = None;
         self.term_search_matches.clear();
+        self.term_search_ahead = None;
+        self.term_search_refresh_owed = false;
         self.term_search_active_idx = 0;
     }
 
@@ -2707,6 +2810,8 @@ impl TmateApp {
         // Every request starts a new search generation, so only the newest reply may land.
         self.term_search_gen = self.term_search_gen.wrapping_add(1);
         let search_gen = self.term_search_gen;
+        self.term_search_ahead = None;
+        self.term_search_refresh_owed = false;
         let Some(sid) = self.terminal_search_pane().map(str::to_string) else {
             self.term_search_matches.clear();
             self.term_search_active_idx = 0;
@@ -2720,6 +2825,13 @@ impl TmateApp {
             return;
         };
         self.term_search_matches = buf.grid.search_text(&query);
+        self.term_search_ahead = (!query.is_empty()).then(|| crate::AheadSearchHits {
+            pane_id: sid.clone(),
+            query: query.clone(),
+            generation: buf.history_generation,
+            base_end_seq: buf.stream_history_end_seq(),
+            hits: Vec::new(),
+        });
         if self.term_search_matches.is_empty() {
             self.term_search_active_idx = 0;
         } else {
@@ -2758,24 +2870,39 @@ impl TmateApp {
                         return;
                     }
                     match res {
-                        Ok((matches, total, oldest_seq, generation, _truncated)) => {
+                        Ok((matches, _total, _oldest_seq, generation, _truncated)) => {
                             let Some(buf) = this.terminal_buffers.get_mut(&sid) else {
                                 return;
                             };
-                            buf.apply_history_metadata(
-                                Some(total),
-                                Some(oldest_seq),
-                                Some(generation),
-                            );
-                            let end_seq = oldest_seq.saturating_add(total);
-                            let mut combined: Vec<SearchMatch> = matches
-                                .into_iter()
-                                .map(|m| SearchMatch {
-                                    line: (m.seq as i64 - end_seq as i64) as i32,
-                                    start_col: m.col_start as usize,
-                                    end_col: m.col_end as usize,
-                                })
-                                .collect();
+                            // A search reply is a snapshot of another instant: never let it
+                            // rewrite the output-stream base; map its seqs onto that base.
+                            if generation != buf.history_generation {
+                                return;
+                            }
+                            // Hits ahead of the received output are held until it catches up.
+                            let end_seq = buf.stream_history_end_seq();
+                            let mut ahead = Vec::new();
+                            let mut combined: Vec<SearchMatch> = Vec::new();
+                            for m in matches {
+                                let (start_col, end_col) =
+                                    (m.col_start as usize, m.col_end as usize);
+                                if let Some(line) = buf.runner_search_hit_line(m.seq) {
+                                    combined.push(SearchMatch {
+                                        line,
+                                        start_col,
+                                        end_col,
+                                    });
+                                } else if m.seq >= end_seq {
+                                    ahead.push((m.seq, start_col, end_col));
+                                }
+                            }
+                            this.term_search_ahead = Some(crate::AheadSearchHits {
+                                pane_id: sid.clone(),
+                                query: query.clone(),
+                                generation,
+                                base_end_seq: end_seq,
+                                hits: ahead,
+                            });
                             // Append live viewport (`line >= 0`) matches from local grid.
                             for local_m in buf.grid.search_text(&query) {
                                 if local_m.line >= 0 {
@@ -3312,6 +3439,18 @@ impl TmateApp {
             }
         });
         if let Some(bytes) = mouse_send {
+            self.send_terminal_bytes(pane_id, bytes, cx);
+            return;
+        }
+        // DECSET 1007: full-screen apps without mouse reporting (e.g. `less`) scroll by lines.
+        let alt_scroll = (!ev.modifiers.shift)
+            .then(|| {
+                self.terminal_buffers
+                    .get(pane_id)
+                    .and_then(|buf| buf.grid.alternate_scroll_bytes(lines))
+            })
+            .flatten();
+        if let Some(bytes) = alt_scroll {
             self.send_terminal_bytes(pane_id, bytes, cx);
             return;
         }

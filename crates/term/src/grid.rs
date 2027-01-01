@@ -307,6 +307,7 @@ pub struct TermGrid {
     /// from the remote PTY (only used on the primary screen, never in alternate-screen TUIs).
     predicted_echo: Vec<(usize, usize, char)>,
     predicted_started_at: Option<std::time::Instant>,
+    scrollback_limit: usize,
 }
 
 const DEC_SYNC_BEGIN: &[u8] = b"\x1b[?2026h";
@@ -358,7 +359,13 @@ impl TermGrid {
             sync_buf: Vec::new(),
             predicted_echo: Vec::new(),
             predicted_started_at: None,
+            scrollback_limit: scrolling_history,
         }
+    }
+
+    /// Maximum scrollback lines this grid retains; `display_offset()` can never exceed it.
+    pub fn scrollback_limit(&self) -> usize {
+        self.scrollback_limit
     }
 
     pub fn cols(&self) -> usize {
@@ -381,6 +388,33 @@ impl TermGrid {
     /// set (full-screen apps like `vim`/`htop` rely on it).
     pub fn app_cursor_keys(&self) -> bool {
         self.term.mode().contains(TermMode::APP_CURSOR)
+    }
+
+    /// Alternate Scroll mode (`DECSET 1007`, on by default): on the alternate screen, wheel
+    /// scrolling is sent to the program as cursor up/down keys instead of moving scrollback.
+    pub fn alternate_scroll(&self) -> bool {
+        self.term.mode().contains(TermMode::ALTERNATE_SCROLL)
+    }
+
+    /// Cursor key bytes a wheel scroll of `lines` (positive = up) should send under Alternate
+    /// Scroll mode, honouring `DECCKM`. `None` when the wheel should scroll locally instead.
+    /// Always `None` while mouse tracking is on: the wheel then belongs to mouse reporting even
+    /// when a report can't be encoded (legacy X10 coordinates stop at column/row 223).
+    pub fn alternate_scroll_bytes(&self, lines: i32) -> Option<Vec<u8>> {
+        if lines == 0
+            || !self.is_alt_screen()
+            || !self.alternate_scroll()
+            || self.mouse_mode().is_active()
+        {
+            return None;
+        }
+        let key: &[u8] = match (lines > 0, self.app_cursor_keys()) {
+            (true, true) => b"\x1bOA",
+            (true, false) => b"\x1b[A",
+            (false, true) => b"\x1bOB",
+            (false, false) => b"\x1b[B",
+        };
+        Some(key.repeat(lines.unsigned_abs() as usize))
     }
 
     pub fn bracketed_paste(&self) -> bool {
@@ -2263,5 +2297,70 @@ mod tests {
         grid.predict_local_input(b"abc");
         let (rows, _) = grid.snapshot_rows();
         assert!(!rows.iter().flat_map(|r| r.runs.iter()).any(|r| r.dim));
+    }
+
+    #[test]
+    fn alternate_scroll_sends_cursor_keys_only_on_alt_screen() {
+        let mut g = TermGrid::new(80, 24);
+        assert!(g.alternate_scroll(), "DECSET 1007 is on by default");
+        assert_eq!(
+            g.alternate_scroll_bytes(3),
+            None,
+            "primary screen scrolls locally"
+        );
+
+        g.feed(b"\x1b[?1049h");
+        assert_eq!(g.alternate_scroll_bytes(0), None);
+        assert_eq!(
+            g.alternate_scroll_bytes(2).as_deref(),
+            Some(&b"\x1b[A\x1b[A"[..])
+        );
+        assert_eq!(
+            g.alternate_scroll_bytes(-1).as_deref(),
+            Some(&b"\x1b[B"[..])
+        );
+
+        g.feed(b"\x1b[?1h");
+        assert_eq!(g.alternate_scroll_bytes(1).as_deref(), Some(&b"\x1bOA"[..]));
+        assert_eq!(
+            g.alternate_scroll_bytes(-2).as_deref(),
+            Some(&b"\x1bOB\x1bOB"[..])
+        );
+
+        g.feed(b"\x1b[?1007l");
+        assert!(!g.alternate_scroll());
+        assert_eq!(g.alternate_scroll_bytes(1), None);
+        g.feed(b"\x1b[?1007h");
+        assert!(g.alternate_scroll_bytes(1).is_some());
+
+        g.feed(b"\x1b[?1049l");
+        assert_eq!(g.alternate_scroll_bytes(1), None);
+    }
+
+    #[test]
+    fn alternate_scroll_never_sends_cursor_keys_under_unencodable_legacy_mouse_tracking() {
+        let mut g = TermGrid::new(240, 24);
+        g.feed(b"\x1b[?1049h\x1b[?1000h");
+        assert!(g.mouse_mode().is_active() && !g.mouse_mode().sgr);
+        assert_eq!(
+            encode_mouse_event(
+                MouseButtonCode::WheelUp,
+                230,
+                5,
+                true,
+                false,
+                false,
+                false,
+                false,
+                false
+            ),
+            None,
+            "legacy X10 cannot encode columns past 223"
+        );
+        assert_eq!(g.alternate_scroll_bytes(3), None);
+        assert_eq!(g.alternate_scroll_bytes(-3), None);
+
+        g.feed(b"\x1b[?1000l");
+        assert!(g.alternate_scroll_bytes(3).is_some());
     }
 }

@@ -710,9 +710,107 @@ pub(crate) fn shorten_path_display(path: &str) -> String {
 
 pub(crate) const MAX_CACHED_HISTORY_PAGES: usize = 3;
 pub(crate) const HISTORY_PAGE_SIZE: u32 = 500;
+/// Hard cap on cached history `RenderRow`s across all pages.
+pub(crate) const MAX_CACHED_HISTORY_ROWS: usize =
+    MAX_CACHED_HISTORY_PAGES * HISTORY_PAGE_SIZE as usize;
 pub(crate) const PREFETCH_THRESHOLD_LOCAL_LINES: usize = 250;
 pub(crate) const PREFETCH_THRESHOLD_REMOTE_LINES: usize = 500;
 pub(crate) const SCROLLBAR_DRAG_FETCH_DEBOUNCE_MS: u64 = 80;
+
+/// Output-stream anchor of the open search (pane + query + generation): re-bases the current
+/// matches on every output batch, and holds same-generation runner hits that raced ahead of the
+/// output stream (`seq >= end`) until the stream catches up with them.
+#[derive(Debug, Clone)]
+pub(crate) struct AheadSearchHits {
+    pub(crate) pane_id: String,
+    pub(crate) query: String,
+    pub(crate) generation: u64,
+    /// Stream end `seq` the current search matches' `line`s are relative to.
+    pub(crate) base_end_seq: u64,
+    /// `(seq, start_col, end_col)`.
+    pub(crate) hits: Vec<(u64, usize, usize)>,
+}
+
+/// Whether the open search must run again now. A new generation (which already dropped the old
+/// matches) owes a re-search; while a catch-up read is in flight it waits for that read, so the
+/// search never runs over bytes from before the history clear.
+pub(crate) fn search_refresh_due(owed: &mut bool, regenerated: bool, catching_up: bool) -> bool {
+    *owed |= regenerated;
+    if !*owed || catching_up {
+        return false;
+    }
+    *owed = false;
+    true
+}
+
+impl AheadSearchHits {
+    /// Re-base `matches` on the new stream end, then merge the held hits the stream now covers,
+    /// keeping the active match. Hits the runner evicted meanwhile are dropped; hits still ahead
+    /// stay pending. A new history generation (ED3 clear, scrollback trim) invalidates every
+    /// coordinate: held hits and current matches are dropped and the anchor moves to the new
+    /// generation, so the caller must search again. Returns whether `matches` changed.
+    pub(crate) fn merge_caught_up(
+        &mut self,
+        buf: &PaneTerminalBuffer,
+        matches: &mut Vec<SearchMatch>,
+        active_idx: &mut usize,
+    ) -> bool {
+        if self.generation != buf.history_generation {
+            self.hits.clear();
+            self.generation = buf.history_generation;
+            self.base_end_seq = buf.stream_history_end_seq();
+            let changed = !matches.is_empty();
+            matches.clear();
+            *active_idx = 0;
+            return changed;
+        }
+        let end = buf.stream_history_end_seq();
+        let delta = i32::try_from(end.saturating_sub(self.base_end_seq)).unwrap_or(i32::MAX);
+        let any_ready = self.hits.iter().any(|&(seq, _, _)| seq < end);
+        // Lowest line still in the runner's window once re-based on `end`.
+        let floor =
+            i32::try_from(buf.runner_history_oldest_seq as i64 - end as i64).unwrap_or(i32::MIN);
+        let any_evicted = matches
+            .iter()
+            .any(|m| (m.line as i64 - delta as i64) < floor as i64);
+        if delta == 0 && !any_ready && !any_evicted {
+            return false;
+        }
+        self.base_end_seq = self.base_end_seq.max(end);
+        let active = matches.get(*active_idx).map(|a| SearchMatch {
+            line: a.line.saturating_sub(delta),
+            ..*a
+        });
+        for m in matches.iter_mut() {
+            m.line = m.line.saturating_sub(delta);
+        }
+        // Matches the runner evicted meanwhile would clamp Next/Prev onto the wrong row.
+        matches.retain(|m| m.line >= floor);
+        let (ready, ahead): (Vec<_>, Vec<_>) =
+            self.hits.drain(..).partition(|&(seq, _, _)| seq < end);
+        self.hits = ahead;
+        matches.extend(ready.into_iter().filter_map(|(seq, start_col, end_col)| {
+            Some(SearchMatch {
+                line: buf.runner_search_hit_line(seq)?,
+                start_col,
+                end_col,
+            })
+        }));
+        matches.sort_by_key(|m| (m.line, m.start_col, m.end_col));
+        matches.dedup();
+        // Keep the active match; if it was evicted, move to the nearest surviving one.
+        *active_idx = active
+            .and_then(|a| {
+                matches.iter().position(|m| *m == a).or_else(|| {
+                    matches
+                        .iter()
+                        .position(|m| (m.line, m.start_col) >= (a.line, a.start_col))
+                })
+            })
+            .unwrap_or_else(|| matches.len().saturating_sub(1));
+        true
+    }
+}
 
 #[derive(Debug, Clone)]
 pub(crate) struct CachedHistoryPage {
@@ -741,7 +839,11 @@ pub struct PaneTerminalBuffer {
     pub selection_anchor: Option<GridPoint>,
     pub hovered_link: Option<HoveredLink>,
     pub scrollbar: tmate_term::ScrollbarState,
-    /// Runner-authoritative total scrollback lines (reported on change via `TerminalChunk` / `HistoryPage`).
+    /// Output-stream history metadata: written only by `apply_history_metadata` (the
+    /// `TerminalChunk` delta stream) and the base for anchoring, first-row and local/page seam
+    /// math. History-page and search replies are snapshots of other instants and must never
+    /// write these.
+    /// Runner-authoritative total scrollback lines.
     pub runner_total_history_lines: u64,
     /// Runner-authoritative absolute `seq` of the oldest retained scrollback line (`evicted_lines`).
     pub runner_history_oldest_seq: u64,
@@ -757,6 +859,9 @@ pub struct PaneTerminalBuffer {
     pub history_fetch_in_flight: bool,
     pub history_pending_before_seq: Option<u64>,
     pub history_drag_debounce_gen: u64,
+    /// Lines the most recent `feed_output` shifted `virtual_display_offset` by to keep a
+    /// scrolled-back view anchored; lets `apply_history_metadata` add only the remainder.
+    pub(crate) last_feed_anchor_shift: usize,
 }
 
 impl PaneTerminalBuffer {
@@ -786,6 +891,7 @@ impl PaneTerminalBuffer {
             history_fetch_in_flight: false,
             history_pending_before_seq: None,
             history_drag_debounce_gen: 0,
+            last_feed_anchor_shift: 0,
         }
     }
 
@@ -815,6 +921,7 @@ impl PaneTerminalBuffer {
             history_fetch_in_flight: false,
             history_pending_before_seq: None,
             history_drag_debounce_gen: 0,
+            last_feed_anchor_shift: 0,
         }
     }
 
@@ -882,70 +989,231 @@ impl PaneTerminalBuffer {
         self.runner_history_oldest_seq = 0;
         self.history_generation = 0;
         self.virtual_display_offset = 0;
+        self.last_feed_anchor_shift = 0;
         self.history_pages.clear();
         self.history_pending_before_seq = None;
     }
 
+    /// Feed PTY output while keeping a scrolled-back view anchored on the same content.
+    ///
+    /// `alacritty_terminal` already bumps the grid's own `display_offset` by every line pushed
+    /// into scrollback while the view is scrolled; mirror that into `virtual_display_offset`
+    /// so the next wheel step / render does not snap the view back toward the live bottom.
+    pub(crate) fn feed_output(&mut self, bytes: &[u8]) -> Vec<Vec<u8>> {
+        self.anchor_view_across(|grid| grid.feed(bytes))
+    }
+
+    /// Flush a stale DEC 2026 synchronized update with the same view anchoring as `feed_output`.
+    pub(crate) fn flush_stale_sync_update(&mut self) -> bool {
+        self.anchor_view_across(TermGrid::flush_stale_sync_update)
+    }
+
+    fn anchor_view_across<R>(&mut self, apply: impl FnOnce(&mut TermGrid) -> R) -> R {
+        self.retain_visible_seam_rows();
+        self.last_feed_anchor_shift = 0;
+        let v0 = self.virtual_display_offset;
+        let was_alt = self.grid.is_alt_screen();
+        let g0 = self.grid.display_offset();
+        let out = apply(&mut self.grid);
+        if v0 > 0 && !was_alt && !self.grid.is_alt_screen() {
+            let g1 = self.grid.display_offset();
+            if g1 > g0 {
+                let shift = g1 - g0;
+                self.virtual_display_offset = v0.saturating_add(shift);
+                self.last_feed_anchor_shift = shift;
+            }
+        }
+        out
+    }
+
+    /// New output evicts the oldest local scrollback rows, turning them into paged rows. If the
+    /// view shows rows within one screen of the local/page seam, copy them into the cache first
+    /// (pages of at most `HISTORY_PAGE_SIZE` rows), so already-received rows never fall back to
+    /// placeholders. Rows pushed out by a larger burst are re-read by the post-output prefetch.
+    fn retain_visible_seam_rows(&mut self) {
+        if !self.history_paging_supported
+            || self.grid.is_alt_screen()
+            || self.virtual_display_offset == 0
+        {
+            return;
+        }
+        let local_hist = self.grid.history_size();
+        if local_hist == 0 || local_hist < self.grid.scrollback_limit() {
+            return;
+        }
+        let end_seq = self.stream_history_end_seq();
+        let local_start = end_seq.saturating_sub(local_hist as u64);
+        let visible_rows = self.grid.rows() as u64;
+        let top_seq = end_seq.saturating_sub(self.effective_display_offset() as u64);
+        let first = top_seq.max(local_start);
+        let last = top_seq
+            .saturating_add(visible_rows)
+            .min(local_start.saturating_add(visible_rows))
+            .min(end_seq);
+        if first >= last {
+            return;
+        }
+        self.history_lru_tick = self.history_lru_tick.saturating_add(1);
+        let tick = self.history_lru_tick;
+        let cap = HISTORY_PAGE_SIZE as usize;
+        let grid = &self.grid;
+        let row = |seq: u64| grid.snapshot_grid_line((seq as i64 - end_seq as i64) as i32);
+        // Fill pages up to the fixed page capacity: continued scrolling along the seam starts a
+        // new page instead of growing one page without bound.
+        let mut from = first;
+        while from < last {
+            if let Some(page) = self
+                .history_pages
+                .iter_mut()
+                .find(|p| p.start_seq <= from && from < p.end_seq)
+            {
+                page.last_used_tick = tick;
+                from = page.end_seq;
+                continue;
+            }
+            if let Some(page) = self
+                .history_pages
+                .iter_mut()
+                .find(|p| p.end_seq == from && p.rows.len() < cap)
+            {
+                let n = (last - from).min((cap - page.rows.len()) as u64);
+                page.rows.extend((from..from + n).map(row));
+                page.end_seq = from + n;
+                page.last_used_tick = tick;
+                from += n;
+            } else {
+                let n = (last - from).min(cap as u64);
+                self.history_pages.push(CachedHistoryPage {
+                    start_seq: from,
+                    end_seq: from + n,
+                    rows: (from..from + n).map(row).collect(),
+                    last_used_tick: tick,
+                });
+                from += n;
+            }
+        }
+        self.evict_lru_history_pages();
+    }
+
+    /// Viewport line of a runner search hit, or `None` when the hit lies outside the output
+    /// stream's history `[oldest, end)`: a reply that raced ahead of its output bytes must not
+    /// paint a not-yet-received row as a live line.
+    pub(crate) fn runner_search_hit_line(&self, seq: u64) -> Option<i32> {
+        let end_seq = self.stream_history_end_seq();
+        (seq >= self.runner_history_oldest_seq && seq < end_seq)
+            .then(|| (seq as i64 - end_seq as i64) as i32)
+    }
+
+    /// Returns whether the runner's history (generation, size or oldest row) changed, so a view
+    /// scrolled into the paged region must re-read its rows even when no output bytes arrived.
     pub(crate) fn apply_history_metadata(
         &mut self,
         total: Option<u64>,
         oldest_seq: Option<u64>,
         generation: Option<u64>,
-    ) {
+    ) -> bool {
+        let before = self.history_metadata_key();
+        let local_shift = std::mem::take(&mut self.last_feed_anchor_shift);
+        let prev_end_seq =
+            (self.runner_total_history_lines > 0).then(|| self.stream_history_end_seq());
+        let same_generation = generation.is_none_or(|g| g == self.history_generation);
         if let Some(gen_id) = generation {
             if gen_id < self.history_generation {
-                return;
+                return false;
             }
-            if gen_id > self.history_generation {
-                self.history_generation = gen_id;
-                self.runner_history_oldest_seq = 0;
-                self.history_pages.clear();
-                self.history_pending_before_seq = None;
-            }
+            self.advance_history_generation(gen_id);
         }
         if let Some(tot) = total {
             self.runner_total_history_lines = tot;
         }
         if let Some(oldest) = oldest_seq {
             self.runner_history_oldest_seq = self.runner_history_oldest_seq.max(oldest);
-            self.history_pages
-                .retain(|p| p.end_seq > self.runner_history_oldest_seq);
+            self.prune_history_pages_below_oldest();
+        }
+        // Once the local grid's offset is pinned at its scrollback limit it can no longer count
+        // pushed lines, so anchor a scrolled-back view on the runner's absolute end instead.
+        let end_seq = self.stream_history_end_seq();
+        if let Some(prev_end_seq) = prev_end_seq.filter(|_| same_generation)
+            && self.virtual_display_offset > 0
+            && !self.grid.is_alt_screen()
+            && self.grid.display_offset() >= self.grid.scrollback_limit()
+        {
+            let pushed = end_seq.saturating_sub(prev_end_seq) as usize;
+            if pushed > local_shift {
+                self.virtual_display_offset = self
+                    .virtual_display_offset
+                    .saturating_add(pushed - local_shift);
+            }
         }
         let clamped = self.effective_display_offset();
         self.virtual_display_offset = clamped;
         let local_hist = self.grid.history_size();
         self.grid.set_display_offset(clamped.min(local_hist));
+        self.history_metadata_key() != before
     }
 
+    /// Whether a frame reports history metadata other than what the buffer holds, so a reply
+    /// with no new bytes (same offset) must still be applied: a resize reflow or ED3 clear
+    /// changes the paged rows without moving the byte stream.
+    pub(crate) fn history_metadata_differs(&self, chunk: &tmate_protocol::TerminalChunk) -> bool {
+        chunk
+            .history_generation
+            .is_some_and(|g| g > self.history_generation)
+            || chunk
+                .total_history_lines
+                .is_some_and(|t| t != self.runner_total_history_lines)
+            || chunk
+                .history_oldest_seq
+                .is_some_and(|o| o > self.runner_history_oldest_seq)
+    }
+
+    fn history_metadata_key(&self) -> (u64, u64, u64) {
+        (
+            self.history_generation,
+            self.runner_total_history_lines,
+            self.runner_history_oldest_seq,
+        )
+    }
+
+    /// Move to a newer history generation (ED3 clear, reflow): every cached page and row seq of
+    /// the old one is void. Returns whether the generation advanced.
+    fn advance_history_generation(&mut self, gen_id: u64) -> bool {
+        if gen_id <= self.history_generation {
+            return false;
+        }
+        self.history_generation = gen_id;
+        self.runner_history_oldest_seq = 0;
+        self.history_pages.clear();
+        self.history_pending_before_seq = None;
+        true
+    }
+
+    /// A live frame deferred behind an in-flight catch-up read still reports the runner's history
+    /// generation, which the catch-up reply (bytes only) may not repeat. Take the generation
+    /// alone: the frame's sizes belong to bytes not yet received, and the stream offset is left
+    /// to the catch-up read. Returns whether the generation advanced.
+    pub(crate) fn absorb_deferred_history_generation(&mut self, generation: Option<u64>) -> bool {
+        generation.is_some_and(|g| self.advance_history_generation(g))
+    }
+
+    /// Cache a history page. Page replies never touch the output-stream metadata: a page from
+    /// another generation (stale, or ahead of the stream) is dropped and re-requested by prefetch
+    /// once the stream reports that generation.
     pub(crate) fn insert_history_page(
         &mut self,
         lines: &[tmate_protocol::TerminalHistoryLine],
-        total: u64,
-        oldest_seq: u64,
         generation: u64,
     ) {
-        if generation < self.history_generation {
-            // Discard stale in-flight replies from an older generation so they cannot roll back
-            // the cache or overwrite newer history metadata.
+        if generation != self.history_generation {
             return;
         }
-        if generation > self.history_generation {
-            self.history_generation = generation;
-            self.runner_history_oldest_seq = 0;
-            self.history_pages.clear();
-        }
-        self.runner_total_history_lines = total;
-        self.runner_history_oldest_seq = self.runner_history_oldest_seq.max(oldest_seq);
-        self.history_pages
-            .retain(|p| p.end_seq > self.runner_history_oldest_seq);
+        // Rows the runner already evicted are never cached.
+        let lines = &lines[lines.partition_point(|l| l.seq < self.runner_history_oldest_seq)..];
         if lines.is_empty() {
             return;
         }
         let start_seq = lines[0].seq;
         let end_seq = lines[lines.len() - 1].seq.saturating_add(1);
-        if end_seq <= self.runner_history_oldest_seq {
-            return;
-        }
         let ansi_refs: Vec<&str> = lines.iter().map(|l| l.ansi.as_str()).collect();
         let rows = tmate_term::parse_ansi_lines_to_render_rows(&ansi_refs, self.grid.cols());
         self.history_pages
@@ -957,18 +1225,145 @@ impl PaneTerminalBuffer {
             rows,
             last_used_tick: self.history_lru_tick,
         });
-        while self.history_pages.len() > MAX_CACHED_HISTORY_PAGES {
-            if let Some((oldest_idx, _)) = self
+        self.evict_lru_history_pages();
+    }
+
+    /// Drop cached rows the runner has evicted: whole pages below `oldest`, and the evicted
+    /// prefix of a page that straddles it.
+    fn prune_history_pages_below_oldest(&mut self) {
+        let oldest = self.runner_history_oldest_seq;
+        self.history_pages.retain(|p| p.end_seq > oldest);
+        for page in &mut self.history_pages {
+            if page.start_seq < oldest {
+                let cut = ((oldest - page.start_seq) as usize).min(page.rows.len());
+                page.rows.drain(..cut);
+                page.start_seq = oldest;
+            }
+        }
+    }
+
+    fn cached_history_rows(&self) -> usize {
+        self.history_pages.iter().map(|p| p.rows.len()).sum()
+    }
+
+    /// Absolute `seq` range `[top, bottom)` of history rows the view currently shows.
+    fn visible_history_seq_range(&self) -> std::ops::Range<u64> {
+        let end_seq = self.stream_history_end_seq();
+        if self.grid.is_alt_screen() || self.virtual_display_offset == 0 {
+            return end_seq..end_seq;
+        }
+        let top = end_seq.saturating_sub(self.effective_display_offset() as u64);
+        top..top.saturating_add(self.grid.rows() as u64).min(end_seq)
+    }
+
+    /// Over the page / row cap, evict the page farthest from the view (least recently used on a
+    /// tie). A page overlapping the view is never evicted while another page can go: rendering
+    /// does not touch `last_used_tick`, so pure LRU could drop the seam page on screen.
+    fn evict_lru_history_pages(&mut self) {
+        let view = self.visible_history_seq_range();
+        let distance = |p: &CachedHistoryPage| -> Option<u64> {
+            if p.end_seq <= view.start {
+                Some(view.start - p.end_seq + 1)
+            } else if p.start_seq >= view.end {
+                Some(p.start_seq - view.end + 1)
+            } else {
+                None
+            }
+        };
+        while self.history_pages.len() > MAX_CACHED_HISTORY_PAGES
+            || (self.history_pages.len() > 1
+                && self.cached_history_rows() > MAX_CACHED_HISTORY_ROWS)
+        {
+            let victim = self
+                .history_pages
+                .iter()
+                .enumerate()
+                .filter_map(|(i, p)| distance(p).map(|d| (i, d, p.last_used_tick)))
+                .max_by_key(|&(_, d, tick)| (d, std::cmp::Reverse(tick)))
+                .map(|(i, _, _)| i);
+            if let Some(idx) = victim {
+                self.history_pages.remove(idx);
+                continue;
+            }
+            // Only pages overlapping the view are left: shrink without losing a visible row.
+            if self.compact_view_pages(&view) {
+                continue;
+            }
+            let Some(idx) = self
                 .history_pages
                 .iter()
                 .enumerate()
                 .min_by_key(|(_, p)| p.last_used_tick)
-            {
-                self.history_pages.remove(oldest_idx);
-            } else {
+                .map(|(i, _)| i)
+            else {
                 break;
-            }
+            };
+            self.history_pages.remove(idx);
         }
+    }
+
+    /// One lossless step toward the cache cap when every page overlaps the view: drop a page
+    /// whose visible rows other pages also cover, else merge two overlapping or adjacent pages,
+    /// else trim off-screen rows from a page. Returns `false` when no such step exists.
+    fn compact_view_pages(&mut self, view: &std::ops::Range<u64>) -> bool {
+        let pages = &self.history_pages;
+        let covered_elsewhere = |i: usize| {
+            let p = &pages[i];
+            (p.start_seq.max(view.start)..p.end_seq.min(view.end)).all(|seq| {
+                pages
+                    .iter()
+                    .enumerate()
+                    .any(|(j, q)| j != i && q.start_seq <= seq && seq < q.end_seq)
+            })
+        };
+        if let Some(idx) = (0..pages.len())
+            .filter(|&i| covered_elsewhere(i))
+            .min_by_key(|&i| pages[i].last_used_tick)
+        {
+            self.history_pages.remove(idx);
+            return true;
+        }
+        let mut order: Vec<usize> = (0..pages.len()).collect();
+        order.sort_by_key(|&i| pages[i].start_seq);
+        if let Some(w) = order
+            .windows(2)
+            .find(|w| pages[w[0]].end_seq >= pages[w[1]].start_seq)
+        {
+            let (a, b) = (w[0], w[1]);
+            let later = self.history_pages.remove(b);
+            let into = &mut self.history_pages[if b < a { a - 1 } else { a }];
+            if later.end_seq > into.end_seq {
+                let skip = (into.end_seq - later.start_seq) as usize;
+                into.rows.extend(later.rows.into_iter().skip(skip));
+                into.end_seq = later.end_seq;
+            }
+            into.last_used_tick = into.last_used_tick.max(later.last_used_tick);
+            return true;
+        }
+        if self.cached_history_rows() <= MAX_CACHED_HISTORY_ROWS {
+            return false;
+        }
+        let Some(page) = self
+            .history_pages
+            .iter_mut()
+            .filter(|p| p.start_seq < view.start || p.end_seq > view.end)
+            .min_by_key(|p| p.last_used_tick)
+        else {
+            return false;
+        };
+        let keep_start = page.start_seq.max(view.start);
+        let keep_end = page.end_seq.min(view.end);
+        page.rows.truncate((keep_end - page.start_seq) as usize);
+        page.rows.drain(..(keep_start - page.start_seq) as usize);
+        page.start_seq = keep_start;
+        page.end_seq = keep_end;
+        true
+    }
+
+    /// Absolute end `seq` (exclusive) of runner history per the output stream.
+    pub(crate) fn stream_history_end_seq(&self) -> u64 {
+        self.runner_history_oldest_seq
+            .saturating_add(self.runner_total_history_lines)
     }
 
     pub(crate) fn lookup_cached_history_row(&self, seq: u64) -> Option<&tmate_term::RenderRow> {
@@ -1264,6 +1659,10 @@ pub struct TmateApp {
     pub(crate) term_search_input: Entity<InputState>,
     pub(crate) term_search_matches: Vec<SearchMatch>,
     pub(crate) term_search_active_idx: usize,
+    pub(crate) term_search_ahead: Option<AheadSearchHits>,
+    /// A new history generation arrived while a catch-up read was in flight: the open search
+    /// runs again once that read has landed instead of searching the pre-clear screen.
+    pub(crate) term_search_refresh_owed: bool,
     pub(crate) session_context_menu: Option<PaneContextMenu>,
     pub(crate) terminal_pane_context_menu: Option<TerminalPaneContextMenu>,
     /// Client-local desktop keyboard shortcuts registry (persisted to `keymap.toml`).
@@ -2155,6 +2554,8 @@ impl TmateApp {
             term_search_input,
             term_search_matches: Vec::new(),
             term_search_active_idx: 0,
+            term_search_ahead: None,
+            term_search_refresh_owed: false,
             session_context_menu: None,
             terminal_pane_context_menu: None,
             keymap: crate::keymap::keymap_path()
@@ -3264,6 +3665,934 @@ mod tests {
         assert_eq!(decoded_en.locale, Locale::En);
     }
 
+    fn top_row_text(buf: &super::PaneTerminalBuffer) -> String {
+        let (rows, _) = buf.grid.snapshot_rows();
+        rows[0]
+            .runs
+            .iter()
+            .map(|r| r.text.as_str())
+            .collect::<String>()
+            .trim_end()
+            .to_string()
+    }
+
+    #[test]
+    fn scrolled_back_view_stays_anchored_when_output_arrives() {
+        let mut buf = super::PaneTerminalBuffer::with_size(80, 10);
+        for i in 0..100 {
+            buf.feed_output(format!("line-{i:03}\r\n").as_bytes());
+        }
+        buf.scroll_virtual_display(10);
+        let top = top_row_text(&buf);
+        assert_eq!(top, "line-081");
+
+        for i in 100..105 {
+            buf.feed_output(format!("line-{i:03}\r\n").as_bytes());
+        }
+        assert_eq!(buf.effective_display_offset(), 15);
+        assert_eq!(buf.grid.display_offset(), 15);
+        assert_eq!(top_row_text(&buf), top);
+
+        // The next wheel-up step must reveal older lines, never snap back toward the bottom.
+        buf.scroll_virtual_display(3);
+        assert_eq!(top_row_text(&buf), "line-078");
+
+        // At the live bottom new output keeps following the tail.
+        buf.scroll_virtual_to_bottom();
+        buf.feed_output(b"line-105\r\n");
+        assert_eq!(buf.effective_display_offset(), 0);
+    }
+
+    #[test]
+    fn paged_history_view_stays_anchored_when_local_scrollback_is_full() {
+        let mut buf = super::PaneTerminalBuffer::with_size(80, 10);
+        for i in 0..2_500 {
+            buf.feed_output(format!("local-{i:04}\r\n").as_bytes());
+        }
+        buf.apply_history_metadata(Some(10_000), Some(0), Some(1));
+        buf.set_virtual_display_offset(3_000);
+
+        for i in 2_500..2_505 {
+            buf.feed_output(format!("local-{i:04}\r\n").as_bytes());
+        }
+        // Runner scrollback is at its cap too: five more lines evict the five oldest.
+        buf.apply_history_metadata(Some(10_000), Some(5), None);
+        assert_eq!(buf.effective_display_offset(), 3_005);
+
+        // A metadata-only update without new output must not move the view.
+        buf.apply_history_metadata(Some(10_000), Some(5), None);
+        assert_eq!(buf.effective_display_offset(), 3_005);
+    }
+
+    /// Page / search replies are snapshots of other instants and must never move the
+    /// output-stream base: the first visible row and the local/page seam stay put after every
+    /// single callback, whatever order page replies and output chunks arrive in.
+    #[test]
+    fn paged_view_first_row_and_seam_hold_after_every_racing_callback() {
+        fn row_text(row: &tmate_term::RenderRow) -> String {
+            row.runs
+                .iter()
+                .map(|r| r.text.as_str())
+                .collect::<String>()
+                .trim_end()
+                .to_string()
+        }
+        let page = |start: u64| -> Vec<tmate_protocol::TerminalHistoryLine> {
+            (start..start + 500)
+                .map(|seq| tmate_protocol::TerminalHistoryLine {
+                    seq,
+                    ansi: format!("line-{seq:05}"),
+                    wrapped: false,
+                })
+                .collect()
+        };
+        // Runner seq `k` is the line printed as `line-k`.
+        let check = |buf: &super::PaneTerminalBuffer, step: &str| {
+            let end = buf.stream_history_end_seq();
+            let top = end - buf.effective_display_offset() as u64;
+            assert_eq!(top, 7_000, "first row seq moved after {step}");
+            let local_hist = buf.grid.history_size() as u64;
+            let seam = end - local_hist;
+            assert_eq!(
+                row_text(&buf.grid.snapshot_grid_line(-(local_hist as i32))),
+                format!("line-{seam:05}"),
+                "local/page seam misaligned after {step}"
+            );
+            if let Some(cached) = buf.lookup_cached_history_row(top) {
+                assert_eq!(
+                    row_text(cached),
+                    "line-07000",
+                    "cached first row after {step}"
+                );
+                let (rows, _) = buf.compose_paginated_rows().expect("paged view");
+                assert_eq!(
+                    row_text(&rows[0]),
+                    "line-07000",
+                    "rendered first row after {step}"
+                );
+            }
+        };
+        let mut next = 0u64;
+        let mut feed = |buf: &mut super::PaneTerminalBuffer, n: u64| {
+            for _ in 0..n {
+                buf.feed_output(format!("line-{next:05}\r\n").as_bytes());
+                next += 1;
+            }
+        };
+
+        let mut buf = super::PaneTerminalBuffer::with_size(80, 10);
+        feed(&mut buf, 10_010);
+        // 10_010 lines on a 10-row grid: lines 0..=10_000 scrolled off.
+        buf.apply_history_metadata(Some(10_001), Some(0), Some(1));
+        buf.set_virtual_display_offset(3_001);
+        check(&buf, "setup");
+
+        // 1. Page reply produced after five more lines (it reports total 10_006) lands first.
+        buf.insert_history_page(&page(7_000), 1);
+        check(&buf, "page reply ahead of output");
+
+        // 2. The output chunk carrying those five lines. Feed + metadata run in one callback
+        //    (`apply_terminal_chunks`), so the view is only observable after both.
+        feed(&mut buf, 5);
+        buf.apply_history_metadata(Some(10_006), None, None);
+        check(&buf, "output chunk");
+
+        // 3. A same-generation page requested before the output lands late.
+        buf.insert_history_page(&page(6_500), 1);
+        check(&buf, "late stale page");
+
+        // 4. Runner scrollback saturated: five more lines arrive as an oldest-only delta.
+        feed(&mut buf, 5);
+        buf.apply_history_metadata(None, Some(5), None);
+        check(&buf, "saturated oldest-only output chunk");
+
+        // 5. Page / search replies from another generation are ignored entirely.
+        buf.insert_history_page(&page(7_000), 2);
+        check(&buf, "foreign-generation page");
+    }
+
+    /// Regression: when new output pushed rows of a view straddling the local/page seam out of
+    /// local scrollback, those already-received rows turned into placeholders and nothing
+    /// re-read them until the next scroll. Checks every row of the viewport, not just its ends.
+    #[test]
+    fn paged_view_keeps_seam_rows_when_output_pushes_them_out_of_local() {
+        fn row_text(row: &tmate_term::RenderRow) -> String {
+            row.runs
+                .iter()
+                .map(|r| r.text.as_str())
+                .collect::<String>()
+                .trim_end()
+                .to_string()
+        }
+        let viewport = |buf: &super::PaneTerminalBuffer| -> Vec<String> {
+            let (rows, _) = buf.compose_paginated_rows().expect("paged view");
+            rows.iter().map(row_text).collect()
+        };
+        let want = |top: u64| -> Vec<String> {
+            (top..top + 10)
+                .map(|seq| format!("line-{seq:05}"))
+                .collect()
+        };
+        let page = |start: u64| -> Vec<tmate_protocol::TerminalHistoryLine> {
+            (start..start + 500)
+                .map(|seq| tmate_protocol::TerminalHistoryLine {
+                    seq,
+                    ansi: format!("line-{seq:05}"),
+                    wrapped: false,
+                })
+                .collect()
+        };
+        let mut next = 0u64;
+        let mut feed = |buf: &mut super::PaneTerminalBuffer, n: u64| {
+            let mut bytes = String::new();
+            for _ in 0..n {
+                bytes.push_str(&format!("line-{next:05}\r\n"));
+                next += 1;
+            }
+            buf.feed_output(bytes.as_bytes());
+        };
+
+        let mut buf = super::PaneTerminalBuffer::with_size(80, 10);
+        for _ in 0..10_010 {
+            feed(&mut buf, 1);
+        }
+        buf.apply_history_metadata(Some(10_001), Some(0), Some(1));
+        // Local scrollback holds 8_001..; cache holds ..=8_000. The view spans the seam.
+        buf.insert_history_page(&page(7_501), 1);
+        buf.set_virtual_display_offset(2_001);
+        assert_eq!(viewport(&buf), want(8_000));
+
+        // Five lines push 8_001..=8_005 out of local scrollback.
+        feed(&mut buf, 5);
+        buf.apply_history_metadata(Some(10_006), None, None);
+        assert_eq!(viewport(&buf), want(8_000), "seam rows after output");
+        assert_eq!(buf.desired_prefetch_before_seq(false), None);
+
+        // A burst in one chunk pushes every remaining local row of the view out.
+        feed(&mut buf, 30);
+        buf.apply_history_metadata(Some(10_036), None, None);
+        assert_eq!(viewport(&buf), want(8_000), "seam rows after a burst");
+
+        // A view far from the seam is not copied; rows a burst pushes out are re-read by the
+        // post-output prefetch (wired in `apply_terminal_chunks`) instead of staying blank.
+        let mut far = super::PaneTerminalBuffer::with_size(80, 10);
+        let mut next = 0u64;
+        let mut feed_far = |buf: &mut super::PaneTerminalBuffer, n: u64| {
+            let mut bytes = String::new();
+            for _ in 0..n {
+                bytes.push_str(&format!("line-{next:05}\r\n"));
+                next += 1;
+            }
+            buf.feed_output(bytes.as_bytes());
+        };
+        for _ in 0..10_010 {
+            feed_far(&mut far, 1);
+        }
+        far.apply_history_metadata(Some(10_001), Some(0), Some(1));
+        far.set_virtual_display_offset(1_980);
+        feed_far(&mut far, 40);
+        far.apply_history_metadata(Some(10_041), None, None);
+        assert!(far.desired_prefetch_before_seq(false).is_some());
+        let panes_rs = include_str!("app/panes.rs");
+        assert!(panes_rs.contains("for pid in scrolled_back_panes {\n            self.maybe_prefetch_terminal_history(&pid, cx);"));
+    }
+
+    /// Regression: a same-generation search reply taken after output the Desktop has not
+    /// received yet mapped its future hits onto live rows (`+2`) and highlighted the wrong line.
+    #[test]
+    fn runner_search_hits_outside_stream_history_are_dropped() {
+        let mut buf = super::PaneTerminalBuffer::with_size(80, 10);
+        buf.apply_history_metadata(Some(10_000), Some(0), Some(1));
+        buf.apply_history_metadata(None, Some(100), None);
+        // Stream history is now [100, 10_100).
+        assert_eq!(buf.runner_search_hit_line(10_099), Some(-1));
+        assert_eq!(buf.runner_search_hit_line(100), Some(-10_000));
+        assert_eq!(buf.runner_search_hit_line(10_100), None);
+        assert_eq!(buf.runner_search_hit_line(10_102), None);
+        assert_eq!(buf.runner_search_hit_line(99), None);
+        let panes_rs = include_str!("app/panes.rs");
+        assert!(panes_rs.contains("if let Some(line) = buf.runner_search_hit_line(m.seq) {"));
+    }
+
+    /// Regression: same-generation hits that raced ahead of the output stream were dropped for
+    /// good, so the current search missed them even after the output caught up.
+    #[test]
+    fn ed3_generation_deferred_behind_a_catch_up_still_drops_stale_search_hits() {
+        use crate::app::catchup::{CatchupReply, CatchupTracker, DeferredLive};
+        use tmate_term::SearchMatch;
+        let mut buf = super::PaneTerminalBuffer::with_size(80, 10);
+        buf.apply_history_metadata(Some(1_000), Some(0), Some(1));
+        buf.next_offset = 4_096;
+        let hist_page: Vec<_> = (500..600)
+            .map(|seq| tmate_protocol::TerminalHistoryLine {
+                seq,
+                ansi: format!("hist-{seq}"),
+                wrapped: false,
+            })
+            .collect();
+        buf.insert_history_page(&hist_page, 1);
+        let mut matches = vec![SearchMatch {
+            line: -5,
+            start_col: 0,
+            end_col: 3,
+        }];
+        let mut active = 0;
+        let mut ahead = super::AheadSearchHits {
+            pane_id: "p".into(),
+            query: "abc".into(),
+            generation: 1,
+            base_end_seq: 1_000,
+            hits: vec![(1_002, 0, 3)],
+        };
+        let mut owed = false;
+
+        // A catch-up read is in flight when the ED3 frame arrives; the frame is deferred.
+        let mut tracker = CatchupTracker::default();
+        let ticket = tracker.begin("p").expect("catch-up read");
+        let ed3 = tmate_protocol::TerminalChunk {
+            pane_id: "p".into(),
+            next_offset: 4_100,
+            data: b"\x1b[3J".to_vec(),
+            exited: false,
+            exit_code: None,
+            last_command_exit_code: None,
+            total_history_lines: Some(0),
+            history_oldest_seq: Some(0),
+            history_generation: Some(2),
+        };
+        assert!(tracker.defers_live("p"));
+        assert_eq!(
+            tracker.defer_live("p", buf.next_offset, &ed3),
+            DeferredLive::Rerun
+        );
+        assert!(buf.absorb_deferred_history_generation(ed3.history_generation));
+        assert_eq!(buf.history_generation, 2);
+        assert!(buf.history_pages.is_empty(), "old-generation pages dropped");
+        assert_eq!(
+            buf.next_offset, 4_096,
+            "the stream offset is the catch-up's"
+        );
+        assert_eq!(
+            buf.runner_total_history_lines, 1_000,
+            "sizes wait for the bytes"
+        );
+        // A stale or repeated generation is not absorbed again.
+        assert!(!buf.absorb_deferred_history_generation(Some(2)));
+        assert!(!buf.absorb_deferred_history_generation(Some(1)));
+        assert!(!buf.absorb_deferred_history_generation(None));
+
+        // The batch's search merge drops the old matches and held hits at once, but the
+        // re-search waits: the screen has not received the clear yet.
+        let regenerated = ahead.generation != buf.history_generation;
+        assert!(ahead.merge_caught_up(&buf, &mut matches, &mut active));
+        assert!(matches.is_empty() && ahead.hits.is_empty());
+        assert!(!super::search_refresh_due(
+            &mut owed,
+            regenerated,
+            tracker.catching_up("p")
+        ));
+        assert!(owed);
+        assert!(!super::search_refresh_due(&mut owed, false, true));
+
+        // The pre-ED3 read's reply lands first: its bytes predate the clear, and the deferred
+        // frame is still owed by a rerun. Searching now would bring the old hits back.
+        assert_eq!(
+            tracker.finish(&ticket, true),
+            CatchupReply::Apply { rerun: true }
+        );
+        assert!(!tracker.defers_live("p"), "live frames flow again");
+        assert!(tracker.catching_up("p"), "the rerun is still owed");
+        assert!(!ahead.merge_caught_up(&buf, &mut matches, &mut active));
+        assert!(!super::search_refresh_due(
+            &mut owed,
+            false,
+            tracker.catching_up("p")
+        ));
+        assert!(owed);
+
+        // The rerun (carrying the clear) is in flight, then lands: the owed search runs once.
+        let rerun = tracker.begin("p").expect("owed rerun");
+        assert!(tracker.catching_up("p"));
+        assert!(!super::search_refresh_due(
+            &mut owed,
+            false,
+            tracker.catching_up("p")
+        ));
+        assert_eq!(
+            tracker.finish(&rerun, true),
+            CatchupReply::Apply { rerun: false }
+        );
+        assert!(super::search_refresh_due(
+            &mut owed,
+            false,
+            tracker.catching_up("p")
+        ));
+        assert!(!owed);
+        assert!(!super::search_refresh_due(&mut owed, false, false));
+
+        // A failed read with a retry timer pending has not settled either.
+        let failing = tracker.begin("p").expect("read");
+        assert!(matches!(
+            tracker.finish(&failing, false),
+            CatchupReply::Failed { retry: Some(_) }
+        ));
+        assert!(tracker.catching_up("p"));
+
+        // Wiring: deferred frames hand over their generation; the re-search honours catch-up.
+        let panes_rs = include_str!("app/panes.rs");
+        assert!(panes_rs.contains(
+            "                } else if let Some(buf) = self.terminal_buffers.get_mut(&chunk.pane_id)\n                    && buf.absorb_deferred_history_generation(chunk.history_generation)\n                    && buf.virtual_display_offset > 0\n                {\n                    // The old generation's pages are gone: re-read the view's rows.\n                    scrolled_back_panes.push(chunk.pane_id.clone());"
+        ));
+        assert!(panes_rs.contains("let catching_up = self.catchup.catching_up(&ahead.pane_id);"));
+        // A live frame settles (and un-dirties) only from the local end it actually advances.
+        assert!(panes_rs.contains(
+            "            let settled = if is_live_push {\n                self.catchup\n                    .caught_up_live(&chunk.pane_id, buf.next_offset, chunk.next_offset)\n            } else {\n                self.catchup\n                    .reply_reaches_reported_end(&chunk.pane_id, chunk.next_offset)\n            };\n            if settled {\n                self.dirty_output_panes.remove(&chunk.pane_id);"
+        ));
+        assert!(panes_rs.contains(
+            "                        self.catchup\n                            .note_reported_end(&chunk.pane_id, chunk.next_offset);"
+        ));
+        assert!(panes_rs.contains(
+            "                // its last reply carried nothing new.\n                this.merge_caught_up_search_hits(cx);"
+        ));
+        // An announced end is noted before the pane turns dirty, and an authoritative rebuild
+        // drops the old stream's ends.
+        assert!(panes_rs.contains(
+            "                        this.catchup.note_announced_end(&pid, end);\n                        this.dirty_output_panes.insert(pid.clone());"
+        ));
+        assert!(panes_rs.contains(
+            "                } else {\n                    self.catchup\n                        .stream_rebuilt(&chunk.pane_id, chunk.next_offset);"
+        ));
+        assert!(panes_rs.contains(
+            "                            if let Ok(chunk) = &chunk_res {\n                                this.catchup.stream_rebuilt(&pane_id, chunk.next_offset);"
+        ));
+        assert!(panes_rs.contains(
+            "if crate::search_refresh_due(&mut self.term_search_refresh_owed, regenerated, catching_up) {\n            self.refresh_terminal_search(cx);"
+        ));
+    }
+
+    #[test]
+    fn same_offset_history_change_refetches_the_paged_view() {
+        let mut buf = super::PaneTerminalBuffer::with_size(80, 10);
+        for i in 0..2_500 {
+            buf.grid.feed(format!("local-{i:04}\r\n").as_bytes());
+        }
+        assert!(buf.apply_history_metadata(Some(10_000), Some(0), Some(1)));
+        buf.set_virtual_display_offset(3_995);
+        let page: Vec<_> = (6_000..6_500)
+            .map(|seq| tmate_protocol::TerminalHistoryLine {
+                seq,
+                ansi: format!("hist-{seq:05}"),
+                wrapped: false,
+            })
+            .collect();
+        buf.insert_history_page(&page, 1);
+        let lower: Vec<_> = (5_500..6_000)
+            .map(|seq| tmate_protocol::TerminalHistoryLine {
+                seq,
+                ansi: format!("hist-{seq:05}"),
+                wrapped: false,
+            })
+            .collect();
+        buf.insert_history_page(&lower, 1);
+        assert!(buf.compose_paginated_rows().is_some());
+        assert_eq!(buf.desired_prefetch_before_seq(false), None, "view covered");
+
+        // Repeated metadata is no change and must not refetch.
+        assert!(!buf.apply_history_metadata(Some(10_000), Some(0), Some(1)));
+        assert!(!buf.apply_history_metadata(None, None, None));
+
+        // A resize reflow at the same byte offset: new generation, history still deep.
+        assert!(buf.apply_history_metadata(Some(9_000), Some(0), Some(2)));
+        assert!(buf.virtual_display_offset > 0);
+        assert!(
+            buf.desired_prefetch_before_seq(false).is_some(),
+            "the paged view has rows to re-read"
+        );
+        // Eviction or growth within a generation also changes what the view shows.
+        assert!(buf.apply_history_metadata(Some(9_000), Some(100), Some(2)));
+        assert!(buf.apply_history_metadata(Some(9_050), None, None));
+        // An older generation's frame is ignored.
+        assert!(!buf.apply_history_metadata(Some(1), Some(0), Some(1)));
+
+        // Wiring: a metadata change queues the scrolled-back pane even without new bytes.
+        let panes_rs = include_str!("app/panes.rs");
+        assert!(panes_rs.contains(
+            "                || chunk.history_generation.is_some())\n                && buf.apply_history_metadata(\n                    chunk.total_history_lines,\n                    chunk.history_oldest_seq,\n                    chunk.history_generation,\n                )\n                && buf.virtual_display_offset > 0\n            {\n                // A reflow or clear at the same byte offset still replaces the paged rows.\n                scrolled_back_panes.push(chunk.pane_id.clone());"
+        ));
+    }
+
+    /// Regression: a catch-up reply at the requested offset with no bytes but new history
+    /// metadata (resize reflow, ED3) was dropped, so the paged view kept the old row count.
+    #[test]
+    fn same_offset_catch_up_reply_with_new_history_metadata_is_applied() {
+        let mut buf = super::PaneTerminalBuffer::with_size(80, 10);
+        assert!(buf.apply_history_metadata(Some(10_000), Some(100), Some(2)));
+        let reply = |total, oldest, generation| tmate_protocol::TerminalChunk {
+            pane_id: "p".into(),
+            next_offset: 4_096,
+            data: Vec::new(),
+            exited: false,
+            exit_code: None,
+            last_command_exit_code: None,
+            total_history_lines: total,
+            history_oldest_seq: oldest,
+            history_generation: generation,
+        };
+        assert!(!buf.history_metadata_differs(&reply(None, None, None)));
+        assert!(!buf.history_metadata_differs(&reply(Some(10_000), Some(100), Some(2))));
+        assert!(
+            !buf.history_metadata_differs(&reply(None, Some(50), Some(1))),
+            "older generation / evicted floor is not news"
+        );
+        assert!(buf.history_metadata_differs(&reply(Some(9_000), None, None)));
+        assert!(buf.history_metadata_differs(&reply(None, Some(200), None)));
+        assert!(buf.history_metadata_differs(&reply(None, None, Some(3))));
+
+        // Wiring: such a reply reaches apply_terminal_chunks (apply_history_metadata + refetch).
+        let panes_rs = include_str!("app/panes.rs");
+        // A reply that paints nothing still settles the pane once it reaches the reported end.
+        let settle = panes_rs
+            .find(
+                "                        if !rerun\n                            && let Ok(chunk) = &chunk_res\n                            && this\n                                .catchup\n                                .reply_reaches_reported_end(&pane_id, chunk.next_offset)\n                        {\n                            this.dirty_output_panes.remove(&pane_id);\n                        }",
+            )
+            .expect("reply handler settles before deciding to paint");
+        let paint = panes_rs
+            .find("                        if let Ok(chunk) = chunk_res\n")
+            .expect("paint check");
+        assert!(settle < paint);
+        assert!(panes_rs.contains(
+            "                                || chunk.next_offset != offset\n                                || this\n                                    .terminal_buffers\n                                    .get(&pane_id)\n                                    .is_none_or(|b| b.history_metadata_differs(&chunk)))"
+        ));
+    }
+
+    #[test]
+    fn ahead_search_hits_merge_once_output_catches_up() {
+        use tmate_term::SearchMatch;
+        let mut buf = super::PaneTerminalBuffer::with_size(80, 10);
+        buf.apply_history_metadata(Some(1_000), Some(0), Some(1));
+        // Stream history is [0, 1_000).
+        let m = |line: i32, start_col: usize| SearchMatch {
+            line,
+            start_col,
+            end_col: start_col + 3,
+        };
+        let mut matches = vec![m(-5, 0), m(3, 1)];
+        let mut active = 0; // the history hit at line -5
+        let mut ahead = super::AheadSearchHits {
+            pane_id: "pane-a".into(),
+            query: "abc".into(),
+            generation: 1,
+            base_end_seq: 1_000,
+            hits: vec![(1_002, 4, 7), (1_010, 2, 5)],
+        };
+
+        // Output not yet there: nothing merges, nothing moves.
+        assert!(!ahead.merge_caught_up(&buf, &mut matches, &mut active));
+        assert_eq!(matches, vec![m(-5, 0), m(3, 1)]);
+
+        // Three lines arrive: seq 1_002 is now the newest history row (line -1).
+        buf.apply_history_metadata(Some(1_003), None, None);
+        assert!(ahead.merge_caught_up(&buf, &mut matches, &mut active));
+        assert_eq!(
+            matches,
+            vec![
+                m(-8, 0),
+                SearchMatch {
+                    line: -1,
+                    start_col: 4,
+                    end_col: 7
+                },
+                m(0, 1)
+            ]
+        );
+        assert_eq!(active, 0, "active match follows its row");
+        assert_eq!(ahead.hits, vec![(1_010, 2, 5)]);
+
+        // The rest catches up; a hit that is also a re-based live match is not duplicated.
+        let mut dup = vec![m(0, 2)]; // live row 0 at base 1_005 is seq 1_005
+        let mut dup_active = 0;
+        let mut dup_ahead = super::AheadSearchHits {
+            hits: vec![(1_005, 2, 5)],
+            base_end_seq: 1_005,
+            ..ahead.clone()
+        };
+        buf.apply_history_metadata(Some(1_011), None, None);
+        assert!(ahead.merge_caught_up(&buf, &mut matches, &mut active));
+        assert!(ahead.hits.is_empty());
+        assert!(matches.contains(&SearchMatch {
+            line: -1,
+            start_col: 2,
+            end_col: 5
+        }));
+        assert!(dup_ahead.merge_caught_up(&buf, &mut dup, &mut dup_active));
+        assert_eq!(dup, vec![m(-6, 2)]);
+
+        // A new generation invalidates held hits instead of mapping them onto wrong rows.
+        let mut stale = super::AheadSearchHits {
+            hits: vec![(1_012, 0, 3)],
+            base_end_seq: 1_011,
+            ..ahead.clone()
+        };
+        buf.apply_history_metadata(Some(50), Some(0), Some(2));
+        assert!(!matches.is_empty());
+        active = matches.len() - 1;
+        assert!(stale.merge_caught_up(&buf, &mut matches, &mut active));
+        assert!(stale.hits.is_empty());
+        // Shown matches carry old-generation coordinates: they must not stay visible or
+        // navigable, and later output must not revive them.
+        assert!(matches.is_empty(), "stale matches survive a new generation");
+        assert_eq!(active, 0);
+        assert_eq!(stale.generation, 2);
+        buf.apply_history_metadata(Some(60), None, None);
+        let _ = stale.merge_caught_up(&buf, &mut matches, &mut active);
+        assert!(matches.is_empty());
+
+        // Wiring: merged after every output batch; dropped on close and on a new search.
+        let panes_rs = include_str!("app/panes.rs");
+        assert!(
+            panes_rs.contains("self.merge_caught_up_search_hits(cx);\n        all_answerbacks")
+        );
+        // A new generation re-runs the search for the same pane and query (once any
+        // in-flight catch-up has landed; see the ED3 + catch-up test).
+        assert!(panes_rs.contains(
+            "regenerated, catching_up) {\n            self.refresh_terminal_search(cx);"
+        ));
+        assert!(panes_rs.contains("ahead.push((m.seq, start_col, end_col));"));
+        assert!(
+            panes_rs.contains(
+                "self.term_search_matches.clear();\n        self.term_search_ahead = None;"
+            )
+        );
+        assert!(panes_rs.contains(
+            "let search_gen = self.term_search_gen;\n        self.term_search_ahead = None;"
+        ));
+    }
+
+    /// Regression: scrolling along the local/page seam while output streams appended every
+    /// retained screen to one page without bound, and rows the runner evicted stayed cached.
+    #[test]
+    fn seam_cache_stays_bounded_and_drops_runner_evicted_rows() {
+        fn row_text(row: &tmate_term::RenderRow) -> String {
+            row.runs
+                .iter()
+                .map(|r| r.text.as_str())
+                .collect::<String>()
+                .trim_end()
+                .to_string()
+        }
+        let page = |start: u64| -> Vec<tmate_protocol::TerminalHistoryLine> {
+            (start..start + 500)
+                .map(|seq| tmate_protocol::TerminalHistoryLine {
+                    seq,
+                    ansi: format!("line-{seq:05}"),
+                    wrapped: false,
+                })
+                .collect()
+        };
+        let check_cache = |buf: &super::PaneTerminalBuffer, step: &str| {
+            let total: usize = buf.history_pages.iter().map(|p| p.rows.len()).sum();
+            assert!(
+                total <= super::MAX_CACHED_HISTORY_ROWS,
+                "{step}: {total} rows"
+            );
+            assert!(buf.history_pages.len() <= super::MAX_CACHED_HISTORY_PAGES);
+            for p in &buf.history_pages {
+                assert!(p.rows.len() <= super::HISTORY_PAGE_SIZE as usize, "{step}");
+                assert_eq!(p.rows.len() as u64, p.end_seq - p.start_seq, "{step}");
+                assert!(p.start_seq >= buf.runner_history_oldest_seq, "{step}");
+                for (seq, row) in (p.start_seq..p.end_seq).zip(&p.rows) {
+                    assert_eq!(row_text(row), format!("line-{seq:05}"), "{step}");
+                }
+            }
+        };
+        let mut next = 0u64;
+        let mut feed = |buf: &mut super::PaneTerminalBuffer, n: u64| {
+            let mut bytes = String::new();
+            for _ in 0..n {
+                bytes.push_str(&format!("line-{next:05}\r\n"));
+                next += 1;
+            }
+            buf.feed_output(bytes.as_bytes());
+        };
+
+        let mut buf = super::PaneTerminalBuffer::with_size(80, 10);
+        for _ in 0..10_010 {
+            feed(&mut buf, 1);
+        }
+        let mut total = 10_001u64;
+        buf.apply_history_metadata(Some(total), Some(0), Some(1));
+        buf.insert_history_page(&page(7_501), 1);
+        buf.set_virtual_display_offset(2_001);
+        // Follow the seam for 3_000 lines of output: every viewport stays fully populated.
+        for step in 0..600 {
+            feed(&mut buf, 5);
+            total += 5;
+            buf.apply_history_metadata(Some(total), None, None);
+            let v = buf.effective_display_offset();
+            buf.set_virtual_display_offset(v - 5);
+            let top = buf.stream_history_end_seq() - buf.effective_display_offset() as u64;
+            let (rows, _) = buf.compose_paginated_rows().expect("paged view");
+            let got: Vec<String> = rows.iter().map(row_text).collect();
+            let want: Vec<String> = (top..top + 10).map(|s| format!("line-{s:05}")).collect();
+            assert_eq!(got, want, "viewport at step {step}");
+        }
+        check_cache(&buf, "after seam scrolling");
+
+        // The runner evicts into the middle of a cached page: its evicted prefix goes too.
+        let first = buf.history_pages.iter().map(|p| p.start_seq).min().unwrap();
+        let oldest = first + 7;
+        buf.apply_history_metadata(Some(total - oldest), Some(oldest), None);
+        check_cache(&buf, "after oldest advanced");
+        assert_eq!(
+            buf.history_pages.iter().map(|p| p.start_seq).min(),
+            Some(oldest)
+        );
+        // A page reply straddling `oldest` caches only rows the runner still holds.
+        buf.insert_history_page(&page(oldest - 100), 1);
+        check_cache(&buf, "after straddling page reply");
+    }
+
+    /// Regression: with the cache full, output and page replies evicted the seam page on screen
+    /// by pure LRU (rendering never refreshes `last_used_tick`), so the view's first rows fell
+    /// back to placeholders until a re-read landed.
+    #[test]
+    fn full_seam_cache_never_evicts_the_page_on_screen() {
+        fn row_text(row: &tmate_term::RenderRow) -> String {
+            row.runs
+                .iter()
+                .map(|r| r.text.as_str())
+                .collect::<String>()
+                .trim_end()
+                .to_string()
+        }
+        let page = |start: u64| -> Vec<tmate_protocol::TerminalHistoryLine> {
+            (start..start + 500)
+                .map(|seq| tmate_protocol::TerminalHistoryLine {
+                    seq,
+                    ansi: format!("line-{seq:05}"),
+                    wrapped: false,
+                })
+                .collect()
+        };
+        let mut next = 0u64;
+        let mut feed = |buf: &mut super::PaneTerminalBuffer, n: u64| {
+            let mut bytes = String::new();
+            for _ in 0..n {
+                bytes.push_str(&format!("line-{next:05}\r\n"));
+                next += 1;
+            }
+            buf.feed_output(bytes.as_bytes());
+        };
+        let check = |buf: &super::PaneTerminalBuffer, step: &str| {
+            let top = buf.stream_history_end_seq() - buf.effective_display_offset() as u64;
+            let (rows, _) = buf.compose_paginated_rows().expect("paged view");
+            let got: Vec<String> = rows.iter().map(row_text).collect();
+            let want: Vec<String> = (top..top + 10).map(|s| format!("line-{s:05}")).collect();
+            assert_eq!(got, want, "viewport after {step}");
+            assert!(buf.history_pages.len() <= super::MAX_CACHED_HISTORY_PAGES);
+        };
+
+        let mut buf = super::PaneTerminalBuffer::with_size(80, 10);
+        for _ in 0..10_010 {
+            feed(&mut buf, 1);
+        }
+        buf.apply_history_metadata(Some(10_001), Some(0), Some(1));
+        // The view spans the local/page seam at 8_001; its page is the least recently used.
+        buf.insert_history_page(&page(7_501), 1);
+        buf.set_virtual_display_offset(2_001);
+        buf.insert_history_page(&page(7_001), 1);
+        buf.insert_history_page(&page(6_501), 1);
+        assert_eq!(buf.history_pages.len(), super::MAX_CACHED_HISTORY_PAGES);
+        check(&buf, "full cache");
+
+        // Output turns the seam rows into a new cached page: the cache is over its cap.
+        feed(&mut buf, 5);
+        buf.apply_history_metadata(Some(10_006), None, None);
+        check(&buf, "output with a full cache");
+        // A late page reply for an older range must not push the view's pages out either.
+        buf.insert_history_page(&page(6_001), 1);
+        check(&buf, "page reply with a full cache");
+        feed(&mut buf, 30);
+        buf.apply_history_metadata(Some(10_036), None, None);
+        check(&buf, "burst with a full cache");
+    }
+
+    /// Regression: when every cached page overlapped the view, the cap fell back to pure LRU and
+    /// dropped the seam page that alone covered an on-screen row (`seq 8000` became a placeholder)
+    /// while two redundant pages stayed.
+    #[test]
+    fn full_cache_of_overlapping_pages_keeps_the_only_page_for_a_visible_row() {
+        fn row_text(row: &tmate_term::RenderRow) -> String {
+            row.runs
+                .iter()
+                .map(|r| r.text.as_str())
+                .collect::<String>()
+                .trim_end()
+                .to_string()
+        }
+        let page = |start: u64| -> Vec<tmate_protocol::TerminalHistoryLine> {
+            (start..start + 500)
+                .map(|seq| tmate_protocol::TerminalHistoryLine {
+                    seq,
+                    ansi: format!("line-{seq:05}"),
+                    wrapped: false,
+                })
+                .collect()
+        };
+        let mut next = 0u64;
+        let mut feed = |buf: &mut super::PaneTerminalBuffer, n: u64| {
+            let mut bytes = String::new();
+            for _ in 0..n {
+                bytes.push_str(&format!("line-{next:05}\r\n"));
+                next += 1;
+            }
+            buf.feed_output(bytes.as_bytes());
+        };
+        let check = |buf: &super::PaneTerminalBuffer, step: &str| {
+            let top = buf.stream_history_end_seq() - buf.effective_display_offset() as u64;
+            let (rows, _) = buf.compose_paginated_rows().expect("paged view");
+            let got: Vec<String> = rows.iter().map(row_text).collect();
+            let want: Vec<String> = (top..top + 10).map(|s| format!("line-{s:05}")).collect();
+            assert_eq!(got, want, "viewport after {step}");
+            assert!(buf.history_pages.len() <= super::MAX_CACHED_HISTORY_PAGES);
+            assert!(buf.cached_history_rows() <= super::MAX_CACHED_HISTORY_ROWS);
+        };
+
+        let mut buf = super::PaneTerminalBuffer::with_size(80, 10);
+        for _ in 0..10_010 {
+            feed(&mut buf, 1);
+        }
+        buf.apply_history_metadata(Some(10_001), Some(0), Some(1));
+        // View [7998, 8008) straddles the local/page seam at 8_001; only the oldest-used page
+        // `[7501, 8001)` holds seq 8000.
+        buf.insert_history_page(&page(7_501), 1);
+        buf.set_virtual_display_offset(2_003);
+        buf.insert_history_page(&page(7_499), 1);
+        buf.insert_history_page(&page(7_500), 1);
+        assert_eq!(buf.history_pages.len(), super::MAX_CACHED_HISTORY_PAGES);
+        check(&buf, "three overlapping pages");
+
+        // Output turns the seam rows into a fourth page: all four overlap the view.
+        feed(&mut buf, 7);
+        buf.apply_history_metadata(Some(10_008), None, None);
+        check(&buf, "output with four overlapping pages");
+        feed(&mut buf, 30);
+        buf.apply_history_metadata(Some(10_038), None, None);
+        check(&buf, "burst with overlapping pages");
+    }
+
+    /// Regression: when the runner evicted rows within one generation (`oldest` 4000 -> 4001),
+    /// matches were only re-based, so the stale seq-4000 match stayed and Next/Prev clamped to
+    /// the wrong row.
+    #[test]
+    fn search_matches_drop_rows_the_runner_evicted_within_a_generation() {
+        use tmate_term::SearchMatch;
+        let m = |line: i32| SearchMatch {
+            line,
+            start_col: 0,
+            end_col: 4,
+        };
+        let seq_of = |buf: &super::PaneTerminalBuffer, line: i32| {
+            (buf.stream_history_end_seq() as i64 + line as i64) as u64
+        };
+        let ahead = |base_end_seq| super::AheadSearchHits {
+            pane_id: "pane-a".into(),
+            query: "line".into(),
+            generation: 1,
+            base_end_seq,
+            hits: Vec::new(),
+        };
+
+        // Output moves `oldest` with the end: the active seq-4000 match falls out of the window.
+        let mut buf = super::PaneTerminalBuffer::with_size(80, 10);
+        buf.apply_history_metadata(Some(5_000), Some(4_000), Some(1));
+        // Seqs 4000, 4002, 4500.
+        let mut matches = vec![m(-1_000), m(-998), m(-500)];
+        let mut active = 0;
+        let mut hold = ahead(5_000);
+        buf.apply_history_metadata(Some(5_001), Some(4_001), None);
+        assert!(hold.merge_caught_up(&buf, &mut matches, &mut active));
+        let seqs: Vec<u64> = matches.iter().map(|x| seq_of(&buf, x.line)).collect();
+        assert_eq!(seqs, vec![4_002, 4_500]);
+        assert_eq!(seq_of(&buf, matches[active].line), 4_002);
+
+        // The runner trims its window without new output (end stays 5000): still dropped.
+        let mut buf = super::PaneTerminalBuffer::with_size(80, 10);
+        buf.apply_history_metadata(Some(5_000), Some(4_000), Some(1));
+        let mut matches = vec![m(-1_000), m(-998), m(-500)];
+        let mut active = 2;
+        let mut hold = ahead(5_000);
+        buf.apply_history_metadata(Some(999), Some(4_001), None);
+        assert_eq!(buf.stream_history_end_seq(), 5_000);
+        assert!(hold.merge_caught_up(&buf, &mut matches, &mut active));
+        assert_eq!(matches.len(), 2);
+        assert_eq!(seq_of(&buf, matches[active].line), 4_500);
+
+        // Every match evicted: the list empties without an out-of-range index.
+        buf.apply_history_metadata(Some(5_002), Some(4_600), None);
+        assert!(hold.merge_caught_up(&buf, &mut matches, &mut active));
+        assert!(matches.is_empty());
+        assert_eq!(active, 0);
+        assert!(!hold.merge_caught_up(&buf, &mut matches, &mut active));
+    }
+
+    /// Regression: while ahead hits were still pending, output did not re-base the matches
+    /// already shown, so the highlight slid one row per line (`line-0996` lit `line-0997`).
+    #[test]
+    fn existing_search_matches_follow_output_while_ahead_hits_pend() {
+        use tmate_term::SearchMatch;
+        let mut buf = super::PaneTerminalBuffer::with_size(80, 10);
+        buf.apply_history_metadata(Some(1_000), Some(0), Some(1));
+        let m = |line: i32| SearchMatch {
+            line,
+            start_col: 0,
+            end_col: 9,
+        };
+        // `line-0996` is seq 996: line -4 at stream end 1_000.
+        let mut matches = vec![m(-4)];
+        let mut active = 0;
+        let mut ahead = super::AheadSearchHits {
+            pane_id: "pane-a".into(),
+            query: "line".into(),
+            generation: 1,
+            base_end_seq: 1_000,
+            hits: vec![(1_005, 0, 9)],
+        };
+        let seq_of = |buf: &super::PaneTerminalBuffer, line: i32| {
+            (buf.stream_history_end_seq() as i64 + line as i64) as u64
+        };
+
+        // One line arrives; the held hit is still ahead.
+        buf.apply_history_metadata(Some(1_001), None, None);
+        assert!(ahead.merge_caught_up(&buf, &mut matches, &mut active));
+        assert_eq!(seq_of(&buf, matches[active].line), 996);
+        assert_eq!(ahead.hits.len(), 1);
+        // No new output: nothing moves.
+        assert!(!ahead.merge_caught_up(&buf, &mut matches, &mut active));
+        assert_eq!(seq_of(&buf, matches[active].line), 996);
+
+        // The held hit catches up: active index and highlight keep the same text row.
+        buf.apply_history_metadata(Some(1_006), None, None);
+        assert!(ahead.merge_caught_up(&buf, &mut matches, &mut active));
+        assert_eq!(matches.len(), 2);
+        assert_eq!(seq_of(&buf, matches[active].line), 996);
+        assert!(ahead.hits.is_empty());
+
+        // With nothing held, later output still re-bases the matches.
+        buf.apply_history_metadata(Some(1_010), None, None);
+        assert!(ahead.merge_caught_up(&buf, &mut matches, &mut active));
+        assert_eq!(seq_of(&buf, matches[active].line), 996);
+        assert_eq!(seq_of(&buf, matches[1].line), 1_005);
+
+        // Wiring: the anchor lives for the whole search, not just while hits are held.
+        let panes_rs = include_str!("app/panes.rs");
+        assert!(!panes_rs.contains("if ahead.hits.is_empty() {"));
+        assert!(panes_rs.contains("this.term_search_ahead = Some(crate::AheadSearchHits {"));
+        assert!(panes_rs.contains(
+            "self.term_search_matches = buf.grid.search_text(&query);\n        self.term_search_ahead = (!query.is_empty())"
+        ));
+    }
+
     #[test]
     fn pane_terminal_buffer_paginates_lru_evicts_and_invalidates_generation() {
         let mut buf = super::PaneTerminalBuffer::with_size(80, 10);
@@ -3291,15 +4620,19 @@ mod tests {
                 })
                 .collect()
         };
-        buf.insert_history_page(&make_page(7500), 10_000, 0, 1);
-        buf.insert_history_page(&make_page(7000), 10_000, 0, 1);
-        buf.insert_history_page(&make_page(6500), 10_000, 0, 1);
-        buf.insert_history_page(&make_page(6000), 10_000, 0, 1);
+        buf.insert_history_page(&make_page(7500), 1);
+        buf.insert_history_page(&make_page(7000), 1);
+        buf.insert_history_page(&make_page(6500), 1);
+        buf.insert_history_page(&make_page(6000), 1);
+        // Over the cap the page farthest from the view (top seq 8_200) goes first.
         assert_eq!(buf.history_pages.len(), super::MAX_CACHED_HISTORY_PAGES);
-        assert!(buf.lookup_cached_history_row(7500).is_none());
-        assert!(buf.lookup_cached_history_row(6000).is_some());
+        assert!(buf.lookup_cached_history_row(7500).is_some());
+        assert!(buf.lookup_cached_history_row(6000).is_none());
 
         buf.set_virtual_display_offset(3_995);
+        buf.insert_history_page(&make_page(6000), 1);
+        assert!(buf.lookup_cached_history_row(7500).is_none());
+        assert!(buf.lookup_cached_history_row(6000).is_some());
         let (rows, v_off) = buf
             .compose_paginated_rows()
             .expect("should compose paginated rows above local window");
@@ -3322,16 +4655,16 @@ mod tests {
         assert_eq!(buf.effective_total_history_lines(), 5_000);
 
         // Stale older-generation page reply must be discarded and must not roll back cache/metadata.
-        buf.insert_history_page(&make_page(1000), 10_000, 300, 1);
+        buf.insert_history_page(&make_page(1000), 1);
         assert_eq!(buf.history_generation, 2);
         assert_eq!(buf.runner_total_history_lines, 5_000);
         assert_eq!(buf.runner_history_oldest_seq, 0);
         assert!(buf.history_pages.is_empty());
 
         // Newer page in current generation is accepted, then an older-generation reply still cannot overwrite it.
-        buf.insert_history_page(&make_page(2000), 5_000, 0, 2);
+        buf.insert_history_page(&make_page(2000), 2);
         assert_eq!(buf.history_pages.len(), 1);
-        buf.insert_history_page(&make_page(1500), 9_000, 100, 1);
+        buf.insert_history_page(&make_page(1500), 1);
         assert_eq!(buf.history_generation, 2);
         assert_eq!(buf.runner_total_history_lines, 5_000);
         assert_eq!(buf.history_pages.len(), 1);
@@ -3361,7 +4694,7 @@ mod tests {
 
         // Old runner at generation 5_000 with evicted history (oldest_seq = 400).
         buf.apply_history_metadata(Some(3_000), Some(400), Some(5_000));
-        buf.insert_history_page(&make_page(400, "old"), 3_000, 400, 5_000);
+        buf.insert_history_page(&make_page(400, "old"), 5_000);
         assert_eq!(buf.history_generation, 5_000);
         assert_eq!(buf.runner_history_oldest_seq, 400);
         assert_eq!(buf.history_pages.len(), 1);
@@ -3372,7 +4705,7 @@ mod tests {
         assert_eq!(buf.history_generation, 6_024);
         assert_eq!(buf.runner_history_oldest_seq, 0);
         assert!(buf.history_pages.is_empty());
-        buf.insert_history_page(&make_page(0, "new1"), 2_500, 0, 6_024);
+        buf.insert_history_page(&make_page(0, "new1"), 6_024);
         assert_eq!(buf.history_pages.len(), 1);
         assert!(buf.lookup_cached_history_row(0).is_some());
 
@@ -3387,7 +4720,7 @@ mod tests {
         assert_eq!(buf.history_generation, 1);
         assert_eq!(buf.runner_total_history_lines, 2_200);
         assert_eq!(buf.runner_history_oldest_seq, 10);
-        buf.insert_history_page(&make_page(10, "new2"), 2_200, 10, 1);
+        buf.insert_history_page(&make_page(10, "new2"), 1);
         assert_eq!(buf.history_pages.len(), 1);
         assert!(buf.lookup_cached_history_row(10).is_some());
     }
