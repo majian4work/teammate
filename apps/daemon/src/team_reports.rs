@@ -1672,7 +1672,8 @@ mod tests {
             .await;
         assert!(
             matches!(&resp, ClientResponse::Error { code, message }
-                if code == "send_team_message" && message.contains("too large")),
+                // The Desktop composer recognises this wording (`team_chat_send_error`).
+                if code == "send_team_message" && message.contains("too large to replicate")),
             "{resp:?}"
         );
         assert!(

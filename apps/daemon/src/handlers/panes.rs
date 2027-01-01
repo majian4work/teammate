@@ -296,6 +296,7 @@ impl TmatedEngine {
         Ok(())
     }
 
+    // COMPAT(sunset: v0.6.0, scope: l3, reason: N-1 peers may create panes without workspace_id / wX / tY / pZ)
     /// N-1 rolling compatibility for a pane created on a peer: an older tmated may not populate
     /// workspace_id / wX / tY / pZ, so allocate them locally under the answering node's current
     /// key (`sess.server_id`), keeping multi-tab panes grouped in one Workspace with unique

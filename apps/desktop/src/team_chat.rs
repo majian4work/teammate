@@ -1081,7 +1081,7 @@ impl TmateApp {
                                 inp.focus(window, cx);
                             });
                         }
-                        this.team_chat_error = Some(err.to_string());
+                        this.team_chat_error = Some(team_chat_send_error(&err, this.locale));
                         cx.notify();
                     });
                 }
@@ -4294,8 +4294,72 @@ impl TmateApp {
     }
 }
 
+/// A post refused for size (over the dispatch limit, too large for one Mesh frame, or too large
+/// for the local IPC frame itself) gets an actionable localized hint; any other failure keeps
+/// the original message.
+fn team_chat_send_error(err: &tmate_client::ClientError, locale: tmate_i18n::Locale) -> String {
+    use tmate_client::ClientError;
+    let too_large = match err {
+        ClientError::Remote { code, message } => {
+            code == "payload_too_large" || message.contains("too large to replicate")
+        }
+        ClientError::Protocol(tmate_protocol::ProtocolError::FrameTooLarge(_)) => true,
+        _ => false,
+    };
+    if too_large {
+        return t(locale, TextKey::TeamChatMessageTooLarge).to_string();
+    }
+    err.to_string()
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_post_refused_for_size_shows_an_actionable_localized_hint() {
+        use tmate_client::ClientError;
+        use tmate_i18n::{Locale, TextKey, t};
+        let frame = ClientError::Remote {
+            code: "send_team_message".into(),
+            message: "team_message tmsg-1 is too large to replicate (25165824 bytes)".into(),
+        };
+        let dispatch = ClientError::Remote {
+            code: "payload_too_large".into(),
+            message: "Dispatch payload exceeds maximum size of 65536 bytes".into(),
+        };
+        // Larger still: refused by the client before it reaches the daemon.
+        let ipc = ClientError::Protocol(tmate_protocol::ProtocolError::FrameTooLarge(
+            64 * 1024 * 1024,
+        ));
+        for err in [&frame, &dispatch, &ipc] {
+            assert_eq!(
+                super::team_chat_send_error(err, Locale::ZhCn),
+                t(Locale::ZhCn, TextKey::TeamChatMessageTooLarge)
+            );
+            assert_eq!(
+                super::team_chat_send_error(err, Locale::En),
+                t(Locale::En, TextKey::TeamChatMessageTooLarge)
+            );
+        }
+        let src = include_str!("team_chat.rs");
+        let prod = &src[..src.find("#[cfg(test)]\nmod tests").unwrap()];
+        assert!(
+            prod.contains("this.team_chat_error = Some(team_chat_send_error(&err, this.locale));"),
+            "the composer must show the mapped send error"
+        );
+        for other in [
+            ClientError::Remote {
+                code: "team_not_found".into(),
+                message: "Team 'x' not found".into(),
+            },
+            ClientError::Protocol(tmate_protocol::ProtocolError::Eof),
+        ] {
+            assert_eq!(
+                super::team_chat_send_error(&other, Locale::En),
+                other.to_string()
+            );
+        }
+    }
+
     use super::{
         AnchorStep, CHAT_AVATAR_PALETTE_LEN, ChatAvatar, ChatSide, TEAM_CHAT_MAX_PAGE,
         TEAM_CHAT_PAGE_SIZE, TeamChatHistory, atomic_mention_backspace_range, avatar_initials,

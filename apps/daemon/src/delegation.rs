@@ -213,6 +213,7 @@ pub(crate) fn is_launch_dispatch_candidate(pane: &PaneRecord, origin: &DispatchO
     })
 }
 
+// COMPAT(sunset: v0.6.0, scope: l3, reason: N-1 owners drop `spawn`; the orphaned child is closed as delegation_unsupported)
 /// On the originating node: the owner created the child but dropped `spawn` (an N-1 owner that
 /// ignores the field). The pane has no parent link and would outlive the parent untracked, so it
 /// must be closed and reported as `delegation_unsupported` — with or without a task.

@@ -25,6 +25,12 @@ fn exe_name(stem: &str) -> String {
     format!("{stem}{}", std::env::consts::EXE_SUFFIX)
 }
 
+/// Whether a recorded upgrade target names the same version a daemon reports (either may carry
+/// a `v` prefix).
+fn same_version(recorded: &str, running: &str) -> bool {
+    recorded.trim().trim_start_matches('v') == running.trim().trim_start_matches('v')
+}
+
 fn resolve_bin_dirs() -> (PathBuf, PathBuf) {
     let old_dir = std::env::var("TMATE_COMPAT_OLD_BIN_DIR")
         .map(PathBuf::from)
@@ -274,18 +280,56 @@ impl IsolatedNode {
         }
     }
 
-    /// Waits until the detached restart helper has recorded the upgrade as healthy. Rolling back
-    /// before that races the helper: the rollback would validate `*.prev` against the previous
-    /// upgrade record and refuse with a checksum mismatch.
-    async fn wait_upgrade_completed(&self, timeout: Duration) {
+    /// `started_at` of the last recorded upgrade, taken before triggering the next one so
+    /// [`Self::wait_upgrade_completed`] accepts only that next upgrade's record
+    /// (`UpgradeStatus` carries no operation ID).
+    async fn last_upgrade_started_at(&self) -> Option<String> {
+        match tokio::time::timeout(
+            Duration::from_secs(5),
+            self.client().control_upgrade_status(None),
+        )
+        .await
+        {
+            Ok(Ok(L0Response::UpgradeStatus { started_at, .. })) => started_at,
+            _ => None,
+        }
+    }
+
+    /// Waits until the detached restart helper has recorded *this* upgrade (started after
+    /// `previous_started_at`, targeting `target_version` when the record names one) as healthy.
+    /// Rolling back before that races the helper: the rollback would validate `*.prev` against
+    /// the previous upgrade record and refuse with a checksum mismatch. Every status RPC is cut
+    /// at the same deadline as the wait itself.
+    async fn wait_upgrade_completed(
+        &self,
+        previous_started_at: Option<&str>,
+        target_version: &str,
+        timeout: Duration,
+    ) {
         let deadline = Instant::now() + timeout;
         let client = self.client();
         let mut last = None;
         loop {
-            if let Ok(resp) = client.control_upgrade_status(None).await {
-                if let L0Response::UpgradeStatus { phase, result, .. } = &resp
+            let left = deadline.saturating_duration_since(Instant::now());
+            if let Ok(Ok(resp)) =
+                tokio::time::timeout(left, client.control_upgrade_status(None)).await
+            {
+                if let L0Response::UpgradeStatus {
+                    phase,
+                    result,
+                    started_at,
+                    target_version: recorded_target,
+                    ..
+                } = &resp
                     && phase == "completed"
                     && result == "ok"
+                    && started_at
+                        .as_deref()
+                        .is_some_and(|s| !s.is_empty() && Some(s) != previous_started_at)
+                    && recorded_target
+                        .as_deref()
+                        .filter(|t| !t.is_empty())
+                        .is_none_or(|t| same_version(t, target_version))
                 {
                     return;
                 }
@@ -298,7 +342,10 @@ impl IsolatedNode {
                     self.read_log_tail(4096)
                 );
             }
-            tokio::time::sleep(Duration::from_millis(150)).await;
+            tokio::time::sleep(
+                Duration::from_millis(150).min(deadline.saturating_duration_since(Instant::now())),
+            )
+            .await;
         }
     }
 
@@ -646,6 +693,7 @@ async fn l0_stage_activate_upgrade_and_rollback_old_to_new() {
         .await
         .expect("scan pre-upgrade workspace");
 
+    let since = node.last_upgrade_started_at().await;
     let outcome = node
         .client()
         .upgrade_node(
@@ -664,7 +712,12 @@ async fn l0_stage_activate_upgrade_and_rollback_old_to_new() {
     let h_new = node.wait_new_pid(h_old.pid, Duration::from_secs(25)).await;
     assert_eq!(h_new.negotiated_l0, Some(tmate_protocol::l0::L0_VERSION));
 
-    node.wait_upgrade_completed(Duration::from_secs(25)).await;
+    node.wait_upgrade_completed(
+        since.as_deref(),
+        &h_new.app_version,
+        Duration::from_secs(25),
+    )
+    .await;
 
     // Mutate DB post-upgrade so we can confirm rollback restores the pre-upgrade DB snapshot.
     let post_ws = node.work_dir.join("post-upgrade-ws");
@@ -745,6 +798,7 @@ async fn l0_stage_activate_upgrade_and_rollback_new_to_old() {
         .await
         .expect("scan workspace before old -> new upgrade");
 
+    let since = node.last_upgrade_started_at().await;
     let outcome = node
         .client()
         .upgrade_node(
@@ -759,7 +813,12 @@ async fn l0_stage_activate_upgrade_and_rollback_new_to_old() {
     let h_new = node
         .wait_new_pid(h_start.pid, Duration::from_secs(25))
         .await;
-    node.wait_upgrade_completed(Duration::from_secs(25)).await;
+    node.wait_upgrade_completed(
+        since.as_deref(),
+        &h_new.app_version,
+        Duration::from_secs(25),
+    )
+    .await;
     assert_ne!(h_new.app_version, h_start.app_version);
 
     // State written under NEW only exists in the new-schema DB.
@@ -771,6 +830,7 @@ async fn l0_stage_activate_upgrade_and_rollback_new_to_old() {
         .await
         .expect("scan workspace under NEW");
 
+    let since = node.last_upgrade_started_at().await;
     let outcome = node
         .client()
         .upgrade_node(
@@ -784,7 +844,12 @@ async fn l0_stage_activate_upgrade_and_rollback_new_to_old() {
     assert!(outcome.succeeded, "upgrade new -> old failed: {outcome:?}");
 
     let h_old = node.wait_new_pid(h_new.pid, Duration::from_secs(25)).await;
-    node.wait_upgrade_completed(Duration::from_secs(25)).await;
+    node.wait_upgrade_completed(
+        since.as_deref(),
+        &h_old.app_version,
+        Duration::from_secs(25),
+    )
+    .await;
     assert_eq!(h_old.negotiated_l0, Some(tmate_protocol::l0::L0_VERSION));
     assert_eq!(
         h_old.app_version, h_start.app_version,

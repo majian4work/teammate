@@ -473,6 +473,7 @@ pub async fn run_runner_agent_bridge(
     let write_task = async move {
         while let Some(out) = rx.recv().await {
             let written = write_frame(&mut writer, &out.frame).await.is_ok();
+            // COMPAT(sunset: v0.6.0, scope: l2, reason: runners without CAP_AGENT_DELIVERY_ACK confirm on write; keep while such a runner can still be live)
             // Legacy runners only: confirm once written, else the lease returns to pending.
             if let Some(pending) = out.lease
                 && written

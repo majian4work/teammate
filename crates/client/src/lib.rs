@@ -1935,6 +1935,7 @@ impl TmateClient {
                 mentions: Vec::new(),
                 author: Some(author),
                 reply_to_message_id,
+                // COMPAT(sunset: v0.6.0, scope: l1, reason: pre-report tmated ignores `intent`; the hop guard keeps the post out of every terminal)
                 hop_depth: hop_depth.max(tmate_domain::MAX_TEAM_HOP_DEPTH),
                 intent: Some(intent),
                 reply_to_dispatch_id,

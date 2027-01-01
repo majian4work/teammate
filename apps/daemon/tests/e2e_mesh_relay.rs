@@ -271,7 +271,9 @@ async fn two_node_mesh_remote_pty_and_workspace_inspector() {
     let ota_out = client_a
         .upgrade_node(
             "server-b".to_string(),
-            tmate_protocol::UpdateSource::Auto,
+            // LocalCopy, not Auto: Auto may try the published release first, which a test
+            // must never download (offline runners, Windows CI).
+            tmate_protocol::UpdateSource::LocalCopy,
             Some(ota_src_dir.to_string_lossy().to_string()),
             None,
         )

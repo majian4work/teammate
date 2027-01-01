@@ -3393,6 +3393,7 @@ impl MeshSyncEngine {
         }
         // Never treat a remote runner's local socket path as local on another node.
         pane.runner_socket = None;
+        // COMPAT(sunset: v0.6.0, scope: l3, reason: N-1 peers replicate panes without workspace_id / wX / tY / pZ)
         // N-1 compatibility: an older remote daemon omits workspace_id / wX/tY/pZ
         // (deserialized as "" / 0). Preserve locally assigned hierarchy numbers instead of
         // wiping them back to 0.

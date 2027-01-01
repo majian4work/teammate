@@ -279,4 +279,3 @@ This log records every user-approved architectural or ownership change governed 
 - **Previous design**: `2026-12-31 — Non-interrupting Team Replies and Reliable Delivery` prohibited writing any characters to PTY for Team reports, leaving idle unattended agents waiting indefinitely until manual interaction or external polling.
 - **Reason**: Enables reliable unattended multi-agent workflows without losing human input protection (60s silence + empty-draft guard in Phase 1) while transitioning cleanly to zero-PTY native wakeup in Phase 2.
 - **Approver**: `@majian4work` (user: “那可不可以分两阶段。如果完全没有用户输入，先走pty解决一部分问题，这样在无人值守的时候，也不依赖定时巡检。然后第二阶段继续调用完全不依赖pty输入的方案？在0.5.0之前做完这些。”; confirmed `idle_silence_secs = 60`)
-

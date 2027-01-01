@@ -67,12 +67,13 @@ fi
 
 mkdir -p "$BIN_DIR"
 
-# Step 2: Prefer published GitHub Release archive when a release tag is configured.
+# Step 2: Prefer published GitHub Release archive when a release tag is configured. The server
+# bundle (`tmated`, `tmate`, `tmate-runner`) is named as in .github/workflows/release.yml.
 if [ -n "$RELEASE_TAG" ]; then
   if [ "$OS" = "windows" ]; then
-    ARCHIVE_NAME="teammate-${RELEASE_TAG}-${OS}-${ARCH}.zip"
+    ARCHIVE_NAME="tmate-server-${RELEASE_TAG}-${OS}-${ARCH}.zip"
   else
-    ARCHIVE_NAME="teammate-${RELEASE_TAG}-${OS}-${ARCH}.tar.gz"
+    ARCHIVE_NAME="tmate-server-${RELEASE_TAG}-${OS}-${ARCH}.tar.gz"
   fi
   DOWNLOAD_URL="https://github.com/${REPO_SLUG}/releases/download/${RELEASE_TAG}/${ARCHIVE_NAME}"
   TMP_DL="$(mktemp -d "${TMPDIR:-/tmp}/tmate-compat-dl-XXXXXX")"

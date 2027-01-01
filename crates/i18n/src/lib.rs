@@ -396,6 +396,7 @@ pub enum TextKey {
     TeamEmptyBannerHint,
     TeamChatEmptyNoMembers,
     TeamChatEmptyNoMessages,
+    TeamChatMessageTooLarge,
     TeamChainApproval,
     TeamConfirmDelete,
     TeamChainApprovalTooltip,
@@ -1674,6 +1675,12 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
         }
         (Locale::En, TextKey::TeamChatEmptyNoMessages) => "@mention a member to start.",
         (Locale::ZhCn, TextKey::TeamChatEmptyNoMessages) => "输入 @ 提及成员开始协作。",
+        (Locale::En, TextKey::TeamChatMessageTooLarge) => {
+            "Message too large to sync to other servers. Shorten it or split it into several messages."
+        }
+        (Locale::ZhCn, TextKey::TeamChatMessageTooLarge) => {
+            "消息过大，无法同步到其他服务器。请缩短内容或拆成多条发送。"
+        }
         (Locale::En, TextKey::TeamChainApproval) => "Chain approval",
         (Locale::ZhCn, TextKey::TeamChainApproval) => "链式审批",
 

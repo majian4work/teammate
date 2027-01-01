@@ -101,6 +101,12 @@ struct Mirror {
     empty_announcements: Vec<u64>,
 }
 
+/// Stream offset of a chunk's first byte, or `None` for a re-encoded screen snapshot longer than
+/// the stream end it reports (which the runner allows; it is never an increment).
+fn chunk_start(next_offset: u64, data: &[u8]) -> Option<u64> {
+    next_offset.checked_sub(data.len() as u64)
+}
+
 impl Mirror {
     fn new(pane: String) -> Self {
         Self {
@@ -124,14 +130,15 @@ impl Mirror {
             self.failed_catchups += 1;
             return;
         };
-        let caught_start = caught.next_offset - caught.data.len() as u64;
-        if caught.next_offset < self.offset || caught_start > self.offset {
-            // The runner no longer holds our end (restart or trimmed ring): the reply is a
-            // screen snapshot ending at its current end, so start over from it.
-            self.bytes = caught.data;
-        } else {
-            let skip = (self.offset - caught_start) as usize;
-            self.bytes.extend_from_slice(&caught.data[skip..]);
+        // A reply that is not a plain increment from our end (the stream went back, skipped
+        // ahead, or is a re-encoded screen snapshot that may be longer than the stream end)
+        // replaces the mirror: the runner no longer holds our end, so start over from it.
+        match chunk_start(caught.next_offset, &caught.data) {
+            Some(start) if caught.next_offset >= self.offset && start <= self.offset => {
+                let skip = (self.offset - start) as usize;
+                self.bytes.extend_from_slice(&caught.data[skip..]);
+            }
+            _ => self.bytes = caught.data,
         }
         self.offset = caught.next_offset;
         self.dirty = false;
@@ -145,7 +152,12 @@ impl Mirror {
         if empty {
             self.empty_announcements.push(chunk.next_offset);
         }
-        let start = chunk.next_offset - chunk.data.len() as u64;
+        let Some(start) = chunk_start(chunk.next_offset, &chunk.data) else {
+            // A snapshot longer than its stream end is never an increment.
+            self.bytes = chunk.data;
+            self.offset = chunk.next_offset;
+            return;
+        };
         if chunk.next_offset < self.offset {
             if empty && chunk.next_offset == 0 {
                 return;

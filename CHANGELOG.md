@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.5.0 (Unreleased)
+
+### Changes
+- **Team Chat refuses oversized messages**: a post too large to replicate as a single Mesh frame (measured after encoding) is rejected before it is stored, shown, or dispatched; Desktop keeps the text in the composer and asks you to shorten or split it.
+
 ## v0.4.0 (Unreleased — Breaking)
 
 ### Breaking Changes
