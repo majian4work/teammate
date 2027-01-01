@@ -89,6 +89,9 @@ impl AssetSource for TmateAssets {
     }
 }
 
+/// How long a normal exit waits for the newest UI prefs snapshot to reach disk.
+const PREFS_EXIT_FLUSH: std::time::Duration = std::time::Duration::from_millis(800);
+
 fn main() {
     if let Some(arg) = std::env::args().nth(1)
         && (arg == "--version" || arg == "-V")
@@ -106,6 +109,12 @@ fn main() {
             #[cfg(target_os = "macos")]
             set_macos_dock_icon(TEAMMATE_MACOS_ICON_PNG);
             cx.activate(true);
+            // Runs synchronously on quit, before GPUI's own short shutdown wait.
+            cx.on_app_quit(|_| {
+                tmate_desktop::flush_ui_prefs(PREFS_EXIT_FLUSH);
+                async {}
+            })
+            .detach();
 
             let (display_id, window_bounds) =
                 tmate_desktop::window_state::resolve_initial_window_placement(cx);
@@ -158,4 +167,6 @@ fn main() {
             })
             .detach_and_log_err(cx);
         });
+    // Platforms whose event loop returns without running quit handlers.
+    tmate_desktop::flush_ui_prefs(PREFS_EXIT_FLUSH);
 }

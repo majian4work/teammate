@@ -1,6 +1,39 @@
 use crate::*;
 
+/// The `updated_at` stamp for an owner-side update of an existing workspace record: the wall
+/// clock, but always strictly after the previous stamp, so a wall clock stepped back (NTP)
+/// never makes a valid update look older to mirrors and Desktop, which drop older records.
+pub(crate) fn next_monotonic_updated_at(prev: DateTime<Utc>) -> DateTime<Utc> {
+    monotonic_after(prev, Utc::now())
+}
+
+fn monotonic_after(prev: DateTime<Utc>, now: DateTime<Utc>) -> DateTime<Utc> {
+    now.max(prev + chrono::Duration::milliseconds(1))
+}
+
 impl TmatedEngine {
+    /// Owner-side update of an existing workspace: re-read, change (`update` returns whether
+    /// anything changed; it is then stamped with [`next_monotonic_updated_at`]), persist and
+    /// append the `"workspace"` causal event all in one storage transaction, so concurrent
+    /// owner updates (rename, lead/name sync, layout, settings) never act on a stale copy.
+    /// Skips the write if the record is no longer owned by `primary_server_id`.
+    /// `update` runs under the store lock: read everything it needs beforehand.
+    pub(crate) fn update_local_workspace(
+        &self,
+        workspace_id: &str,
+        primary_server_id: &str,
+        update: impl FnOnce(&mut tmate_domain::WorkspaceRecord) -> bool,
+    ) -> Result<Option<(tmate_domain::WorkspaceRecord, bool)>, tmate_storage::StorageError> {
+        self.store
+            .update_workspace_atomic(workspace_id, Some(&self.node_id), |ws| {
+                if ws.primary_server_id != primary_server_id || !update(ws) {
+                    return false;
+                }
+                ws.updated_at = next_monotonic_updated_at(ws.updated_at);
+                true
+            })
+    }
+
     /// Persist an owner-local workspace record and append a `"workspace"` causal event.
     pub(crate) fn persist_local_workspace(
         &self,
@@ -383,6 +416,62 @@ impl TmatedEngine {
         }
     }
 
+    /// Merge a scan of `existing`'s root into its latest stored record, atomically. Refused
+    /// (the scan handed back) when the stored root no longer matches the scanned one: a Lead
+    /// `cd` committed after `existing` was picked, and the stale scan must not move the
+    /// workspace back nor restore its old unpinned name.
+    pub(crate) fn merge_scan_into_local_workspace(
+        &self,
+        existing: &tmate_domain::WorkspaceRecord,
+        scanned: tmate_domain::WorkspaceRecord,
+        explicit_name: bool,
+    ) -> ScanMerge {
+        let target = tmate_storage::Store::normalize_workspace_path(&scanned.root_path);
+        let mut scanned = Some(scanned);
+        let merged =
+            self.update_local_workspace(&existing.id, &existing.primary_server_id, |cur| {
+                if tmate_storage::Store::normalize_workspace_path(&cur.root_path) != target {
+                    return false;
+                }
+                let Some(mut next) = scanned.take() else {
+                    return false;
+                };
+                next.id = std::mem::take(&mut cur.id);
+                next.workspace_num = cur.workspace_num;
+                next.primary_server_id = std::mem::take(&mut cur.primary_server_id);
+                next.lead_pane_id = cur.lead_pane_id.take();
+                next.auto_checkpoint_enabled = cur.auto_checkpoint_enabled;
+                next.tab_layouts = std::mem::take(&mut cur.tab_layouts);
+                if explicit_name {
+                    next.name_pinned = true;
+                } else {
+                    next.name_pinned = cur.name_pinned;
+                    if cur.name_pinned {
+                        next.name = std::mem::take(&mut cur.name);
+                    }
+                }
+                next.extra = std::mem::take(&mut cur.extra);
+                next.updated_at = cur.updated_at;
+                *cur = next;
+                true
+            });
+        match merged {
+            Ok(Some((ws, true))) => ScanMerge::Merged(ws),
+            // Still ours, so the merge itself declined: the root moved.
+            Ok(Some((ws, false))) => match scanned {
+                Some(scanned) if ws.primary_server_id == existing.primary_server_id => {
+                    ScanMerge::RootMoved(scanned)
+                }
+                _ => ScanMerge::Response(Box::new(not_workspace_owner(&ws))),
+            },
+            Ok(None) => ScanMerge::Response(Box::new(ClientResponse::Error {
+                code: "not_found".into(),
+                message: format!("workspace {} not found", existing.id),
+            })),
+            Err(e) => ScanMerge::Response(Box::new(err_resp("storage", e))),
+        }
+    }
+
     pub(crate) fn handle_scan_workspace(
         &self,
         server_id: String,
@@ -403,25 +492,58 @@ impl TmatedEngine {
             .is_some();
         match scan_workspace(&server_id, &root_path, name) {
             Ok(mut ws) => {
-                if let Some(existing) = self.pick_workspace_for_path(&server_id, &ws.root_path) {
-                    ws.id = existing.id;
-                    ws.workspace_num = existing.workspace_num;
-                    ws.lead_pane_id = existing.lead_pane_id;
-                    ws.auto_checkpoint_enabled = existing.auto_checkpoint_enabled;
-                    ws.tab_layouts = existing.tab_layouts;
-                    if explicit_name {
-                        ws.name_pinned = true;
+                // A concurrent Lead `cd` may move the picked workspace away from the scanned
+                // root before the merge commits: pick again from the latest state, exactly as
+                // if the scan had run after the `cd`.
+                let mut attempts = 0;
+                loop {
+                    let existing = self.pick_workspace_for_path(&server_id, &ws.root_path);
+                    if let Some(existing) = existing
+                        .as_ref()
+                        .filter(|e| self.is_local_server_id(&e.primary_server_id))
+                    {
+                        match self.merge_scan_into_local_workspace(existing, ws, explicit_name) {
+                            ScanMerge::Merged(merged) => ws = merged,
+                            ScanMerge::RootMoved(scanned) if attempts < 3 => {
+                                attempts += 1;
+                                ws = scanned;
+                                continue;
+                            }
+                            ScanMerge::RootMoved(_) => {
+                                return ClientResponse::Error {
+                                    code: "busy".into(),
+                                    message: format!(
+                                        "workspace {} keeps moving away from {root_path}",
+                                        existing.id
+                                    ),
+                                };
+                            }
+                            ScanMerge::Response(resp) => return *resp,
+                        }
+                    } else if let Some(existing) = existing {
+                        ws.id = existing.id;
+                        ws.workspace_num = existing.workspace_num;
+                        ws.lead_pane_id = existing.lead_pane_id;
+                        ws.auto_checkpoint_enabled = existing.auto_checkpoint_enabled;
+                        ws.tab_layouts = existing.tab_layouts;
+                        if explicit_name {
+                            ws.name_pinned = true;
+                        } else {
+                            ws.name_pinned = existing.name_pinned;
+                            if existing.name_pinned {
+                                ws.name = existing.name;
+                            }
+                        }
+                        if let Err(e) = self.persist_local_workspace(&ws) {
+                            return err_resp("storage", e);
+                        }
                     } else {
-                        ws.name_pinned = existing.name_pinned;
-                        if existing.name_pinned {
-                            ws.name = existing.name;
+                        ws.workspace_num = self.store.alloc_workspace_num(&server_id).unwrap_or(1);
+                        if let Err(e) = self.persist_local_workspace(&ws) {
+                            return err_resp("storage", e);
                         }
                     }
-                } else {
-                    ws.workspace_num = self.store.alloc_workspace_num(&server_id).unwrap_or(1);
-                }
-                if let Err(e) = self.persist_local_workspace(&ws) {
-                    return err_resp("storage", e);
+                    break;
                 }
                 self.emit_event(
                     "workspace.scanned",
@@ -441,7 +563,7 @@ impl TmatedEngine {
         enabled: bool,
         is_forwarded: bool,
     ) -> ClientResponse {
-        let Ok(Some(mut ws)) = self.store.get_workspace(&workspace_id) else {
+        let Ok(Some(ws)) = self.store.get_workspace(&workspace_id) else {
             return ClientResponse::Error {
                 code: "not_found".into(),
                 message: format!("workspace {workspace_id} not found"),
@@ -464,11 +586,20 @@ impl TmatedEngine {
             }
             return remote_resp;
         }
-        ws.auto_checkpoint_enabled = enabled;
-        ws.updated_at = Utc::now();
-        if let Err(e) = self.persist_local_workspace(&ws) {
-            return err_resp("storage", e);
-        }
+        let ws = match self.update_local_workspace(&workspace_id, &ws.primary_server_id, |ws| {
+            ws.auto_checkpoint_enabled = enabled;
+            true
+        }) {
+            Ok(Some((ws, true))) => ws,
+            Ok(Some((ws, false))) => return not_workspace_owner(&ws),
+            Ok(None) => {
+                return ClientResponse::Error {
+                    code: "not_found".into(),
+                    message: format!("workspace {workspace_id} not found"),
+                };
+            }
+            Err(e) => return err_resp("storage", e),
+        };
         self.emit_event(
             "workspace.checkpoint_policy",
             &ws.id,
@@ -1126,42 +1257,51 @@ impl TmatedEngine {
         if workspace_id.trim().is_empty() {
             return;
         }
-        let Ok(Some(mut ws)) = self.store.get_workspace(workspace_id) else {
+        let Ok(Some(ws)) = self.store.get_workspace(workspace_id) else {
             return;
         };
         if !self.is_local_server_id(&ws.primary_server_id) {
             return;
         }
         let all_panes = self.store.list_panes().unwrap_or_default();
-        let elected_lead = Self::elect_lead_pane_for_workspace(
-            ws.lead_pane_id.as_deref(),
-            &all_panes,
-            workspace_id,
-        );
-        let next_lead_id = elected_lead.as_ref().map(|p| p.id.clone());
-        let next_root_path = elected_lead
-            .as_ref()
-            .map(|p| canonicalize_workspace_root_path(&p.working_dir))
-            .filter(|d| !d.is_empty())
-            .unwrap_or_else(|| ws.root_path.clone());
-        let next_name = if ws.name_pinned {
-            ws.name.clone()
-        } else {
-            tmate_domain::compute_local_workspace_auto_name(&next_root_path)
+        let ws = match self.update_local_workspace(workspace_id, &ws.primary_server_id, |ws| {
+            let elected_lead = Self::elect_lead_pane_for_workspace(
+                ws.lead_pane_id.as_deref(),
+                &all_panes,
+                workspace_id,
+            );
+            let next_lead_id = elected_lead.as_ref().map(|p| p.id.clone());
+            let next_root_path = elected_lead
+                .as_ref()
+                .map(|p| canonicalize_workspace_root_path(&p.working_dir))
+                .filter(|d| !d.is_empty())
+                .unwrap_or_else(|| ws.root_path.clone());
+            let next_name = if ws.name_pinned {
+                ws.name.clone()
+            } else {
+                tmate_domain::compute_local_workspace_auto_name(&next_root_path)
+            };
+            if ws.lead_pane_id == next_lead_id
+                && ws.root_path == next_root_path
+                && ws.name == next_name
+            {
+                return false;
+            }
+            ws.lead_pane_id = next_lead_id;
+            ws.root_path = next_root_path;
+            ws.name = next_name;
+            true
+        }) {
+            Ok(Some((ws, true))) => ws,
+            Ok(_) => return,
+            Err(e) => {
+                tracing::warn!(
+                    workspace_id,
+                    "failed to persist workspace lead/root/name: {e}"
+                );
+                return;
+            }
         };
-
-        if ws.lead_pane_id == next_lead_id && ws.root_path == next_root_path && ws.name == next_name
-        {
-            return;
-        }
-        ws.lead_pane_id = next_lead_id;
-        ws.root_path = next_root_path;
-        ws.name = next_name;
-        ws.updated_at = Utc::now();
-        if let Err(e) = self.persist_local_workspace(&ws) {
-            tracing::warn!(workspace_id = %ws.id, "failed to persist workspace lead/root/name: {e}");
-            return;
-        }
         self.emit_event(
             "workspace.updated",
             &ws.id,
@@ -1197,7 +1337,7 @@ impl TmatedEngine {
         name: Option<String>,
         is_forwarded: bool,
     ) -> ClientResponse {
-        let Ok(Some(mut ws)) = self.store.get_workspace(&workspace_id) else {
+        let Ok(Some(ws)) = self.store.get_workspace(&workspace_id) else {
             return ClientResponse::Error {
                 code: "not_found".into(),
                 message: format!("workspace {workspace_id} not found"),
@@ -1252,36 +1392,48 @@ impl TmatedEngine {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToString::to_string);
+        let all_panes = if trimmed.is_none() {
+            self.store.list_panes().unwrap_or_default()
+        } else {
+            Vec::new()
+        };
 
-        match trimmed {
-            Some(pinned) => {
-                ws.name = pinned;
-                ws.name_pinned = true;
+        let ws = match self.update_local_workspace(&workspace_id, &ws.primary_server_id, |ws| {
+            match trimmed {
+                Some(pinned) => {
+                    ws.name = pinned;
+                    ws.name_pinned = true;
+                }
+                None => {
+                    ws.name_pinned = false;
+                    let lead = Self::elect_lead_pane_for_workspace(
+                        ws.lead_pane_id.as_deref(),
+                        &all_panes,
+                        &ws.id,
+                    );
+                    ws.lead_pane_id = lead.as_ref().map(|p| p.id.clone());
+                    let effective_dir = lead
+                        .as_ref()
+                        .map(|p| p.working_dir.trim())
+                        .filter(|d| !d.is_empty())
+                        .unwrap_or(ws.root_path.as_str())
+                        .to_string();
+                    ws.root_path = effective_dir.clone();
+                    ws.name = tmate_domain::compute_local_workspace_auto_name(&effective_dir);
+                }
             }
-            None => {
-                ws.name_pinned = false;
-                let all_panes = self.store.list_panes().unwrap_or_default();
-                let lead = Self::elect_lead_pane_for_workspace(
-                    ws.lead_pane_id.as_deref(),
-                    &all_panes,
-                    &ws.id,
-                );
-                ws.lead_pane_id = lead.as_ref().map(|p| p.id.clone());
-                let effective_dir = lead
-                    .as_ref()
-                    .map(|p| p.working_dir.trim())
-                    .filter(|d| !d.is_empty())
-                    .unwrap_or(ws.root_path.as_str())
-                    .to_string();
-                ws.root_path = effective_dir.clone();
-                ws.name = tmate_domain::compute_local_workspace_auto_name(&effective_dir);
+            true
+        }) {
+            Ok(Some((ws, true))) => ws,
+            Ok(Some((ws, false))) => return not_workspace_owner(&ws),
+            Ok(None) => {
+                return ClientResponse::Error {
+                    code: "not_found".into(),
+                    message: format!("workspace {workspace_id} not found"),
+                };
             }
-        }
-        ws.updated_at = Utc::now();
-
-        if let Err(e) = self.persist_local_workspace(&ws) {
-            return err_resp("storage", e);
-        }
+            Err(e) => return err_resp("storage", e),
+        };
         self.emit_event(
             "workspace.renamed",
             &ws.id,
@@ -1296,6 +1448,25 @@ impl TmatedEngine {
             }),
         );
         ClientResponse::Workspace(ws)
+    }
+}
+
+/// Outcome of [`TmatedEngine::merge_scan_into_local_workspace`].
+pub(crate) enum ScanMerge {
+    Merged(tmate_domain::WorkspaceRecord),
+    /// The workspace moved off the scanned root meanwhile; the scan is handed back.
+    RootMoved(tmate_domain::WorkspaceRecord),
+    Response(Box<ClientResponse>),
+}
+
+/// The owner of `ws` changed while an owner-side update was being applied.
+pub(crate) fn not_workspace_owner(ws: &tmate_domain::WorkspaceRecord) -> ClientResponse {
+    ClientResponse::Error {
+        code: "not_workspace_owner".into(),
+        message: format!(
+            "workspace '{}' is owned by '{}' which is not reachable",
+            ws.id, ws.primary_server_id
+        ),
     }
 }
 
@@ -1327,6 +1498,106 @@ mod tests {
     use super::*;
     use crate::DaemonConfig;
     use tmate_domain::WorkspaceRecord;
+
+    #[test]
+    fn monotonic_stamp_follows_the_clock_but_never_goes_back() {
+        let t0 = Utc::now();
+        let later = t0 + chrono::Duration::seconds(5);
+        assert_eq!(monotonic_after(t0, later), later);
+        // Wall clock stepped back an hour, or still on the same millisecond.
+        let rolled_back = t0 - chrono::Duration::hours(1);
+        assert_eq!(
+            monotonic_after(t0, rolled_back),
+            t0 + chrono::Duration::milliseconds(1)
+        );
+        assert_eq!(
+            monotonic_after(t0, t0),
+            t0 + chrono::Duration::milliseconds(1)
+        );
+    }
+
+    /// An owner whose wall clock stepped back (record stamped "in the future") still stamps
+    /// every update of an existing workspace strictly after the previous one.
+    #[tokio::test]
+    async fn owner_workspace_updates_stay_monotonic_after_a_wall_clock_step_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = DaemonConfig {
+            data_dir: dir.path().to_path_buf(),
+            config_dir: dir.path().to_path_buf(),
+            ipc_endpoint: dir.path().join("tm.sock").to_string_lossy().into_owned(),
+            mesh_listen_addr: "127.0.0.1:0".to_string(),
+            sandbox_mode: true,
+            node_name: Some("wsclock-test".to_string()),
+            runner_binary: None,
+            repo_root_hint: None,
+        };
+        let engine = TmatedEngine::initialize(cfg).await.unwrap();
+        let node_id = engine.node_id.clone();
+        let ahead = Utc::now() + chrono::Duration::hours(1);
+        engine
+            .store
+            .upsert_workspace(&WorkspaceRecord {
+                id: "ws-clock".into(),
+                workspace_num: 1,
+                name: "alpha".into(),
+                primary_server_id: node_id.clone(),
+                root_path: "/tmp/alpha".into(),
+                updated_at: ahead,
+                ..Default::default()
+            })
+            .unwrap();
+        engine
+            .store
+            .upsert_pane(&PaneRecord {
+                id: "pane-clock".into(),
+                workspace_id: "ws-clock".into(),
+                workspace_num: 1,
+                tab_num: 1,
+                pane_num: 1,
+                server_id: node_id.clone(),
+                working_dir: "/tmp/beta".into(),
+                status: PaneStatus::Running,
+                ..Default::default()
+            })
+            .unwrap();
+        let stamp = || {
+            engine
+                .store
+                .get_workspace("ws-clock")
+                .unwrap()
+                .unwrap()
+                .updated_at
+        };
+
+        engine.sync_workspace_auto_name_on_owner("ws-clock", "test_clock");
+        let after_sync = stamp();
+        assert_eq!(
+            engine
+                .store
+                .get_workspace("ws-clock")
+                .unwrap()
+                .unwrap()
+                .name,
+            "beta"
+        );
+        assert!(after_sync > ahead, "lead/name sync went back in time");
+
+        let resp = engine
+            .handle_rename_workspace("ws-clock".into(), Some("renamed".into()), false)
+            .await;
+        assert!(matches!(resp, ClientResponse::Workspace(ref w) if w.name == "renamed"));
+        let after_rename = stamp();
+        assert!(after_rename > after_sync, "rename went back in time");
+
+        let resp = engine
+            .handle_set_auto_checkpoint("ws-clock".into(), true, false)
+            .await;
+        assert!(matches!(resp, ClientResponse::Workspace(_)));
+        assert!(
+            stamp() > after_rename,
+            "auto-checkpoint toggle went back in time"
+        );
+    }
 
     #[tokio::test]
     async fn owner_auto_name_tracks_lead_cwd_and_respects_pin_and_reset() {
@@ -2023,5 +2294,93 @@ mod tests {
             "unresolved remote wN must not be forwarded to the peer"
         );
         accept_task.abort();
+    }
+
+    /// Fixed interleaving on a real SQLite store: a scan picks `ws` at `/repo/old`, then a Lead
+    /// `cd` commits `/repo/new` before the scan merges. The late scan must not move the
+    /// workspace back nor restore the old unpinned name; a fresh scan picks from the latest
+    /// state instead.
+    #[tokio::test]
+    async fn late_scan_never_reverts_a_concurrent_lead_cd() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let (old_root, new_root) = (repo.join("old"), repo.join("new"));
+        std::fs::create_dir_all(&old_root).unwrap();
+        std::fs::create_dir_all(&new_root).unwrap();
+        let (old_root, new_root) = (
+            old_root.to_string_lossy().into_owned(),
+            new_root.to_string_lossy().into_owned(),
+        );
+        let cfg = DaemonConfig {
+            data_dir: dir.path().to_path_buf(),
+            config_dir: dir.path().to_path_buf(),
+            ipc_endpoint: dir.path().join("tm.sock").to_string_lossy().into_owned(),
+            mesh_listen_addr: "127.0.0.1:0".to_string(),
+            sandbox_mode: true,
+            node_name: Some("wsscan-test".to_string()),
+            runner_binary: None,
+            repo_root_hint: None,
+        };
+        let engine = TmatedEngine::initialize(cfg).await.unwrap();
+        let node_id = engine.node_id.clone();
+        engine
+            .store
+            .upsert_workspace(&WorkspaceRecord {
+                id: "ws-scan".into(),
+                workspace_num: 1,
+                name: "old".into(),
+                primary_server_id: node_id.clone(),
+                root_path: old_root.clone(),
+                ..Default::default()
+            })
+            .unwrap();
+
+        // 1. The scan picks the workspace at the old root ...
+        let scanned = scan_workspace(&node_id, &old_root, None).unwrap();
+        let picked = engine
+            .pick_workspace_for_path(&node_id, &scanned.root_path)
+            .expect("picked at the old root");
+        // 2. ... then the Lead `cd` commits first ...
+        let cd = engine
+            .update_local_workspace("ws-scan", &node_id, |cur| {
+                cur.root_path = new_root.clone();
+                cur.name = "new".into();
+                true
+            })
+            .unwrap();
+        assert!(matches!(cd, Some((_, true))));
+        let after_cd = engine.store.get_workspace("ws-scan").unwrap().unwrap();
+        // 3. ... and the late scan merge is abandoned without touching the record.
+        assert!(matches!(
+            engine.merge_scan_into_local_workspace(&picked, scanned, false),
+            ScanMerge::RootMoved(_)
+        ));
+        let stored = engine.store.get_workspace("ws-scan").unwrap().unwrap();
+        assert_eq!(stored.root_path, new_root);
+        assert_eq!(stored.name, "new");
+        assert_eq!(stored.updated_at, after_cd.updated_at);
+
+        // A scan of the new root (trailing separator normalized) still merges in place.
+        let rescanned = scan_workspace(&node_id, format!("{new_root}/"), None).unwrap();
+        assert!(matches!(
+            engine.merge_scan_into_local_workspace(&after_cd, rescanned, false),
+            ScanMerge::Merged(ws) if ws.id == "ws-scan"
+                && tmate_storage::Store::normalize_workspace_path(&ws.root_path) == new_root
+        ));
+
+        // The full handler re-picks from the latest state: the old root becomes its own
+        // workspace and `ws-scan` stays at the new root.
+        let ClientResponse::Workspace(old) =
+            engine.handle_scan_workspace(node_id.clone(), old_root.clone(), None)
+        else {
+            panic!("scan of the old root failed");
+        };
+        assert_ne!(old.id, "ws-scan");
+        assert_eq!(old.root_path, old_root);
+        let stored = engine.store.get_workspace("ws-scan").unwrap().unwrap();
+        assert_eq!(
+            tmate_storage::Store::normalize_workspace_path(&stored.root_path),
+            new_root
+        );
     }
 }

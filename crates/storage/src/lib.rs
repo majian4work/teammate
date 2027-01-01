@@ -1341,7 +1341,7 @@ impl Store {
     }
 
     // --- Workspaces & Smallest-Free Hierarchy Addressing (wX / tY / pZ) ---
-    fn normalize_workspace_path(path: &str) -> String {
+    pub fn normalize_workspace_path(path: &str) -> String {
         let trimmed = path.trim();
         let stripped = trimmed.trim_end_matches(['/', '\\']);
         if stripped.is_empty() && !trimmed.is_empty() {
@@ -1720,6 +1720,47 @@ impl Store {
         Ok(())
     }
 
+    /// Owner-side read-modify-write of workspace `id` in ONE IMMEDIATE transaction: re-read the
+    /// stored record, let `update` change it in place (returning whether to write), then write
+    /// the row and, with `causal_origin`, append its `"workspace"` causal event. Concurrent
+    /// updates are serialized, so none is computed from, or overwrites, a stale copy.
+    /// `update` runs under the store lock and must not call back into the store.
+    /// Returns `None` when the workspace does not exist, else the (possibly unchanged) record
+    /// and whether it was written.
+    pub fn update_workspace_atomic(
+        &self,
+        id: &str,
+        causal_origin: Option<&str>,
+        update: impl FnOnce(&mut WorkspaceRecord) -> bool,
+    ) -> Result<Option<(WorkspaceRecord, bool)>, StorageError> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let raw: Option<String> = tx
+            .query_row(
+                "SELECT payload_json FROM workspaces WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(raw) = raw else {
+            return Ok(None);
+        };
+        let mut ws: WorkspaceRecord = serde_json::from_str(&raw)?;
+        if !update(&mut ws) {
+            return Ok(Some((ws, false)));
+        }
+        let json = serde_json::to_string(&ws)?;
+        tx.execute(
+            "INSERT OR REPLACE INTO workspaces (id, payload_json, updated_at) VALUES (?1, ?2, ?3)",
+            params![ws.id, json, ws.updated_at.to_rfc3339()],
+        )?;
+        if let Some(origin) = causal_origin {
+            Self::append_local_causal_event_locked(&tx, origin, "workspace", &ws.id, &json)?;
+        }
+        tx.commit()?;
+        Ok(Some((ws, true)))
+    }
+
     pub fn delete_workspace(&self, id: &str) -> Result<bool, StorageError> {
         let conn = self.conn.lock().expect("store mutex poisoned");
         let existing_num = conn
@@ -1905,7 +1946,8 @@ impl Store {
         Ok(true)
     }
 
-    /// Workspace counterpart of [`Self::upsert_mirror_pane_unless_deleted`].
+    /// Workspace counterpart of [`Self::upsert_mirror_pane_unless_deleted`]; additionally a
+    /// record strictly older (`updated_at`) than the stored mirror is not written.
     pub fn upsert_mirror_workspace_unless_deleted(
         &self,
         ws: &WorkspaceRecord,
@@ -1927,6 +1969,11 @@ impl Store {
         if let Some(existing) =
             Self::load_payload_locked::<WorkspaceRecord>(conn, "workspaces", &ws.id)?
         {
+            // Only the owner stamps `updated_at`: a late event or snapshot strictly older than
+            // the stored mirror (e.g. from before a confirmed rename) never rolls it back.
+            if ws.updated_at < existing.updated_at {
+                return Ok(false);
+            }
             merge_missing_extra(&mut merged.extra, existing.extra);
         }
         let json = serde_json::to_string(&merged)?;
@@ -5731,6 +5778,159 @@ mod tests {
         assert_eq!(pane.extra.get("other"), Some(&serde_json::json!(1)));
         let ws = store.get_workspace("ws-1").unwrap().unwrap();
         assert_eq!(ws.extra.get("future_ws"), Some(&serde_json::json!(true)));
+    }
+
+    #[test]
+    fn atomic_workspace_update_writes_row_and_event_together_or_not_at_all() {
+        let store = Store::open_in_memory().unwrap();
+        let mut ws = lifecycle_ws("ws-1");
+        ws.name = "old".into();
+        store.upsert_workspace(&ws).unwrap();
+        let events = |s: &Store| {
+            s.list_causal_events_of_type_after("workspace", 0)
+                .unwrap()
+                .len()
+        };
+
+        assert!(
+            store
+                .update_workspace_atomic("ws-missing", Some("me"), |_| true)
+                .unwrap()
+                .is_none()
+        );
+        // Declined: nothing written.
+        let (seen, written) = store
+            .update_workspace_atomic("ws-1", Some("me"), |ws| {
+                ws.name = "ignored".into();
+                false
+            })
+            .unwrap()
+            .unwrap();
+        assert!(!written);
+        assert_eq!(seen.name, "ignored");
+        assert_eq!(store.get_workspace("ws-1").unwrap().unwrap().name, "old");
+        assert_eq!(events(&store), 0);
+
+        // The causal append fails: the row change is rolled back with it.
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "CREATE TEMP TRIGGER fail_ws_event BEFORE INSERT ON causal_events
+                 BEGIN SELECT RAISE(ABORT, 'injected'); END;",
+            )
+            .unwrap();
+        assert!(
+            store
+                .update_workspace_atomic("ws-1", Some("me"), |ws| {
+                    ws.name = "new".into();
+                    true
+                })
+                .is_err()
+        );
+        assert_eq!(store.get_workspace("ws-1").unwrap().unwrap().name, "old");
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute_batch("DROP TRIGGER fail_ws_event;")
+            .unwrap();
+
+        let (ws, written) = store
+            .update_workspace_atomic("ws-1", Some("me"), |ws| {
+                ws.name = "new".into();
+                true
+            })
+            .unwrap()
+            .unwrap();
+        assert!(written);
+        assert_eq!(store.get_workspace("ws-1").unwrap().unwrap(), ws);
+        let logged = store
+            .list_causal_events_of_type_after("workspace", 0)
+            .unwrap();
+        assert_eq!(logged.len(), 1);
+        let payload: WorkspaceRecord = serde_json::from_str(&logged[0].1.payload_json).unwrap();
+        assert_eq!(payload.name, "new");
+    }
+
+    #[test]
+    fn late_older_workspace_mirrors_never_roll_back_a_newer_rename() {
+        let store = Store::open_in_memory().unwrap();
+        let t0 = chrono::Utc::now();
+        let mut old = lifecycle_ws("ws-1");
+        old.name = "old".into();
+        old.updated_at = t0;
+        let mut renamed = old.clone();
+        renamed.name = "new".into();
+        renamed.name_pinned = true;
+        renamed.updated_at = t0 + chrono::Duration::seconds(1);
+        assert!(
+            store
+                .upsert_mirror_workspace_unless_deleted(&renamed, Some("owner"))
+                .unwrap()
+        );
+        // A snapshot taken before the rename arrives late.
+        assert!(
+            !store
+                .upsert_mirror_workspace_unless_deleted(&old, Some("owner"))
+                .unwrap()
+        );
+        assert_eq!(store.get_workspace("ws-1").unwrap().unwrap().name, "new");
+
+        // A late replicated `workspace` event: stored (the log advances) but not projected.
+        let event = |seq: u64, ws: &WorkspaceRecord| CausalEvent {
+            origin_node_id: "owner".into(),
+            origin_seq: seq,
+            hlc: HlcTimestamp {
+                wall_ms: seq as i64,
+                logical: 0,
+                node_id: "owner".into(),
+            },
+            entity_type: "workspace".into(),
+            entity_id: ws.id.clone(),
+            payload_json: serde_json::to_string(ws).unwrap(),
+            extra: Default::default(),
+        };
+        assert_eq!(
+            store
+                .apply_remote_mirror_event(
+                    &event(1, &old),
+                    MirrorRecord::Workspace(&old),
+                    Some("owner"),
+                )
+                .unwrap(),
+            Some(false)
+        );
+        let ws = store.get_workspace("ws-1").unwrap().unwrap();
+        assert_eq!((ws.name.as_str(), ws.name_pinned), ("new", true));
+
+        // Same-stamp and newer records still update the mirror.
+        let mut same = renamed.clone();
+        same.root_path = "/tmp/same".into();
+        assert!(
+            store
+                .upsert_mirror_workspace_unless_deleted(&same, Some("owner"))
+                .unwrap()
+        );
+        let mut newer = same.clone();
+        newer.name = "newer".into();
+        newer.updated_at = renamed.updated_at + chrono::Duration::seconds(1);
+        assert_eq!(
+            store
+                .apply_remote_mirror_event(
+                    &event(2, &newer),
+                    MirrorRecord::Workspace(&newer),
+                    Some("owner"),
+                )
+                .unwrap(),
+            Some(true)
+        );
+        let ws = store.get_workspace("ws-1").unwrap().unwrap();
+        assert_eq!(
+            (ws.name.as_str(), ws.root_path.as_str()),
+            ("newer", "/tmp/same")
+        );
     }
 
     #[test]

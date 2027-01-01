@@ -119,16 +119,7 @@ impl TmateApp {
                         if let Some(ref owner_id) = owner_server_id {
                             this.rename_workspace_unsupported_owners.remove(owner_id);
                         }
-                        if let Some(existing) = this
-                            .snapshot
-                            .workspaces
-                            .iter_mut()
-                            .find(|w| w.id == updated_id)
-                        {
-                            *existing = updated;
-                        } else {
-                            this.snapshot.workspaces.push(updated);
-                        }
+                        Self::upsert_confirmed_workspace(&mut this.snapshot.workspaces, updated);
                         this.alias_migration_retry_after.remove(&updated_id);
                         if this.session_group_aliases.remove(&updated_id).is_some() {
                             this.persist_ui_prefs();
@@ -236,16 +227,10 @@ impl TmateApp {
                     match res {
                         Ok(updated) => {
                             this.rename_workspace_unsupported_owners.remove(&owner_id);
-                            if let Some(existing) = this
-                                .snapshot
-                                .workspaces
-                                .iter_mut()
-                                .find(|w| w.id == updated.id)
-                            {
-                                *existing = updated;
-                            } else {
-                                this.snapshot.workspaces.push(updated);
-                            }
+                            Self::upsert_confirmed_workspace(
+                                &mut this.snapshot.workspaces,
+                                updated,
+                            );
                             this.alias_migration_retry_after.remove(&ws_id);
                             if this.session_group_aliases.remove(&ws_id).is_some() {
                                 this.persist_ui_prefs();

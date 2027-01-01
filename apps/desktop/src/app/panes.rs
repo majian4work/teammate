@@ -849,15 +849,7 @@ impl TmateApp {
                 this.pending_split_root = None;
                 match res {
                     Ok(updated_ws) => {
-                        if let Some(ws) = this
-                            .snapshot
-                            .workspaces
-                            .iter_mut()
-                            .find(|w| w.id == updated_ws.id)
-                        {
-                            ws.tab_layouts = updated_ws.tab_layouts;
-                            ws.updated_at = updated_ws.updated_at;
-                        }
+                        Self::apply_layout_reply(&mut this.snapshot.workspaces, updated_ws);
                         cx.notify();
                     }
                     Err(e) => {
@@ -1484,6 +1476,7 @@ impl TmateApp {
     /// Apply a freshly fetched `WorkbenchSnapshot` and react to authoritative Lead/root changes
     /// on the currently active workspace (keeping Files/Changes inspector & file watcher in sync).
     pub(crate) fn apply_snapshot(&mut self, mut snap: WorkbenchSnapshot, cx: &mut Context<Self>) {
+        Self::keep_newer_workspaces(&self.snapshot.workspaces, &mut snap.workspaces);
         let active_gid = self.active_pane_group_id();
         let root_or_lead_changed = active_gid.as_deref().is_some_and(|gid| {
             let prev = self.snapshot.workspaces.iter().find(|w| w.id == gid);
@@ -1501,6 +1494,50 @@ impl TmateApp {
             if self.right_panel_open {
                 self.refresh_workspace_inspector(cx);
             }
+        }
+    }
+
+    /// A snapshot fetched before a rename was confirmed may land after it: for every workspace
+    /// still in `incoming`, keep the record already shown when it is strictly newer (owner
+    /// `updated_at`). Workspaces missing from `incoming` stay deleted; new ones are taken.
+    pub(crate) fn keep_newer_workspaces(
+        current: &[tmate_domain::WorkspaceRecord],
+        incoming: &mut [tmate_domain::WorkspaceRecord],
+    ) {
+        for ws in incoming.iter_mut() {
+            if let Some(newer) = current
+                .iter()
+                .find(|c| c.id == ws.id && c.updated_at > ws.updated_at)
+            {
+                *ws = newer.clone();
+            }
+        }
+    }
+
+    /// Apply a layout RPC reply: only its tab layouts. The record's `updated_at` guards its
+    /// name and lead against stale snapshots, and a layout reply must neither lower it (a
+    /// late reply) nor raise it over fields this client has not synced yet.
+    pub(crate) fn apply_layout_reply(
+        workspaces: &mut [tmate_domain::WorkspaceRecord],
+        updated: tmate_domain::WorkspaceRecord,
+    ) {
+        if let Some(ws) = workspaces.iter_mut().find(|w| w.id == updated.id) {
+            ws.tab_layouts = updated.tab_layouts;
+        }
+    }
+
+    /// Apply an owner-confirmed workspace record (rename response) to a workspace still
+    /// shown, unless the one shown is already strictly newer. A reply for a workspace no
+    /// longer shown (deleted meanwhile) never brings it back.
+    pub(crate) fn upsert_confirmed_workspace(
+        workspaces: &mut [tmate_domain::WorkspaceRecord],
+        updated: tmate_domain::WorkspaceRecord,
+    ) {
+        if let Some(existing) = workspaces
+            .iter_mut()
+            .find(|w| w.id == updated.id && w.updated_at <= updated.updated_at)
+        {
+            *existing = updated;
         }
     }
 

@@ -27,17 +27,31 @@ impl TmatedEngine {
         panes.into_iter().map(|p| p.id).collect()
     }
 
-    fn persist_workspace_layout_change(&self, ws: &WorkspaceRecord, reason: &str) {
-        if let Err(e) = self.persist_local_workspace(ws) {
-            tracing::warn!(workspace_id = %ws.id, "failed to persist tab layout: {e}");
-            return;
+    /// Apply an owner-side layout change to the latest stored record atomically (see
+    /// [`TmatedEngine::update_local_workspace`]). Returns the current record, written or not.
+    fn update_workspace_layout(
+        &self,
+        ws: &WorkspaceRecord,
+        reason: &str,
+        update: impl FnOnce(&mut WorkspaceRecord) -> bool,
+    ) -> Option<WorkspaceRecord> {
+        match self.update_local_workspace(&ws.id, &ws.primary_server_id, update) {
+            Ok(Some((ws, true))) => {
+                self.emit_event(
+                    "workspace.layout_updated",
+                    &ws.id,
+                    format!("Updated tab layout for '{}' ({reason})", ws.name),
+                    serde_json::json!({ "workspace_id": ws.id, "reason": reason }),
+                );
+                Some(ws)
+            }
+            Ok(Some((ws, false))) => Some(ws),
+            Ok(None) => None,
+            Err(e) => {
+                tracing::warn!(workspace_id = %ws.id, "failed to persist tab layout: {e}");
+                None
+            }
         }
-        self.emit_event(
-            "workspace.layout_updated",
-            &ws.id,
-            format!("Updated tab layout for '{}' ({reason})", ws.name),
-            serde_json::json!({ "workspace_id": ws.id, "reason": reason }),
-        );
     }
 
     /// Reconcile `workspace.tab_layouts[tab_num]` on the Workspace's owner daemon.
@@ -54,26 +68,19 @@ impl TmatedEngine {
         if workspace_id.trim().is_empty() || tab_num == 0 {
             return None;
         }
-        let Ok(Some(mut ws)) = self.store.get_workspace(workspace_id) else {
+        let Ok(Some(ws)) = self.store.get_workspace(workspace_id) else {
             return None;
         };
         if !self.is_local_server_id(&ws.primary_server_id) {
             return None;
         }
         let live_ids = self.live_pane_ids_in_tab(workspace_id, tab_num);
-        let existing_root = ws.tab_layouts.get(&tab_num).map(|l| l.root.clone());
-        let reconciled = LayoutNode::reconcile_with_panes(existing_root.clone(), &live_ids);
-
-        match reconciled {
-            None => {
-                if ws.tab_layouts.remove(&tab_num).is_some() {
-                    ws.updated_at = Utc::now();
-                    self.persist_workspace_layout_change(&ws, reason);
-                }
-            }
-            Some(root) => {
-                let unchanged = existing_root.as_ref() == Some(&root);
-                if !unchanged {
+        self.update_workspace_layout(&ws, reason, |ws| {
+            let existing_root = ws.tab_layouts.get(&tab_num).map(|l| l.root.clone());
+            match LayoutNode::reconcile_with_panes(existing_root.clone(), &live_ids) {
+                None => ws.tab_layouts.remove(&tab_num).is_some(),
+                Some(root) if existing_root.as_ref() == Some(&root) => false,
+                Some(root) => {
                     let next_rev = ws
                         .tab_layouts
                         .get(&tab_num)
@@ -84,22 +91,19 @@ impl TmatedEngine {
                         .get(&tab_num)
                         .map(|l| l.extra.clone())
                         .unwrap_or_default();
-                    let now = Utc::now();
                     ws.tab_layouts.insert(
                         tab_num,
                         TabLayout {
                             root,
                             revision: next_rev,
-                            updated_at: now,
+                            updated_at: Utc::now(),
                             extra: existing_extra,
                         },
                     );
-                    ws.updated_at = now;
-                    self.persist_workspace_layout_change(&ws, reason);
+                    true
                 }
             }
-        }
-        Some(ws)
+        })
     }
 
     /// Insert `new_pane_id` at `target_pane_id`'s leaf position with `direction` on the
@@ -116,7 +120,7 @@ impl TmatedEngine {
         if workspace_id.trim().is_empty() || tab_num == 0 {
             return None;
         }
-        let Ok(Some(mut ws)) = self.store.get_workspace(workspace_id) else {
+        let Ok(Some(ws)) = self.store.get_workspace(workspace_id) else {
             return None;
         };
         if !self.is_local_server_id(&ws.primary_server_id) {
@@ -128,24 +132,27 @@ impl TmatedEngine {
             .filter(|id| id.as_str() != new_pane_id)
             .cloned()
             .collect();
-        let mut root = LayoutNode::reconcile_with_panes(
-            ws.tab_layouts.get(&tab_num).map(|l| l.root.clone()),
-            &live_without_new,
-        )
-        .unwrap_or_else(|| LayoutNode::Leaf {
-            pane_id: target_pane_id.to_string(),
-        });
-        if !root.split_leaf(target_pane_id, new_pane_id.to_string(), direction) {
-            root = LayoutNode::Split {
-                direction,
-                ratio_milli: tmate_domain::DEFAULT_SPLIT_RATIO_MILLI,
-                first: Box::new(root),
-                second: Box::new(LayoutNode::Leaf {
-                    pane_id: new_pane_id.to_string(),
-                }),
+        self.update_workspace_layout(&ws, "split_pane", |ws| {
+            let mut root = LayoutNode::reconcile_with_panes(
+                ws.tab_layouts.get(&tab_num).map(|l| l.root.clone()),
+                &live_without_new,
+            )
+            .unwrap_or_else(|| LayoutNode::Leaf {
+                pane_id: target_pane_id.to_string(),
+            });
+            if !root.split_leaf(target_pane_id, new_pane_id.to_string(), direction) {
+                root = LayoutNode::Split {
+                    direction,
+                    ratio_milli: tmate_domain::DEFAULT_SPLIT_RATIO_MILLI,
+                    first: Box::new(root),
+                    second: Box::new(LayoutNode::Leaf {
+                        pane_id: new_pane_id.to_string(),
+                    }),
+                };
+            }
+            let Some(reconciled) = LayoutNode::reconcile_with_panes(Some(root), &live_ids) else {
+                return false;
             };
-        }
-        if let Some(reconciled) = LayoutNode::reconcile_with_panes(Some(root), &live_ids) {
             let next_rev = ws
                 .tab_layouts
                 .get(&tab_num)
@@ -156,20 +163,17 @@ impl TmatedEngine {
                 .get(&tab_num)
                 .map(|l| l.extra.clone())
                 .unwrap_or_default();
-            let now = Utc::now();
             ws.tab_layouts.insert(
                 tab_num,
                 TabLayout {
                     root: reconciled,
                     revision: next_rev,
-                    updated_at: now,
+                    updated_at: Utc::now(),
                     extra: existing_extra,
                 },
             );
-            ws.updated_at = now;
-            self.persist_workspace_layout_change(&ws, "split_pane");
-        }
-        Some(ws)
+            true
+        })
     }
 
     pub(crate) async fn handle_split_pane(
@@ -244,7 +248,7 @@ impl TmatedEngine {
         expected_revision: Option<u64>,
         is_forwarded: bool,
     ) -> ClientResponse {
-        let Ok(Some(mut ws)) = self.store.get_workspace(&workspace_id) else {
+        let Ok(Some(ws)) = self.store.get_workspace(&workspace_id) else {
             return ClientResponse::Error {
                 code: "not_found".into(),
                 message: format!("workspace {workspace_id} not found"),
@@ -281,50 +285,66 @@ impl TmatedEngine {
             };
         }
 
-        let current_rev = ws
-            .tab_layouts
-            .get(&tab_num)
-            .map(|l| l.revision)
-            .unwrap_or(0);
-        if let Some(exp) = expected_revision
-            && exp != current_rev
-        {
-            return ClientResponse::Error {
-                code: "layout_revision_conflict".into(),
-                message: format!(
-                    "expected tab layout revision {exp}, current revision is {current_rev}"
-                ),
-            };
-        }
-
         root.clamp_ratios();
         let live_ids = self.live_pane_ids_in_tab(&ws.id, tab_num);
-        let now = Utc::now();
-        match LayoutNode::reconcile_with_panes(Some(root), &live_ids) {
-            None => {
-                ws.tab_layouts.remove(&tab_num);
+        let mut conflict = None;
+        let updated = self.update_local_workspace(&ws.id, &ws.primary_server_id, |ws| {
+            // The revision is checked against the latest record, in the same transaction.
+            let current_rev = ws
+                .tab_layouts
+                .get(&tab_num)
+                .map(|l| l.revision)
+                .unwrap_or(0);
+            if let Some(exp) = expected_revision
+                && exp != current_rev
+            {
+                conflict = Some((exp, current_rev));
+                return false;
             }
-            Some(reconciled) => {
-                let existing_extra = ws
-                    .tab_layouts
-                    .get(&tab_num)
-                    .map(|l| l.extra.clone())
-                    .unwrap_or_default();
-                ws.tab_layouts.insert(
-                    tab_num,
-                    TabLayout {
-                        root: reconciled,
-                        revision: current_rev.saturating_add(1),
-                        updated_at: now,
-                        extra: existing_extra,
-                    },
-                );
+            match LayoutNode::reconcile_with_panes(Some(root), &live_ids) {
+                None => {
+                    ws.tab_layouts.remove(&tab_num);
+                }
+                Some(reconciled) => {
+                    let existing_extra = ws
+                        .tab_layouts
+                        .get(&tab_num)
+                        .map(|l| l.extra.clone())
+                        .unwrap_or_default();
+                    ws.tab_layouts.insert(
+                        tab_num,
+                        TabLayout {
+                            root: reconciled,
+                            revision: current_rev.saturating_add(1),
+                            updated_at: Utc::now(),
+                            extra: existing_extra,
+                        },
+                    );
+                }
             }
-        }
-        ws.updated_at = now;
-        if let Err(e) = self.persist_local_workspace(&ws) {
-            return err_resp("storage", e);
-        }
+            true
+        });
+        let ws = match updated {
+            Ok(Some((ws, true))) => ws,
+            Ok(Some((ws, false))) => {
+                if let Some((exp, current_rev)) = conflict {
+                    return ClientResponse::Error {
+                        code: "layout_revision_conflict".into(),
+                        message: format!(
+                            "expected tab layout revision {exp}, current revision is {current_rev}"
+                        ),
+                    };
+                }
+                return super::workspaces::not_workspace_owner(&ws);
+            }
+            Ok(None) => {
+                return ClientResponse::Error {
+                    code: "not_found".into(),
+                    message: format!("workspace {workspace_id} not found"),
+                };
+            }
+            Err(e) => return err_resp("storage", e),
+        };
         self.emit_event(
             "workspace.layout_updated",
             &ws.id,
@@ -455,6 +475,190 @@ mod tests {
             LayoutNode::Leaf {
                 pane_id: "pane-c".into()
             }
+        );
+    }
+
+    /// Layout updates of an existing workspace keep its stamp monotonic even when the
+    /// owner's wall clock stepped back.
+    #[tokio::test]
+    async fn layout_updates_stay_monotonic_after_a_wall_clock_step_back() {
+        let (_dir, engine) = test_engine().await;
+        seed_workspace_and_pane(&engine, "ws-clock", "p1", 1, 1);
+        seed_workspace_and_pane(&engine, "ws-clock", "p2", 1, 2);
+        let ahead = Utc::now() + chrono::Duration::hours(1);
+        let mut ws = engine.store.get_workspace("ws-clock").unwrap().unwrap();
+        ws.updated_at = ahead;
+        engine.store.upsert_workspace(&ws).unwrap();
+        let root = LayoutNode::Split {
+            direction: SplitDirection::Row,
+            ratio_milli: 500,
+            first: Box::new(LayoutNode::Leaf {
+                pane_id: "p1".into(),
+            }),
+            second: Box::new(LayoutNode::Leaf {
+                pane_id: "p2".into(),
+            }),
+        };
+        let resp = engine
+            .handle_update_tab_layout("ws-clock".into(), 1, root, None, false)
+            .await;
+        let ClientResponse::Workspace(ws) = resp else {
+            panic!("expected Workspace, got {resp:?}");
+        };
+        assert!(ws.updated_at > ahead);
+        let stored = engine.store.get_workspace("ws-clock").unwrap().unwrap();
+        assert!(stored.updated_at > ahead);
+
+        // Owner-side reconcile after a pane leaves the tab.
+        let mut p2 = engine.store.get_pane("p2").unwrap().unwrap();
+        p2.status = PaneStatus::Completed;
+        engine.store.upsert_pane(&p2).unwrap();
+        let before = stored.updated_at;
+        engine.reconcile_tab_layout_on_owner("ws-clock", 1, "test_clock");
+        let after = engine.store.get_workspace("ws-clock").unwrap().unwrap();
+        assert!(after.updated_at > before, "reconcile went back in time");
+
+        // The last pane leaves: the tab layout is dropped, still with a monotonic stamp.
+        let mut p1 = engine.store.get_pane("p1").unwrap().unwrap();
+        p1.status = PaneStatus::Completed;
+        engine.store.upsert_pane(&p1).unwrap();
+        engine.reconcile_tab_layout_on_owner("ws-clock", 1, "test_clock");
+        let dropped = engine.store.get_workspace("ws-clock").unwrap().unwrap();
+        assert!(!dropped.tab_layouts.contains_key(&1));
+        assert!(
+            dropped.updated_at > after.updated_at,
+            "layout drop went back in time"
+        );
+
+        // Owner-side split of a fresh pane into the tab.
+        seed_workspace_and_pane(&engine, "ws-clock", "p3", 1, 3);
+        seed_workspace_and_pane(&engine, "ws-clock", "p4", 1, 4);
+        let split = engine
+            .apply_split_layout_on_owner("ws-clock", 1, "p3", "p4", SplitDirection::Row)
+            .expect("split applied");
+        assert!(split.tab_layouts.contains_key(&1));
+        assert!(
+            split.updated_at > dropped.updated_at,
+            "split went back in time"
+        );
+    }
+
+    /// Concurrent owner updates of one workspace (rename, layout update, reconcile, settings)
+    /// after the wall clock stepped back: every update is applied to the latest record in
+    /// order, so the name never reverts and each stamp is exactly 1 ms after the previous one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_renames_and_layout_updates_never_revert_the_name() {
+        const ROUNDS: usize = 200;
+        let (_dir, engine) = test_engine().await;
+        seed_workspace_and_pane(&engine, "ws-race", "p1", 1, 1);
+        seed_workspace_and_pane(&engine, "ws-race", "p2", 1, 2);
+        engine.reconcile_tab_layout_on_owner("ws-race", 1, "seed");
+        let ahead = Utc::now() + chrono::Duration::hours(1);
+        let mut ws = engine.store.get_workspace("ws-race").unwrap().unwrap();
+        let seeded_rev = ws.tab_layouts[&1].revision as usize;
+        ws.name = "r-0".into();
+        ws.name_pinned = true;
+        ws.updated_at = ahead;
+        engine.store.upsert_workspace(&ws).unwrap();
+        let start = engine
+            .store
+            .list_causal_events_of_type_after("workspace", 0)
+            .unwrap()
+            .last()
+            .map_or(0, |(rowid, _)| *rowid);
+
+        fn rounds<F, Fut>(
+            engine: &std::sync::Arc<TmatedEngine>,
+            barrier: &std::sync::Arc<tokio::sync::Barrier>,
+            f: F,
+        ) -> tokio::task::JoinHandle<()>
+        where
+            F: Fn(std::sync::Arc<TmatedEngine>, usize) -> Fut + Send + 'static,
+            Fut: std::future::Future<Output = ()> + Send,
+        {
+            let (engine, barrier) = (engine.clone(), barrier.clone());
+            tokio::spawn(async move {
+                barrier.wait().await;
+                for i in 1..=ROUNDS {
+                    f(engine.clone(), i).await;
+                    tokio::task::yield_now().await;
+                }
+            })
+        }
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(4));
+        let tasks = [
+            rounds(&engine, &barrier, |e, i| async move {
+                let resp = e
+                    .handle_rename_workspace("ws-race".into(), Some(format!("r-{i}")), false)
+                    .await;
+                assert!(matches!(resp, ClientResponse::Workspace(_)), "{resp:?}");
+            }),
+            rounds(&engine, &barrier, |e, i| async move {
+                let root = LayoutNode::Split {
+                    direction: SplitDirection::Row,
+                    ratio_milli: 300 + (i as u16 % 2) * 100,
+                    first: Box::new(LayoutNode::Leaf {
+                        pane_id: "p1".into(),
+                    }),
+                    second: Box::new(LayoutNode::Leaf {
+                        pane_id: "p2".into(),
+                    }),
+                };
+                let resp = e
+                    .handle_update_tab_layout("ws-race".into(), 1, root, None, false)
+                    .await;
+                assert!(matches!(resp, ClientResponse::Workspace(_)), "{resp:?}");
+            }),
+            rounds(&engine, &barrier, |e, _| async move {
+                e.reconcile_tab_layout_on_owner("ws-race", 1, "race");
+                e.sync_workspace_auto_name_on_owner("ws-race", "race");
+            }),
+            rounds(&engine, &barrier, |e, i| async move {
+                let resp = e
+                    .handle_set_auto_checkpoint("ws-race".into(), i % 2 == 0, false)
+                    .await;
+                assert!(matches!(resp, ClientResponse::Workspace(_)), "{resp:?}");
+            }),
+        ];
+        for t in tasks {
+            t.await.unwrap();
+        }
+
+        // The causal log is in commit order: replay it.
+        let log: Vec<WorkspaceRecord> = engine
+            .store
+            .list_causal_events_of_type_after("workspace", start)
+            .unwrap()
+            .into_iter()
+            .map(|(_, ev)| serde_json::from_str(&ev.payload_json).unwrap())
+            .collect();
+        assert!(log.len() >= 3 * ROUNDS, "{} writes", log.len());
+        let mut prev_stamp = ahead;
+        let mut last_rename = 0usize;
+        for (n, ws) in log.iter().enumerate() {
+            assert_eq!(
+                ws.updated_at,
+                prev_stamp + chrono::Duration::milliseconds(1),
+                "write {n} is not exactly 1 ms after the previous one"
+            );
+            prev_stamp = ws.updated_at;
+            let idx: usize = ws.name.trim_start_matches("r-").parse().unwrap();
+            assert!(
+                idx >= last_rename,
+                "write {n} reverted the name from r-{last_rename} to {}",
+                ws.name
+            );
+            last_rename = idx;
+        }
+        let stored = engine.store.get_workspace("ws-race").unwrap().unwrap();
+        assert_eq!(stored.name, format!("r-{ROUNDS}"));
+        assert!(stored.name_pinned);
+        assert_eq!(stored.auto_checkpoint_enabled, ROUNDS.is_multiple_of(2));
+        assert_eq!(stored.updated_at, prev_stamp);
+        assert_eq!(
+            stored.tab_layouts[&1].revision as usize,
+            seeded_rev + ROUNDS,
+            "every layout update was applied to the latest revision"
         );
     }
 

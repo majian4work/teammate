@@ -1,5 +1,95 @@
 use crate::*;
 
+/// Writes values on one background thread in submission order, always only the newest: the
+/// submitter just swaps its value into a slot and never waits on the write itself (the slot
+/// lock is never held during a write), and a value superseded before its turn is skipped.
+/// Only [`LatestWriter::flush`] (at exit) waits, and only for a bounded time.
+pub(crate) struct LatestWriter<T> {
+    slot: std::sync::Arc<(std::sync::Mutex<Option<(u64, T)>>, std::sync::Condvar)>,
+    /// Generation of the newest completed write, signalled after each write.
+    written: std::sync::Arc<(std::sync::Mutex<u64>, std::sync::Condvar)>,
+    generation: std::sync::atomic::AtomicU64,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl<T: Send + 'static> LatestWriter<T> {
+    pub(crate) fn spawn(name: &str, mut write: impl FnMut(u64, T) + Send + 'static) -> Self {
+        let slot = std::sync::Arc::new((std::sync::Mutex::new(None), std::sync::Condvar::new()));
+        let written = std::sync::Arc::new((std::sync::Mutex::new(0), std::sync::Condvar::new()));
+        let (worker, done) = (slot.clone(), written.clone());
+        let spawned = std::thread::Builder::new()
+            .name(name.to_string())
+            .spawn(move || {
+                loop {
+                    let (generation, value) = {
+                        let (lock, ready) = &*worker;
+                        let mut pending = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        loop {
+                            if let Some(next) = pending.take() {
+                                break next;
+                            }
+                            pending = ready.wait(pending).unwrap_or_else(|e| e.into_inner());
+                        }
+                    };
+                    write(generation, value);
+                    let (lock, signal) = &*done;
+                    *lock.lock().unwrap_or_else(|e| e.into_inner()) = generation;
+                    signal.notify_all();
+                }
+            });
+        let thread = spawned
+            .map_err(|e| eprintln!("failed to start {name} writer: {e}"))
+            .ok();
+        Self {
+            slot,
+            written,
+            generation: std::sync::atomic::AtomicU64::new(0),
+            thread,
+        }
+    }
+
+    /// Queue `value` as the newest snapshot; returns its generation without blocking on I/O.
+    pub(crate) fn submit(&self, value: T) -> u64 {
+        let (lock, ready) = &*self.slot;
+        let mut pending = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let generation = self
+            .generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+        *pending = Some((generation, value));
+        ready.notify_one();
+        generation
+    }
+
+    /// Wait at most `timeout` until the newest submitted snapshot is written (older ones may be
+    /// skipped). Returns whether it was; `false` on timeout or when the writer thread is gone.
+    pub(crate) fn flush(&self, timeout: std::time::Duration) -> bool {
+        let target = self.generation.load(std::sync::atomic::Ordering::SeqCst);
+        let (lock, signal) = &*self.written;
+        let written = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if *written >= target {
+            return true;
+        }
+        if self.thread.as_ref().is_none_or(|t| t.is_finished()) {
+            return false;
+        }
+        let (written, _) = signal
+            .wait_timeout_while(written, timeout, |written| *written < target)
+            .unwrap_or_else(|e| e.into_inner());
+        *written >= target
+    }
+}
+
+fn ui_prefs_writer() -> &'static LatestWriter<UiPrefs> {
+    static WRITER: std::sync::OnceLock<LatestWriter<UiPrefs>> = std::sync::OnceLock::new();
+    WRITER.get_or_init(|| LatestWriter::spawn("tmate-ui-prefs", |_, prefs| save_ui_prefs(&prefs)))
+}
+
+/// On normal exit: give the UI prefs writer up to `timeout` to land the newest snapshot.
+pub fn flush_ui_prefs(timeout: std::time::Duration) -> bool {
+    ui_prefs_writer().flush(timeout)
+}
+
 impl TmateApp {
     pub(crate) fn apply_locale_placeholders(
         &mut self,
@@ -67,13 +157,19 @@ impl TmateApp {
         cx.notify();
     }
 
-    pub(crate) fn persist_ui_prefs(&self) {
-        save_ui_prefs(&UiPrefs {
+    fn ui_prefs_snapshot(&self) -> UiPrefs {
+        UiPrefs {
             locale: self.locale,
             terminal_font_size: self.terminal_font_size,
             session_group_aliases: self.session_group_aliases.clone(),
             labs_bots_enabled: self.labs_bots_enabled,
-        });
+        }
+    }
+
+    /// Save UI prefs without blocking the UI thread: the snapshot is handed to the single
+    /// background prefs writer, which writes only the newest one.
+    pub(crate) fn persist_ui_prefs(&self) {
+        ui_prefs_writer().submit(self.ui_prefs_snapshot());
     }
 
     /// On-demand async fetch of local, metadata-only Hook & MCP diagnostics when Debug view is visible.
@@ -544,5 +640,110 @@ impl TmateApp {
             });
         })
         .detach();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::LatestWriter;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    /// While a write is stuck (slow disk), further submissions return at once, and once it
+    /// finishes only the newest snapshot is written; nothing older ever lands after it.
+    #[test]
+    fn prefs_submissions_never_wait_for_a_blocked_write_and_the_newest_wins() {
+        let (written_tx, written_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let writer = LatestWriter::spawn("test-prefs", move |generation, value: &'static str| {
+            written_tx.send(("start", generation, value)).unwrap();
+            if generation == 1 {
+                release_rx.recv().unwrap();
+            }
+            written_tx.send(("done", generation, value)).unwrap();
+        });
+        assert_eq!(writer.submit("locale=zh-CN"), 1);
+        let wait = Duration::from_secs(5);
+        assert_eq!(
+            written_rx.recv_timeout(wait).unwrap(),
+            ("start", 1, "locale=zh-CN")
+        );
+
+        // Generation 1 is blocked mid-write; the UI keeps changing prefs. Submit from
+        // another thread so a blocking submit fails the test instead of hanging it.
+        let writer = std::sync::Arc::new(writer);
+        let (ui_tx, ui_rx) = mpsc::channel();
+        let ui = writer.clone();
+        std::thread::spawn(move || {
+            for value in ["font=14", "font=15", "alias cleanup"] {
+                let t = Instant::now();
+                let generation = ui.submit(value);
+                ui_tx.send((generation, t.elapsed())).unwrap();
+            }
+        });
+        for expected in 2..=4 {
+            let (generation, took) = ui_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("submit blocked on the stuck write");
+            assert_eq!(generation, expected);
+            assert!(took < Duration::from_millis(200), "submit waited {took:?}");
+        }
+        assert!(
+            written_rx.try_recv().is_err(),
+            "the blocked write is still in progress"
+        );
+
+        release_tx.send(()).unwrap();
+        assert_eq!(
+            written_rx.recv_timeout(wait).unwrap(),
+            ("done", 1, "locale=zh-CN")
+        );
+        assert_eq!(
+            written_rx.recv_timeout(wait).unwrap(),
+            ("start", 4, "alias cleanup")
+        );
+        assert_eq!(
+            written_rx.recv_timeout(wait).unwrap(),
+            ("done", 4, "alias cleanup")
+        );
+        assert!(
+            written_rx.recv_timeout(Duration::from_millis(200)).is_err(),
+            "superseded snapshots are never written"
+        );
+    }
+
+    /// Exit drain: while generation 1 is still being written, generation 2 is submitted; a
+    /// flush gives up within its bound while the disk is stuck, and once the write completes
+    /// a flush returns only after generation 2 itself is on disk.
+    #[test]
+    fn flush_lands_the_newest_snapshot_within_its_bound() {
+        let disk = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let on_disk = disk.clone();
+        let writer = LatestWriter::spawn("test-flush", move |generation, value: &'static str| {
+            started_tx.send(generation).unwrap();
+            if generation == 1 {
+                release_rx.recv().unwrap();
+            }
+            std::thread::sleep(Duration::from_millis(50));
+            on_disk.lock().unwrap().push(value);
+        });
+        assert!(writer.flush(Duration::ZERO), "nothing submitted yet");
+        writer.submit("gen-1");
+        assert_eq!(started_rx.recv_timeout(Duration::from_secs(5)).unwrap(), 1);
+        writer.submit("gen-2");
+
+        let t = Instant::now();
+        assert!(!writer.flush(Duration::from_millis(100)));
+        let took = t.elapsed();
+        assert!(
+            took >= Duration::from_millis(100) && took < Duration::from_secs(1),
+            "flush is bounded: {took:?}"
+        );
+
+        release_tx.send(()).unwrap();
+        assert!(writer.flush(Duration::from_secs(5)));
+        assert_eq!(*disk.lock().unwrap(), ["gen-1", "gen-2"]);
     }
 }

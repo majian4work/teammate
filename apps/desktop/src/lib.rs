@@ -11,6 +11,7 @@ extern crate gpui_kit as gpui;
 mod agent_icons;
 pub mod ansi;
 mod app;
+pub use app::flush_ui_prefs;
 pub(crate) mod keymap;
 mod modals;
 mod team_chat;
@@ -5669,6 +5670,156 @@ mod tests {
         );
         assert!(pending_split_root.is_none());
         assert!(pending_split_wait.is_none());
+    }
+
+    #[test]
+    fn stale_in_flight_snapshots_never_roll_back_a_confirmed_rename() {
+        let t0 = chrono::Utc::now();
+        let ws = |id: &str, name: &str, secs: i64| tmate_domain::WorkspaceRecord {
+            id: id.into(),
+            name: name.into(),
+            updated_at: t0 + chrono::Duration::seconds(secs),
+            ..Default::default()
+        };
+        // The rename response (t0+1) is applied; a snapshot fetched before it (t0) lands.
+        let mut shown = vec![ws("ws-1", "old", 0), ws("ws-2", "other", 0)];
+        TmateApp::upsert_confirmed_workspace(&mut shown, {
+            let mut r = ws("ws-1", "new", 1);
+            r.name_pinned = true;
+            r
+        });
+        let mut incoming = vec![ws("ws-1", "old", 0), ws("ws-3", "added", 0)];
+        TmateApp::keep_newer_workspaces(&shown, &mut incoming);
+        assert_eq!(incoming[0].name, "new");
+        assert!(incoming[0].name_pinned);
+        // New workspaces are taken; ws-2, missing from the snapshot, stays deleted.
+        assert_eq!(
+            incoming.iter().map(|w| w.id.as_str()).collect::<Vec<_>>(),
+            ["ws-1", "ws-3"]
+        );
+
+        // Same-stamp and newer snapshots still apply.
+        let shown = incoming;
+        let mut same = vec![ws("ws-1", "same", 1)];
+        TmateApp::keep_newer_workspaces(&shown, &mut same);
+        assert_eq!(same[0].name, "same");
+        let mut newer = vec![ws("ws-1", "cd-name", 2)];
+        TmateApp::keep_newer_workspaces(&shown, &mut newer);
+        assert_eq!(newer[0].name, "cd-name");
+
+        // A rename response older than what is already shown is ignored.
+        let mut shown = newer;
+        TmateApp::upsert_confirmed_workspace(&mut shown, ws("ws-1", "late", 1));
+        assert_eq!(shown[0].name, "cd-name");
+        TmateApp::upsert_confirmed_workspace(&mut shown, ws("ws-1", "now", 2));
+        assert_eq!(shown[0].name, "now");
+
+        // A late rename / alias-migration reply for a workspace a snapshot meanwhile deleted
+        // never brings it back.
+        TmateApp::upsert_confirmed_workspace(&mut shown, ws("ws-9", "fresh", 5));
+        assert_eq!(
+            shown.iter().map(|w| w.id.as_str()).collect::<Vec<_>>(),
+            ["ws-1"]
+        );
+
+        // Layout replies carry only layouts: a late one (older stamp, old name) cannot lower
+        // the stamp so a stale snapshot overwrites the name; a newer one cannot raise it.
+        let layout = |secs: i64, name: &str| {
+            let mut r = ws("ws-1", name, secs);
+            r.tab_layouts.insert(
+                1,
+                tmate_domain::TabLayout {
+                    revision: secs as u64,
+                    ..Default::default()
+                },
+            );
+            r
+        };
+        TmateApp::apply_layout_reply(&mut shown, layout(0, "old"));
+        assert_eq!(shown[0].tab_layouts[&1].revision, 0);
+        assert_eq!(
+            (shown[0].name.as_str(), shown[0].updated_at),
+            ("now", t0 + chrono::Duration::seconds(2))
+        );
+        let mut stale = vec![ws("ws-1", "old", 1)];
+        TmateApp::keep_newer_workspaces(&shown, &mut stale);
+        assert_eq!(stale[0].name, "now");
+        TmateApp::apply_layout_reply(&mut shown, layout(9, "unsynced"));
+        assert_eq!(shown[0].tab_layouts[&1].revision, 9);
+        assert_eq!(
+            (shown[0].name.as_str(), shown[0].updated_at),
+            ("now", t0 + chrono::Duration::seconds(2))
+        );
+        let mut next = vec![ws("ws-1", "cd", 3)];
+        TmateApp::keep_newer_workspaces(&shown, &mut next);
+        assert_eq!(next[0].name, "cd");
+        let mut gone = layout(1, "gone");
+        gone.id = "ws-9".into();
+        TmateApp::apply_layout_reply(&mut shown, gone);
+        assert_eq!(shown.len(), 1);
+
+        // Static guard: every snapshot apply runs the stale-workspace merge before replacing.
+        let panes_src = include_str!("app/panes.rs");
+        let apply = &panes_src[panes_src
+            .find("pub(crate) fn apply_snapshot(")
+            .expect("apply_snapshot")..];
+        let merge = apply
+            .find("Self::keep_newer_workspaces(&self.snapshot.workspaces, &mut snap.workspaces)")
+            .expect("apply_snapshot must keep newer workspace records");
+        assert!(merge < apply.find("std::mem::replace(&mut self.snapshot").unwrap());
+        // Rename confirmations (explicit rename, alias migration) go through the same guard.
+        let ws_src = include_str!("app/workspaces.rs");
+        assert_eq!(ws_src.matches("upsert_confirmed_workspace(").count(), 2);
+        assert!(!ws_src.contains("*existing = updated"));
+        assert!(!ws_src.contains("workspaces.push("));
+        // Layout replies go through the layout-only helper.
+        assert!(
+            panes_src
+                .contains("Self::apply_layout_reply(&mut this.snapshot.workspaces, updated_ws)")
+        );
+        assert!(!panes_src.contains("ws.updated_at = updated_ws.updated_at"));
+        // Alias clean-up after rename replies saves prefs through the background writer.
+        assert_eq!(ws_src.matches("persist_ui_prefs()").count(), 4);
+    }
+
+    /// Every UI prefs save (locale, font size, Labs toggles, alias clean-up) only hands a
+    /// snapshot to the single background writer: the UI thread never writes the file nor
+    /// waits on a lock held during the write.
+    #[test]
+    fn ui_prefs_are_only_written_by_the_background_writer() {
+        let prefs_src = include_str!("app/prefs.rs");
+        let persist = &prefs_src[prefs_src
+            .find("pub(crate) fn persist_ui_prefs(&self)")
+            .expect("persist_ui_prefs")..];
+        let persist = &persist[..persist.find("\n    }\n").unwrap()];
+        assert!(persist.contains("ui_prefs_writer().submit(self.ui_prefs_snapshot())"));
+        assert_eq!(
+            prefs_src.matches("save_ui_prefs(").count(),
+            1,
+            "only the writer thread saves prefs"
+        );
+        assert!(
+            prefs_src.contains(
+                "LatestWriter::spawn(\"tmate-ui-prefs\", |_, prefs| save_ui_prefs(&prefs))"
+            )
+        );
+        for (file, src) in [
+            ("app/workspaces.rs", include_str!("app/workspaces.rs")),
+            ("app/panes.rs", include_str!("app/panes.rs")),
+            ("views/settings.rs", include_str!("views/settings.rs")),
+        ] {
+            assert!(
+                !src.contains("save_ui_prefs("),
+                "{file} writes prefs directly"
+            );
+        }
+        let main_src = include_str!("main.rs");
+        let on_quit = &main_src[main_src.find("cx.on_app_quit(").expect("quit hook")..];
+        assert!(
+            on_quit[..on_quit.find("detach()").unwrap()]
+                .contains("tmate_desktop::flush_ui_prefs(PREFS_EXIT_FLUSH)"),
+            "normal exit drains the prefs writer"
+        );
     }
 
     #[test]
