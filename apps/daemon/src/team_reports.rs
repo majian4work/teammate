@@ -136,6 +136,9 @@ pub(crate) struct TeamReportLease {
     /// carries: applied only on confirmation, never when the response is lost.
     children: Vec<crate::delegation::ChildrenDelivery>,
     settled: bool,
+    /// The native receiver this lease hands its reports to stays live (no PTY nudge for the
+    /// pane) until the hand-off settles; dropped after the reservation is released.
+    native: Option<crate::idle_wakeup::NativeChannelGuard>,
 }
 
 impl std::fmt::Debug for TeamReportLease {
@@ -163,6 +166,7 @@ impl TeamReportLease {
             reports: Vec::new(),
             children: vec![delivery],
             settled: false,
+            native: None,
         }
     }
 
@@ -171,6 +175,9 @@ impl TeamReportLease {
         other.settled = true;
         self.reports.append(&mut other.reports);
         self.children.append(&mut other.children);
+        if self.native.is_none() {
+            self.native = other.native.take();
+        }
     }
 
     /// Durably record the reserved reports as delivered (one transaction each: a failed
@@ -1037,6 +1044,7 @@ impl TmatedEngine {
             reports,
             children: Vec::new(),
             settled: false,
+            native: None,
         })
     }
 
@@ -1102,11 +1110,15 @@ impl TmatedEngine {
         }
         let wait = Duration::from_millis(wait_ms.unwrap_or(0)).min(MAX_TAKE_WAIT);
         let deadline = tokio::time::Instant::now() + wait;
+        // This take is the pane's native non-PTY wakeup channel while it waits, and its lease
+        // while the hand-off settles; a cancelled, timed-out or empty take withdraws it.
+        let mut channel = Some(self.idle_wakeup.register_native_channel(&pane_id).await);
         loop {
             let notified = self.team_reports.notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            if let Some(lease) = self.reserve_team_reports(&pane_id, DELIVERED_VIA_INBOX) {
+            if let Some(mut lease) = self.reserve_team_reports(&pane_id, DELIVERED_VIA_INBOX) {
+                lease.native = channel.take();
                 return (
                     ClientResponse::TeamReports(lease.reports().to_vec()),
                     Some(lease),
@@ -1118,6 +1130,11 @@ impl TmatedEngine {
                 return (ClientResponse::TeamReports(Vec::new()), None);
             }
         }
+    }
+
+    /// Hand pending reports to every live `TakeTeamReports` waiter (native non-PTY wakeup).
+    pub(crate) fn wake_team_report_waiters(&self) {
+        self.team_reports.notify.notify_waiters();
     }
 
     /// Drop reservations; reports that are still pending become available again.

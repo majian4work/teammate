@@ -10,6 +10,7 @@ pub mod agent_control;
 mod agent_osc;
 mod artifacts;
 pub mod boot_guard;
+mod client_stream;
 pub(crate) mod delegation;
 pub(crate) mod dispatch;
 pub(crate) mod file_watcher;
@@ -3836,10 +3837,11 @@ pub(crate) async fn wait_for_runner_ready(endpoint: &str) -> Option<Vec<String>>
 
 /// Serve one Client <-> `tmated` local IPC connection (supports L0 control plane,
 /// L1/L2 request/response, and full-duplex long-lived L1 push subscription streams).
-pub async fn serve_client_stream<S>(engine: Arc<TmatedEngine>, mut stream: S)
+pub async fn serve_client_stream<S>(engine: Arc<TmatedEngine>, stream: S)
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    let mut stream = client_stream::PrefixedStream::new(stream);
     #[derive(serde::Deserialize)]
     struct PlanePeek {
         #[serde(default)]
@@ -3902,9 +3904,13 @@ where
         {
             // Reports are marked delivered only once the response frame was written; a
             // client that gave up (Ctrl+C, timeout) leaves them pending via the dropped lease.
-            let (resp, lease) = engine
-                .take_team_reports_leased(pane_id.clone(), *wait_ms, None)
-                .await;
+            // A client that disconnects while waiting cancels the take at once, withdrawing
+            // its native wakeup channel; frames it pipelines meanwhile are kept.
+            let take = engine.take_team_reports_leased(pane_id.clone(), *wait_ms, None);
+            let (resp, lease) = tokio::select! {
+                taken = take => taken,
+                () = stream.watch_disconnect() => break,
+            };
             if write_frame(&mut stream, &resp).await.is_err() {
                 break;
             }

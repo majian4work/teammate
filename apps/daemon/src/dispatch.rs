@@ -2340,9 +2340,14 @@ pub(crate) mod tests {
         internal_draft: AtomicBool,
         /// Drop this many next `GetInfo` requests without an answer (a transient outage).
         pub(crate) fail_get_info: Mutex<usize>,
+        /// Number of `GetInfo` requests received.
+        pub(crate) get_info_calls: std::sync::atomic::AtomicUsize,
         /// Runs while a `GetInfo` is being answered (state changing during the query).
         #[allow(clippy::type_complexity)]
         pub(crate) on_get_info: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        /// Runs right after the next accepted write, before it is answered.
+        #[allow(clippy::type_complexity)]
+        pub(crate) on_write: Mutex<Option<Box<dyn FnOnce() + Send>>>,
         output_chunks: Mutex<Vec<(Vec<u8>, Option<i32>)>>,
         pub(crate) stop: AtomicBool,
     }
@@ -2373,7 +2378,9 @@ pub(crate) mod tests {
                 interleave_after_write: Mutex::new(None),
                 internal_draft: AtomicBool::new(false),
                 on_get_info: Mutex::new(None),
+                on_write: Mutex::new(None),
                 fail_get_info: Mutex::new(0),
+                get_info_calls: std::sync::atomic::AtomicUsize::new(0),
                 fail_writes: AtomicBool::new(false),
                 hang_writes: AtomicBool::new(false),
                 output_chunks: Mutex::new(Vec::new()),
@@ -2522,6 +2529,7 @@ pub(crate) mod tests {
         };
         let resp = match req {
             RunnerRequest::GetInfo => {
+                srv_state.get_info_calls.fetch_add(1, Ordering::SeqCst);
                 {
                     let mut fail = srv_state.fail_get_info.lock().unwrap();
                     if *fail > 0 {
@@ -2652,6 +2660,9 @@ pub(crate) mod tests {
                         srv_state.write_internal.lock().unwrap().push(true);
                         bump(&|h| h.draft_dirty = true);
                         srv_state.internal_draft.store(true, Ordering::SeqCst);
+                    }
+                    if let Some(hook) = srv_state.on_write.lock().unwrap().take() {
+                        hook();
                     }
                     if fault == Some(MockWriteFault::WriteThenHang) {
                         std::future::pending::<()>().await;

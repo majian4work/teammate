@@ -1,5 +1,10 @@
-//! Phase 1 idle wakeup for pending Team reports (`docs/design/DECISIONS.md`, 2027-01-01
+//! Idle wakeup for pending Team reports (`docs/design/DECISIONS.md`, 2027-01-01
 //! "Two-Phase Idle Wakeup for Pending Team Reports").
+//!
+//! Each pane is woken through the best channel it has ([`WakeupCapability`]): a live native
+//! non-PTY receiver (Phase 2) gets the reports by event and the PTY is never written; only an
+//! agent without one falls back to the Phase 1 guarded PTY nudge; anything else keeps its
+//! reports in the hook queue.
 //!
 //! When a locally owned agent pane has undelivered Team reports or queued `dispatch:` context
 //! and sits idle with no human at the keyboard, the owner writes one short nudge line + CR so
@@ -133,6 +138,40 @@ fn next_write_token() -> u64 {
     .fetch_add(1, Ordering::Relaxed)
 }
 
+/// How a pane's pending work can reach its agent, best first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WakeupCapability {
+    /// A native non-PTY receiver is live on the pane (a `TakeTeamReports` waiter, or a report
+    /// lease it is handing over): reports are delivered to it by event, the PTY is never
+    /// written and no silence window applies.
+    NativeNonPty,
+    /// An agent whose runner tells human from Teammate input: the Phase 1 guarded nudge.
+    IdlePtyWakeup,
+    /// Plain shell, non-agent runtime or older runner: hook queue and Desktop unread only.
+    HookQueueOnly,
+}
+
+/// Tier of one pane. `human` is the runner's input tracking (`None` for an older runner or
+/// when it was not queried); a native channel needs neither.
+pub(crate) fn wakeup_capability(
+    native_channel: bool,
+    pane: &PaneRecord,
+    human: Option<&HumanInputStatus>,
+) -> WakeupCapability {
+    if native_channel {
+        WakeupCapability::NativeNonPty
+    } else if pane
+        .detected_agent
+        .as_deref()
+        .is_some_and(|a| !a.trim().is_empty())
+        && human.is_some()
+    {
+        WakeupCapability::IdlePtyWakeup
+    } else {
+        WakeupCapability::HookQueueOnly
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct IdleWakeupRuntime {
     notify: Notify,
@@ -141,11 +180,102 @@ pub(crate) struct IdleWakeupRuntime {
     /// prompt accepts input. A just-launched agent reports `Idle` long before its TUI reads
     /// keystrokes, and a nudge typed then is lost.
     ready: Mutex<HashSet<String>>,
+    /// Live native non-PTY receivers per pane (see [`NativeChannelGuard`]).
+    native: Mutex<HashMap<String, usize>>,
+    /// Arbitrates native receivers against nudge PTY writes: each nudge write (text, Enter)
+    /// checks for a receiver and reaches the runner while holding it, and a receiver
+    /// registers only while holding it, so no nudge byte is written once one is live.
+    pty_write_gate: tokio::sync::Mutex<()>,
+}
+
+/// One live native non-PTY receiver of a pane's reports (a `TakeTeamReports` wait, then the
+/// lease of what it took until the hand-off settles). While any is held the pane is
+/// [`WakeupCapability::NativeNonPty`]; dropping the last one re-evaluates the pane, which may
+/// fall back to the PTY nudge if reports are still pending.
+#[must_use = "the channel is withdrawn when the guard is dropped"]
+pub(crate) struct NativeChannelGuard {
+    runtime: std::sync::Weak<IdleWakeupRuntime>,
+    pane_id: String,
+}
+
+impl std::fmt::Debug for NativeChannelGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NativeChannelGuard")
+            .field("pane_id", &self.pane_id)
+            .finish()
+    }
+}
+
+impl Drop for NativeChannelGuard {
+    fn drop(&mut self) {
+        let Some(rt) = self.runtime.upgrade() else {
+            return;
+        };
+        let last = {
+            let mut native = rt.native.lock().expect("idle wakeup lock");
+            match native.get_mut(&self.pane_id) {
+                Some(n) if *n > 1 => {
+                    *n -= 1;
+                    false
+                }
+                Some(_) => {
+                    native.remove(&self.pane_id);
+                    true
+                }
+                None => false,
+            }
+        };
+        if last {
+            rt.wake();
+        }
+    }
 }
 
 impl IdleWakeupRuntime {
     pub(crate) fn wake(&self) {
         self.notify.notify_one();
+    }
+
+    /// Register a native non-PTY receiver for `pane_id` (held until the guard drops); waits
+    /// for a nudge write already in flight, after which no nudge byte reaches the PTY.
+    pub(crate) async fn register_native_channel(
+        self: &std::sync::Arc<Self>,
+        pane_id: &str,
+    ) -> NativeChannelGuard {
+        if let Some(guard) = self.try_register_native_channel(pane_id) {
+            return guard;
+        }
+        let _gate = self.pty_write_gate.lock().await;
+        self.add_native_channel(pane_id)
+    }
+
+    /// Register without waiting; `None` while a nudge write is in flight.
+    pub(crate) fn try_register_native_channel(
+        self: &std::sync::Arc<Self>,
+        pane_id: &str,
+    ) -> Option<NativeChannelGuard> {
+        let _gate = self.pty_write_gate.try_lock().ok()?;
+        Some(self.add_native_channel(pane_id))
+    }
+
+    fn add_native_channel(self: &std::sync::Arc<Self>, pane_id: &str) -> NativeChannelGuard {
+        *self
+            .native
+            .lock()
+            .expect("idle wakeup lock")
+            .entry(pane_id.to_string())
+            .or_default() += 1;
+        NativeChannelGuard {
+            runtime: std::sync::Arc::downgrade(self),
+            pane_id: pane_id.to_string(),
+        }
+    }
+
+    pub(crate) fn has_native_channel(&self, pane_id: &str) -> bool {
+        self.native
+            .lock()
+            .expect("idle wakeup lock")
+            .contains_key(pane_id)
     }
 
     pub(crate) fn on_turn_completed(&self, pane_id: &str) {
@@ -211,10 +341,14 @@ pub(crate) struct WakeInputs<'a> {
     /// `None` when the runner cannot tell human from internal input (older runner).
     pub human: Option<HumanInputStatus>,
     pub signature: &'a str,
+    /// A native non-PTY receiver is live on the pane.
+    pub native_channel: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WakeDecision {
+    /// Hand the reports to the live native receiver; never write the PTY.
+    Native,
     Nudge,
     /// Only the Enter of an earlier nudge is missing: write Enter alone, guarded by this
     /// runner `write_seq`.
@@ -246,6 +380,13 @@ pub(crate) fn pane_is_idle_agent(
 }
 
 pub(crate) fn decide(input: &WakeInputs<'_>, state: &PaneWakeState, now: Instant) -> WakeDecision {
+    let capability = wakeup_capability(input.native_channel, input.pane, input.human.as_ref());
+    let human = match (capability, input.human) {
+        (WakeupCapability::NativeNonPty, _) => return WakeDecision::Native,
+        (WakeupCapability::IdlePtyWakeup, Some(human)) => human,
+        // Hook queue only: never typed into.
+        _ => return WakeDecision::Wait,
+    };
     if !pane_is_idle_agent(
         input.pane,
         input.in_turn,
@@ -257,9 +398,6 @@ pub(crate) fn decide(input: &WakeInputs<'_>, state: &PaneWakeState, now: Instant
     if !input.agent_ready {
         return WakeDecision::Wait;
     }
-    let Some(human) = input.human else {
-        return WakeDecision::Wait;
-    };
     let quiet = Duration::from_millis(human.human_idle_ms.min(human.input_idle_ms));
     if human.draft_dirty
         && state.unsubmitted_nudge.is_some_and(|(token, seq)| {
@@ -450,6 +588,12 @@ impl TmatedEngine {
             if self.resolve_owner_node_id(&pane.server_id) != self.node_id {
                 continue;
             }
+            // A live native receiver takes the reports by event: no runner query, no PTY
+            // write, no silence window. Withdrawing it wakes this scheduler again.
+            if self.idle_wakeup.has_native_channel(&pane_id) {
+                self.wake_team_report_waiters();
+                continue;
+            }
             let in_turn = self.agent_control.is_in_turn(&pane_id);
             let osc_turn = self.agent_control.osc_turn(&pane_id);
             let pty_busy = self.pty_dispatch_in_flight(&pane_id);
@@ -523,9 +667,16 @@ impl TmatedEngine {
                 agent_ready,
                 human,
                 signature: &signature,
+                // Read after the runner query (a receiver may have registered meanwhile) with
+                // no await before the write. One registering later still gets the reports,
+                // each handed over once by its lease; the nudge only adds a turn.
+                native_channel: self.idle_wakeup.has_native_channel(&pane_id),
             };
             let now = Instant::now();
             let (write_seq, pending_text) = match decide(&input, &state, now) {
+                // A receiver registered during the runner query: a waiter reserves what is
+                // pending as it registers, and a lease is already handing reports over.
+                WakeDecision::Native => continue,
                 WakeDecision::Wait => {
                     // Decided: only an event can change this, and it re-evaluates.
                     if let Some(st) = self
@@ -602,6 +753,16 @@ impl TmatedEngine {
                 false
             }
             NudgeOutcome::TextNotWritten => true,
+            // A native receiver took over before any byte was written; withdrawing it
+            // re-evaluates the pane.
+            NudgeOutcome::TextPreempted => false,
+            // A native receiver took over between the text and its Enter: the text is
+            // stranded, to be completed (or not) by the `(token, write_seq)` guard once the
+            // receiver is gone; withdrawing it re-evaluates the pane.
+            NudgeOutcome::EnterPreempted { text } => {
+                st.unsubmitted_nudge = Some(text);
+                false
+            }
             NudgeOutcome::TextUnknown { text } | NudgeOutcome::EnterNotWritten { text } => {
                 st.unsubmitted_nudge = Some(text);
                 true
@@ -643,6 +804,7 @@ impl TmatedEngine {
                         return NudgeOutcome::TextRefused;
                     }
                     WriteResult::NotWritten => return NudgeOutcome::TextNotWritten,
+                    WriteResult::Preempted => return NudgeOutcome::TextPreempted,
                     WriteResult::Unknown => {
                         return NudgeOutcome::TextUnknown {
                             text: (token, write_seq + 1),
@@ -674,6 +836,10 @@ impl TmatedEngine {
                 NudgeOutcome::EnterRefused
             }
             WriteResult::NotWritten => NudgeOutcome::EnterNotWritten { text },
+            WriteResult::Preempted => {
+                tracing::info!(pane = %pane_id, "idle wakeup Enter withheld: native receiver");
+                NudgeOutcome::EnterPreempted { text }
+            }
             WriteResult::Unknown => NudgeOutcome::EnterUnknown { text, enter_token },
         }
     }
@@ -696,6 +862,12 @@ impl TmatedEngine {
             }),
             write_token: Some(write_token),
         };
+        // Held until the runner answered (or the deadline): a native receiver registering
+        // meanwhile waits, and one registered before wins and nothing is written.
+        let _gate = self.idle_wakeup.pty_write_gate.lock().await;
+        if self.idle_wakeup.has_native_channel(pane_id) {
+            return WriteResult::Preempted;
+        }
         let deadline = Instant::now() + WAKEUP_WRITE_TIMEOUT;
         // No connection, no request: definitely not written.
         let mut stream =
@@ -742,6 +914,8 @@ enum WriteResult {
     Refused,
     /// The request never reached the runner (no connection).
     NotWritten,
+    /// A native receiver is live on the pane: nothing was sent.
+    Preempted,
     /// No confirmation: some or all bytes may have reached the PTY.
     Unknown,
 }
@@ -752,11 +926,15 @@ enum NudgeOutcome {
     TextRefused,
     EnterRefused,
     TextNotWritten,
+    TextPreempted,
     /// `text`: the nudge text's write token and the runner `write_seq` right after it.
     TextUnknown {
         text: (u64, u64),
     },
     EnterNotWritten {
+        text: (u64, u64),
+    },
+    EnterPreempted {
         text: (u64, u64),
     },
     EnterUnknown {
@@ -799,6 +977,7 @@ mod tests {
             agent_ready: true,
             human,
             signature: "tmsg-1:pane-a",
+            native_channel: false,
         }
     }
 
@@ -2179,6 +2358,467 @@ mod tests {
         silence(&runner);
         assert_eq!(pass(&engine).await, None);
         assert_eq!(nudged(&runner), format!("{WAKEUP_NUDGE}\r").into_bytes());
+        stop(&runner, mock);
+    }
+
+    // ---- Phase 2: wakeup capability tiers ----
+
+    #[test]
+    fn capability_tiers_prefer_native_then_guarded_pty_then_hook_queue() {
+        use WakeupCapability::*;
+        let agent = idle_agent();
+        let mut shell = idle_agent();
+        shell.detected_agent = None;
+        let mut blank = idle_agent();
+        blank.detected_agent = Some("  ".into());
+        let h = quiet(0).unwrap();
+        let cases = [
+            ("native agent", true, &agent, Some(&h), NativeNonPty),
+            (
+                "native on an older runner",
+                true,
+                &agent,
+                None,
+                NativeNonPty,
+            ),
+            ("native in a shell", true, &shell, None, NativeNonPty),
+            ("tracked agent", false, &agent, Some(&h), IdlePtyWakeup),
+            ("older runner", false, &agent, None, HookQueueOnly),
+            ("plain shell", false, &shell, Some(&h), HookQueueOnly),
+            ("blank agent", false, &blank, Some(&h), HookQueueOnly),
+        ];
+        for (label, native, pane, human, want) in cases {
+            assert_eq!(wakeup_capability(native, pane, human), want, "{label}");
+        }
+        // A pane the guarded nudge would wake is handed to its native receiver instead, even
+        // with a draft, recent typing or no readiness proof (nothing is typed).
+        let st = PaneWakeState::default();
+        let now = Instant::now();
+        let mut i = inputs(&agent, quiet(10 * 60_000));
+        assert_eq!(decide(&i, &st, now), WakeDecision::Nudge);
+        i.native_channel = true;
+        assert_eq!(decide(&i, &st, now), WakeDecision::Native);
+        i.human = Some(HumanInputStatus {
+            draft_dirty: true,
+            ..quiet(0).unwrap()
+        });
+        i.agent_ready = false;
+        assert_eq!(decide(&i, &st, now), WakeDecision::Native);
+        // Hook queue only: never a write, whatever the silence.
+        let i = inputs(&shell, quiet(10 * 60_000));
+        assert_eq!(decide(&i, &st, now), WakeDecision::Wait);
+    }
+
+    #[test]
+    fn a_pane_stays_native_until_its_last_receiver_is_withdrawn() {
+        let rt = std::sync::Arc::new(IdleWakeupRuntime::default());
+        let woken = |rt: &IdleWakeupRuntime| {
+            let n = rt.notify.notified();
+            tokio::pin!(n);
+            n.as_mut().enable()
+        };
+        let a = rt.try_register_native_channel("pane-a").unwrap();
+        let b = rt.try_register_native_channel("pane-a").unwrap();
+        let other = rt.try_register_native_channel("pane-b").unwrap();
+        assert!(rt.has_native_channel("pane-a"));
+        drop(a);
+        assert!(
+            rt.has_native_channel("pane-a"),
+            "another receiver is still live"
+        );
+        assert!(!woken(&rt), "nothing to re-evaluate yet");
+        drop(b);
+        assert!(!rt.has_native_channel("pane-a"));
+        assert!(
+            woken(&rt),
+            "withdrawing the last receiver re-evaluates the pane"
+        );
+        assert!(rt.has_native_channel("pane-b"));
+        drop(other);
+        assert!(!rt.has_native_channel("pane-b"));
+    }
+
+    /// A pending report recorded without announcing it (e.g. a replicated one before its
+    /// event reached the waiters).
+    fn silent_report(engine: &TmatedEngine, id: &str) {
+        use tmate_domain::{TeamMessageAuthor, TeamReportDelivery};
+        engine
+            .store
+            .merge_team_report(
+                &TeamReportDelivery {
+                    message_id: id.into(),
+                    team_id: "team-x".into(),
+                    recipient_pane_id: "pane-a".into(),
+                    recipient_server_id: engine.node_id.clone(),
+                    author: TeamMessageAuthor::User,
+                    body: "done".into(),
+                    created_at_ms: 1,
+                    ..Default::default()
+                },
+                false,
+            )
+            .unwrap();
+    }
+
+    type Take =
+        tokio::task::JoinHandle<(ClientResponse, Option<crate::team_reports::TeamReportLease>)>;
+
+    /// Start a `TakeTeamReports` wait on pane-a and return once it is registered.
+    async fn inbox_wait(engine: &std::sync::Arc<TmatedEngine>) -> Take {
+        let e = engine.clone();
+        let take = tokio::spawn(async move {
+            e.take_team_reports_leased("pane-a".into(), Some(30_000), None)
+                .await
+        });
+        for _ in 0..200 {
+            if engine.idle_wakeup.has_native_channel("pane-a") {
+                return take;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("inbox wait never registered");
+    }
+
+    fn taken(resp: &ClientResponse) -> Vec<String> {
+        let ClientResponse::TeamReports(r) = resp else {
+            panic!("unexpected {resp:?}");
+        };
+        r.iter().map(|d| d.message_id.clone()).collect()
+    }
+
+    /// Consume a pending scheduler wake permit; `true` if there was one.
+    async fn take_wake(engine: &TmatedEngine) -> bool {
+        tokio::time::timeout(
+            Duration::from_millis(50),
+            engine.idle_wakeup.notify.notified(),
+        )
+        .await
+        .is_ok()
+    }
+
+    #[tokio::test]
+    async fn a_live_inbox_wait_gets_the_reports_without_any_pty_write() {
+        let (_dir, engine, runner, mock) = idle_pane_with_pending_report().await;
+        // The first report goes to an earlier take; the agent then waits for more.
+        assert_eq!(engine.take_team_reports("pane-a", "inbox").len(), 1);
+        let take = inbox_wait(&engine).await;
+        silent_report(&engine, "tmsg-2");
+        assert!(!take.is_finished());
+        let info_before = runner
+            .get_info_calls
+            .load(std::sync::atomic::Ordering::SeqCst);
+        // Silent, idle, ready: Phase 1 would type. Native: hand over by event, no runner IPC.
+        assert_eq!(pass(&engine).await, None);
+        let (resp, lease) = tokio::time::timeout(Duration::from_secs(2), take)
+            .await
+            .expect("the pass hands the report to the waiter")
+            .unwrap();
+        assert_eq!(taken(&resp), ["tmsg-2"]);
+        assert!(nudged(&runner).is_empty(), "never a PTY write");
+        assert_eq!(
+            runner
+                .get_info_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            info_before,
+            "a native pane needs no runner query"
+        );
+        lease.unwrap().confirm();
+        assert!(!engine.idle_wakeup.has_native_channel("pane-a"));
+        // Delivered once: nothing left for a PTY nudge either.
+        assert_eq!(pass(&engine).await, None);
+        assert!(nudged(&runner).is_empty());
+        stop(&runner, mock);
+    }
+
+    #[tokio::test]
+    async fn a_withdrawn_inbox_wait_falls_back_to_the_guarded_pty_nudge() {
+        let (_dir, engine, runner, mock) = idle_pane_with_pending_report().await;
+        assert_eq!(engine.take_team_reports("pane-a", "inbox").len(), 1);
+        let take = inbox_wait(&engine).await;
+        silent_report(&engine, "tmsg-2");
+        // The caller gives up (Ctrl+C, MCP cancel, disconnect) before the report reached it.
+        take.abort();
+        let _ = take.await;
+        assert!(!engine.idle_wakeup.has_native_channel("pane-a"));
+        assert!(take_wake(&engine).await, "withdrawal re-evaluates the pane");
+        // Still pending and no native receiver: Phase 1 with all its guards.
+        assert_eq!(pass(&engine).await, None);
+        assert_eq!(nudged(&runner), format!("{WAKEUP_NUDGE}\r").into_bytes());
+        stop(&runner, mock);
+    }
+
+    #[tokio::test]
+    async fn a_take_whose_hand_off_is_unsettled_stays_the_native_channel() {
+        let (_dir, engine, runner, mock) = idle_pane_with_pending_report().await;
+        // The wait took tmsg-1; its response is still being written when tmsg-2 arrives.
+        let (resp, lease) = engine
+            .take_team_reports_leased("pane-a".into(), Some(30_000), None)
+            .await;
+        assert_eq!(taken(&resp), ["tmsg-1"]);
+        let lease = lease.unwrap();
+        silent_report(&engine, "tmsg-2");
+        assert!(engine.idle_wakeup.has_native_channel("pane-a"));
+        assert_eq!(pass(&engine).await, None);
+        assert!(nudged(&runner).is_empty(), "no nudge mid hand-off");
+        while take_wake(&engine).await {}
+        lease.confirm();
+        assert!(!engine.idle_wakeup.has_native_channel("pane-a"));
+        assert!(take_wake(&engine).await);
+        // The take ended with tmsg-2 still pending: the guarded nudge picks it up once.
+        assert_eq!(pass(&engine).await, None);
+        assert_eq!(nudged(&runner), format!("{WAKEUP_NUDGE}\r").into_bytes());
+        assert_eq!(pass(&engine).await, None);
+        assert_eq!(nudged(&runner), format!("{WAKEUP_NUDGE}\r").into_bytes());
+        stop(&runner, mock);
+    }
+
+    #[tokio::test]
+    async fn an_inbox_lease_merged_into_one_mcp_response_keeps_the_native_channel() {
+        let (_dir, engine, runner, mock) = idle_pane_with_pending_report().await;
+        // One MCP request: a hand-off parked first (no receiver of its own), then the inbox.
+        let mut parked = engine
+            .reserve_team_reports("pane-a", "hook_context")
+            .unwrap();
+        silent_report(&engine, "tmsg-2");
+        let (resp, inbox) = engine
+            .take_team_reports_leased("pane-a".into(), Some(30_000), None)
+            .await;
+        assert_eq!(taken(&resp), ["tmsg-2"]);
+        parked.absorb(inbox.unwrap());
+        assert!(engine.idle_wakeup.has_native_channel("pane-a"));
+        silent_report(&engine, "tmsg-3");
+        assert_eq!(pass(&engine).await, None);
+        assert!(nudged(&runner).is_empty());
+        parked.confirm();
+        assert!(!engine.idle_wakeup.has_native_channel("pane-a"));
+        stop(&runner, mock);
+    }
+
+    #[tokio::test]
+    async fn a_receiver_registering_during_the_runner_query_is_never_typed_over() {
+        let (_dir, engine, runner, mock) = idle_pane_with_pending_report().await;
+        let held = std::sync::Arc::new(Mutex::new(None));
+        let (rt, slot) = (engine.idle_wakeup.clone(), held.clone());
+        *runner.on_get_info.lock().unwrap() = Some(Box::new(move || {
+            *slot.lock().unwrap() = Some(rt.try_register_native_channel("pane-a").unwrap());
+        }));
+        assert_eq!(pass(&engine).await, None);
+        assert!(nudged(&runner).is_empty());
+        assert!(runner.write_guards.lock().unwrap().is_empty());
+        // Withdrawn with the report still pending: now the nudge may go.
+        held.lock().unwrap().take();
+        assert_eq!(pass(&engine).await, None);
+        assert_eq!(nudged(&runner), format!("{WAKEUP_NUDGE}\r").into_bytes());
+        stop(&runner, mock);
+    }
+
+    /// A real `TakeTeamReports` arriving right after the nudge text landed (in the gap before
+    /// its Enter) takes the reports: while its wait / lease is live the PTY never gets the
+    /// Enter, and the stranded text is completed only once it is withdrawn, quiet and clean.
+    #[tokio::test]
+    async fn a_take_between_the_nudge_text_and_its_enter_withholds_the_enter() {
+        let (_dir, engine, runner, mock) = idle_pane_with_pending_report().await;
+        let (take_tx, take_rx) = tokio::sync::oneshot::channel();
+        let e = engine.clone();
+        let in_flight_registered = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let probe = in_flight_registered.clone();
+        *runner.on_write.lock().unwrap() = Some(Box::new(move || {
+            // The text is written but not yet answered: a receiver cannot slip in now.
+            probe.store(
+                e.idle_wakeup
+                    .try_register_native_channel("pane-a")
+                    .is_some(),
+                std::sync::atomic::Ordering::SeqCst,
+            );
+            let _ = take_tx.send(tokio::spawn(async move {
+                e.take_team_reports_leased("pane-a".into(), Some(30_000), None)
+                    .await
+            }));
+        }));
+        assert_eq!(pass(&engine).await, None);
+        let text = WAKEUP_NUDGE.as_bytes().to_vec();
+        assert_eq!(nudged(&runner), text, "the Enter is withheld");
+        assert!(
+            !in_flight_registered.load(std::sync::atomic::Ordering::SeqCst),
+            "a receiver registered while the text write was in flight"
+        );
+        let (resp, lease) = take_rx.await.unwrap().await.unwrap();
+        assert_eq!(taken(&resp), ["tmsg-1"]);
+        let lease = lease.expect("a live lease");
+        assert!(engine.idle_wakeup.has_native_channel("pane-a"));
+        // Even past the silence window, nothing is written while the lease is live.
+        silence(&runner);
+        assert_eq!(pass(&engine).await, None);
+        assert_eq!(nudged(&runner), text);
+        // The hand-off failed: the report is pending again and the stranded text gets
+        // exactly its Enter, guarded by the text's write counter.
+        drop(lease);
+        assert!(!engine.idle_wakeup.has_native_channel("pane-a"));
+        assert_eq!(pass(&engine).await, None);
+        assert_eq!(nudged(&runner), format!("{WAKEUP_NUDGE}\r").into_bytes());
+        let guards = runner.write_guards.lock().unwrap().clone();
+        assert_eq!(guards.len(), 2);
+        assert_eq!(
+            guards[1].unwrap().expected_write_seq,
+            Some(guards[0].unwrap().expected_write_seq.unwrap() + 1)
+        );
+        stop(&runner, mock);
+    }
+
+    /// A receiver registering while a nudge write is in flight only counts once that write
+    /// was answered, so the write never lands on a live receiver.
+    #[tokio::test]
+    async fn a_receiver_registering_during_a_nudge_write_waits_for_it() {
+        let rt = std::sync::Arc::new(IdleWakeupRuntime::default());
+        let write = rt.pty_write_gate.lock().await;
+        let r = rt.clone();
+        let register = tokio::spawn(async move { r.register_native_channel("pane-a").await });
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!rt.has_native_channel("pane-a"), "registered mid-write");
+        assert!(rt.try_register_native_channel("pane-a").is_none());
+        drop(write);
+        let guard = register.await.unwrap();
+        assert!(rt.has_native_channel("pane-a"));
+        drop(guard);
+        assert!(!rt.has_native_channel("pane-a"));
+    }
+
+    fn take_frame(id: &str, wait_ms: u64) -> tmate_protocol::ClientEnvelope {
+        tmate_protocol::ClientEnvelope {
+            protocol_version: tmate_protocol::PROTOCOL_VERSION,
+            request_id: id.into(),
+            idempotency_key: None,
+            request: tmate_protocol::ClientRequest::TakeTeamReports {
+                pane_id: "pane-a".into(),
+                wait_ms: Some(wait_ms),
+            },
+        }
+    }
+
+    /// `tmate team inbox --wait` over local IPC: a frame the client pipelines during the wait
+    /// is served after it, and a client that disconnects mid-wait withdraws its native
+    /// channel at once, so the next pass nudges instead of waiting out the take.
+    #[tokio::test]
+    async fn an_ipc_wait_keeps_pipelined_frames_and_a_disconnect_withdraws_it_at_once() {
+        use tmate_protocol::{read_frame, write_frame};
+        let (_dir, engine, runner, mock) = idle_pane_with_pending_report().await;
+        engine.take_team_reports("pane-a", "inbox");
+
+        let (mut client, server_io) = tokio::io::duplex(64 * 1024);
+        let server = tokio::spawn(crate::serve_client_stream(engine.clone(), server_io));
+        write_frame(&mut client, &take_frame("wait", 30_000))
+            .await
+            .unwrap();
+        write_frame(&mut client, &take_frame("next", 0))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(engine.idle_wakeup.has_native_channel("pane-a"));
+        silent_report(&engine, "tmsg-2");
+        assert_eq!(pass(&engine).await, None);
+        let first: ClientResponse =
+            tokio::time::timeout(Duration::from_secs(2), read_frame(&mut client))
+                .await
+                .expect("the wait is served")
+                .unwrap();
+        assert_eq!(taken(&first), ["tmsg-2"]);
+        let second: ClientResponse =
+            tokio::time::timeout(Duration::from_secs(2), read_frame(&mut client))
+                .await
+                .expect("the pipelined frame is served, not swallowed")
+                .unwrap();
+        assert!(taken(&second).is_empty());
+
+        write_frame(&mut client, &take_frame("gone", 30_000))
+            .await
+            .unwrap();
+        for _ in 0..200 {
+            if engine.idle_wakeup.has_native_channel("pane-a") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(engine.idle_wakeup.has_native_channel("pane-a"));
+        drop(client);
+        tokio::time::timeout(Duration::from_secs(2), server)
+            .await
+            .expect("the connection task ends on disconnect")
+            .unwrap();
+        assert!(
+            !engine.idle_wakeup.has_native_channel("pane-a"),
+            "the dead wait still blocks the nudge"
+        );
+        silent_report(&engine, "tmsg-3");
+        assert_eq!(pass(&engine).await, None);
+        assert_eq!(nudged(&runner), format!("{WAKEUP_NUDGE}\r").into_bytes());
+        stop(&runner, mock);
+    }
+
+    #[tokio::test]
+    async fn hook_queue_only_panes_are_never_written_but_a_native_receiver_still_gets_them() {
+        let (_dir, engine, runner, mock) = idle_pane_with_pending_report().await;
+        // An older runner (no input tracking): never typed into.
+        *runner.human_input.lock().unwrap() = None;
+        assert_eq!(pass(&engine).await, None);
+        // A plain shell: not even queried.
+        let mut pane = engine.store.get_pane("pane-a").unwrap().unwrap();
+        pane.detected_agent = None;
+        engine.store.upsert_pane(&pane).unwrap();
+        let queries = runner
+            .get_info_calls
+            .load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(pass(&engine).await, None);
+        assert_eq!(
+            runner
+                .get_info_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            queries
+        );
+        assert!(nudged(&runner).is_empty());
+        assert!(runner.write_guards.lock().unwrap().is_empty());
+        // `tmate team inbox --wait` in that shell is still a native receiver.
+        engine.take_team_reports("pane-a", "inbox");
+        let take = inbox_wait(&engine).await;
+        silent_report(&engine, "tmsg-2");
+        assert_eq!(pass(&engine).await, None);
+        let (resp, lease) = tokio::time::timeout(Duration::from_secs(2), take)
+            .await
+            .expect("handed to the shell's wait")
+            .unwrap();
+        assert_eq!(taken(&resp), ["tmsg-2"]);
+        lease.unwrap().confirm();
+        assert!(nudged(&runner).is_empty());
+        stop(&runner, mock);
+    }
+
+    #[tokio::test]
+    async fn concurrent_waiters_and_passes_deliver_each_report_once_and_never_type() {
+        let (_dir, engine, runner, mock) = idle_pane_with_pending_report().await;
+        engine.take_team_reports("pane-a", "inbox");
+        let first = inbox_wait(&engine).await;
+        let second = inbox_wait(&engine).await;
+        silent_report(&engine, "tmsg-2");
+        let (a, b) = tokio::join!(pass(&engine), pass(&engine));
+        assert_eq!((a, b), (None, None));
+        // Exactly one waiter gets the report; the other keeps waiting and stays a receiver.
+        let (resp, lease) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::select! {
+                r = first => r.unwrap(),
+                r = second => r.unwrap(),
+            }
+        })
+        .await
+        .expect("one waiter served");
+        assert_eq!(taken(&resp), ["tmsg-2"]);
+        lease.unwrap().confirm();
+        assert!(
+            engine.idle_wakeup.has_native_channel("pane-a"),
+            "the other wait is still live"
+        );
+        assert_eq!(pass(&engine).await, None);
+        assert!(nudged(&runner).is_empty());
         stop(&runner, mock);
     }
 }
