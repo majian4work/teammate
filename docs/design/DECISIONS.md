@@ -263,3 +263,10 @@ This log records every user-approved architectural or ownership change governed 
 - **Previous design**: The owner relied on agent hooks for turn boundaries, including interrupted turns.
 - **Reason**: Copilot can omit its end hook on Ctrl+C. Its own state distinguishes an interrupted foreground tool from a still-attached background task.
 - **Approver**: `@majian4work` (user: “批准增加 OSC 7501，保留 hook 作为回退”)
+
+## 2027-01-01 — Right Vertical Tool Rail (`Files` / `Changes` / `Todo`) & Synced Agent-Managed Todos
+
+- **Decision**: Replace the top-bar Inspector toggle button and secondary horizontal tabs (`Files | Changes`) with a right-edge vertical Tool Rail mirroring the left Activity Bar (`Files` / `Changes` / `Todo` in Workspaces; `Todo` also accessible in Teams). Clicking an icon opens/switches directly to that drawer; clicking the active icon collapses it; the drawer header shows only the active tool name and 1–2 panel actions. Add a `tmated`-owned, SQLite-persisted, L3 Mesh-synced `TodoItem` domain entity (keyed strictly by stable IDs `todo-*`, optional `team_id`/`workspace_id`/`assignee_pane_id`), additive L1/L3 RPCs and subscription events (L0/L2 untouched), 4 pane-scoped MCP tools (`tmate_todo_list`, `tmate_todo_add`, `tmate_todo_update`, `tmate_todo_delete`) + CLI `tmate todo`, and `.agents/skills/dev-team/SKILL.md` guidance. Full spec: `docs/design/todo/TODO_PANEL.md`.
+- **Previous design**: Right inspector was toggled from a top-bar button and switched between `Files` and `Changes` via an internal horizontal tab bar; no built-in synced Todo entity or MCP Todo interface existed.
+- **Reason**: Eliminates one click and redundant secondary tab/toggle chrome via a clean mirrored right rail, and lets users see upcoming work grouped by Agent at a glance while agents maintain todos automatically over MCP.
+- **Approver**: `@majian4work` (user: “不应该用二级tab，应该跟左边active bar一样，直接在右边竖条排列，去掉顶部inspector图标。” / “行，先按这个设计来”)
