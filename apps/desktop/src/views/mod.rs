@@ -282,8 +282,43 @@ pub(crate) fn render_addr_chip(
         .child(label.into())
 }
 
-/// Static "agent is working on a request" glyph shared by sidebar Workspace and Team member
-/// rows (no animation, so an idle Desktop stays at zero redraws).
+/// The single status icon of a sidebar Workspace row or a Tab (see `agent_activity::row_status`):
+/// warning triangle = waiting on you, loader = working, check = finished and not yet viewed.
+/// Static (no animation), so an idle Desktop stays at zero redraws.
+pub(crate) fn render_row_status_icon(
+    id: impl Into<gpui::ElementId>,
+    status: agent_activity::RowStatus,
+    tip: SharedString,
+    cx: &crate::gpui::App,
+) -> gpui::Stateful<gpui::Div> {
+    use agent_activity::{RowStatusIcon, RowStatusTone};
+    let (icon, tone) = agent_activity::row_status_mark(status);
+    let tint = match tone {
+        RowStatusTone::Warning => cx.theme().warning,
+        RowStatusTone::Info => cx.theme().info,
+        RowStatusTone::Success => cx.theme().success,
+    };
+    let icon = match icon {
+        RowStatusIcon::Warning => IconName::TriangleAlert,
+        RowStatusIcon::Loader => IconName::Loader,
+        RowStatusIcon::Check => IconName::Check,
+    };
+    div()
+        .id(id)
+        .flex_shrink_0()
+        .size(px(14.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(4.0))
+        .child(Icon::new(icon).size(px(11.0)).text_color(tint))
+        .tooltip(move |window, cx| {
+            gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+        })
+}
+
+/// Static "agent is working on a request" glyph of Team member rows (no animation, so an idle
+/// Desktop stays at zero redraws).
 pub(crate) fn render_agent_working_glyph(
     id: impl Into<gpui::ElementId>,
     tint: Hsla,

@@ -1411,12 +1411,8 @@ pub struct TmateApp {
     pub(crate) active_team_id: Option<String>,
     pub(crate) team_messages: Vec<tmate_domain::TeamMessage>,
     pub(crate) dispatches: Vec<tmate_domain::Dispatch>,
-    /// Owner-authoritative pending (undelivered) Team report count per recipient pane.
-    pub(crate) pending_team_reports: std::collections::HashMap<String, usize>,
-    pub(crate) team_reports_fetch_seq: u64,
     pub(crate) dispatch_acked_flash: std::collections::HashMap<String, std::time::Instant>,
     pub(crate) dispatch_anim_running: bool,
-    pub(crate) highlighted_team_message_id: Option<String>,
     pub(crate) reduced_motion: bool,
     pub(crate) team_chat_input: Entity<TextareaState>,
     pub(crate) team_new_name_input: Entity<InputState>,
@@ -2272,11 +2268,8 @@ impl TmateApp {
             active_team_id: None,
             team_messages: Vec::new(),
             dispatches: Vec::new(),
-            pending_team_reports: std::collections::HashMap::new(),
-            team_reports_fetch_seq: 0,
             dispatch_acked_flash: std::collections::HashMap::new(),
             dispatch_anim_running: false,
-            highlighted_team_message_id: None,
             reduced_motion: team_chat::detect_reduced_motion(),
             team_chat_input,
             team_new_name_input,
@@ -2364,7 +2357,6 @@ impl TmateApp {
             // Start single long-lived L1 push subscription stream seeded from Stage-1 snapshot revision.
             app.start_l1_subscription(cx);
             app.refresh_dispatches_async(cx);
-            app.refresh_team_reports_async(cx);
 
             // Stage 2 (async background): hydrate secondary panels (credentials, bots,
             // audit log) right after first paint without slowing down window open.
@@ -2872,70 +2864,6 @@ pub(crate) fn compute_outdated_dev_sync_targets(
     (local_needs_sync, remote_ids)
 }
 
-/// Restrained Attention Flow indicator priority for a session tab / workspace row.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum AttentionDotKind {
-    NeedsApproval,
-    UnreadCompleted,
-    /// The owner reports an in-flight agent turn, whether or not a tool is running right now
-    /// (thinking / streaming a reply has no `active_tool`).
-    Working,
-}
-
-/// `owner_online` gates live agent states (approval / working): a mirror from an offline
-/// owner may be stale, so only the persisted unread-completion marker is shown for it.
-pub(crate) fn pane_attention_dot_kind(
-    sess: &PaneRecord,
-    owner_online: bool,
-) -> Option<AttentionDotKind> {
-    if views::agent_activity::pane_waits_on_user(sess, owner_online) {
-        Some(AttentionDotKind::NeedsApproval)
-    } else if sess.unread_completed {
-        Some(AttentionDotKind::UnreadCompleted)
-    } else if owner_online && sess.is_agent_working() {
-        Some(AttentionDotKind::Working)
-    } else {
-        None
-    }
-}
-
-/// Indicator of a whole Tab, which may be split into several panes: the highest-priority pane
-/// decides (approval, then unread, then working) and the earlier pane wins ties. Returns that
-/// pane with its owner-online flag so the caller can label it (e.g. the running tool).
-pub(crate) fn tab_attention_dot<'a>(
-    panes: impl IntoIterator<Item = (&'a PaneRecord, bool)>,
-) -> Option<(&'a PaneRecord, bool, AttentionDotKind)> {
-    let rank = |kind: AttentionDotKind| match kind {
-        AttentionDotKind::NeedsApproval => 3,
-        AttentionDotKind::UnreadCompleted => 2,
-        AttentionDotKind::Working => 1,
-    };
-    panes
-        .into_iter()
-        .filter_map(|(sess, online)| {
-            pane_attention_dot_kind(sess, online).map(|kind| (sess, online, kind))
-        })
-        .fold(None, |best, cur| match best {
-            Some(b) if rank(b.2) >= rank(cur.2) => Some(b),
-            _ => Some(cur),
-        })
-}
-
-/// Shorten a raw tool name (e.g. `teammate-tmate_list_panes` -> `list_panes`) for compact Sidebar rows.
-pub(crate) fn format_short_tool_label(raw: &str) -> String {
-    let trimmed = raw.trim();
-    let stripped = trimmed
-        .strip_prefix("teammate-tmate_")
-        .or_else(|| trimmed.strip_prefix("teammate-"))
-        .or_else(|| trimmed.strip_prefix("github-mcp-server-"))
-        .unwrap_or(trimmed);
-    let mut out: String = stripped.chars().take(14).collect();
-    if stripped.chars().count() > 14 {
-        out.push('…');
-    }
-    out
-}
-
 pub(crate) fn encode_terminal_paste(text: &str, bracketed: bool) -> Vec<u8> {
     // Strip embedded bracketed-paste end markers so pasted text can never escape paste mode,
     // and normalize Windows CRLF into a single newline/CR so shells do not execute double lines.
@@ -3022,9 +2950,8 @@ impl Drop for TmateApp {
 #[cfg(test)]
 mod tests {
     use super::{
-        AttentionDotKind, ParsedSshTarget, TmateApp, WorkbenchSnapshot, clean_terminal_tab_title,
-        compute_outdated_dev_sync_targets, compute_outdated_release_targets,
-        format_short_tool_label, pane_attention_dot_kind, parse_ssh_command, tab_attention_dot,
+        ParsedSshTarget, TmateApp, WorkbenchSnapshot, clean_terminal_tab_title,
+        compute_outdated_dev_sync_targets, compute_outdated_release_targets, parse_ssh_command,
     };
     use tmate_domain::{
         DynamicCredentialKind, DynamicCredentialState, PaneRecord, PaneStatus, RuntimeKind,
@@ -3145,143 +3072,6 @@ mod tests {
         );
         assert!(!local_dev);
         assert_eq!(remote_dev, vec!["win-lab".to_string()]);
-    }
-
-    #[test]
-    fn pane_attention_dot_prioritizes_approval_then_unread_then_working() {
-        let mut sess = PaneRecord::default();
-        assert_eq!(pane_attention_dot_kind(&sess, true), None);
-
-        sess.status = PaneStatus::Running;
-        sess.active_tool = Some("Bash".to_string());
-        assert_eq!(
-            pane_attention_dot_kind(&sess, true),
-            None,
-            "a leftover tool name outside an active turn is stale"
-        );
-        sess.agent_turn_active = true;
-        assert_eq!(
-            pane_attention_dot_kind(&sess, true),
-            Some(AttentionDotKind::Working)
-        );
-        // Thinking / streaming a reply between tools: still working (the Lead tab regression).
-        sess.active_tool = None;
-        assert_eq!(
-            pane_attention_dot_kind(&sess, true),
-            Some(AttentionDotKind::Working)
-        );
-        sess.active_tool = Some("Bash".to_string());
-
-        sess.unread_completed = true;
-        assert_eq!(
-            pane_attention_dot_kind(&sess, true),
-            Some(AttentionDotKind::UnreadCompleted)
-        );
-
-        sess.status = PaneStatus::NeedsApproval;
-        assert_eq!(
-            pane_attention_dot_kind(&sess, true),
-            Some(AttentionDotKind::NeedsApproval)
-        );
-
-        // An offline owner's mirrored approval / running tool may be stale: only the
-        // persisted unread marker remains.
-        assert_eq!(
-            pane_attention_dot_kind(&sess, false),
-            Some(AttentionDotKind::UnreadCompleted)
-        );
-        sess.unread_completed = false;
-        assert_eq!(pane_attention_dot_kind(&sess, false), None);
-        sess.status = PaneStatus::Running;
-        assert_eq!(pane_attention_dot_kind(&sess, false), None);
-        assert_eq!(
-            pane_attention_dot_kind(&sess, true),
-            Some(AttentionDotKind::Working)
-        );
-        // The turn ended: no indicator even though the pane stays live.
-        sess.agent_turn_active = false;
-        sess.active_tool = None;
-        assert_eq!(pane_attention_dot_kind(&sess, true), None);
-
-        assert_eq!(
-            format_short_tool_label("teammate-tmate_list_panes"),
-            "list_panes"
-        );
-        assert_eq!(format_short_tool_label("Bash"), "Bash");
-    }
-
-    #[test]
-    fn split_tab_indicator_aggregates_every_pane_of_the_tab() {
-        let pane = |id: &str, pane_num: u32| PaneRecord {
-            id: id.into(),
-            workspace_id: "ws-a".into(),
-            tab_num: 1,
-            pane_num,
-            status: PaneStatus::Running,
-            ..Default::default()
-        };
-        // p1 idle shell owns the tab button; p2 agent is mid-turn.
-        let p1 = pane("pane-1", 1);
-        let mut p2 = pane("pane-2", 2);
-        p2.agent_turn_active = true;
-        let (who, _, kind) = tab_attention_dot([(&p1, true), (&p2, true)]).unwrap();
-        assert_eq!(
-            (who.id.as_str(), kind),
-            ("pane-2", AttentionDotKind::Working)
-        );
-        assert!(tab_attention_dot([(&p1, true), (&p2, false)]).is_none());
-
-        // A later approval outranks an earlier working pane; an earlier pane wins ties.
-        let mut p3 = pane("pane-3", 3);
-        p3.status = PaneStatus::NeedsApproval;
-        let mut p4 = pane("pane-4", 4);
-        p4.status = PaneStatus::WaitingCredential;
-        let (who, _, kind) =
-            tab_attention_dot([(&p1, true), (&p2, true), (&p4, true), (&p3, true)]).unwrap();
-        assert_eq!(
-            (who.id.as_str(), kind),
-            ("pane-4", AttentionDotKind::NeedsApproval)
-        );
-        assert!(tab_attention_dot([(&p1, true)]).is_none());
-
-        // The tab strip renders through this aggregate, never the first pane alone.
-        let chrome = include_str!("views/chrome.rs");
-        assert!(chrome.contains("crate::tab_attention_dot("));
-        assert!(!chrome.contains("crate::pane_attention_dot_kind("));
-    }
-
-    #[test]
-    fn waiting_credential_reads_as_approval_in_every_indicator() {
-        use crate::views::agent_activity::{
-            AgentActivity, AttentionKind, pane_agent_activity, workspace_attention,
-        };
-        let sess = PaneRecord {
-            id: "pane-cred".into(),
-            status: PaneStatus::WaitingCredential,
-            agent_turn_active: true,
-            active_tool: Some("git".into()),
-            ..Default::default()
-        };
-        let none = std::collections::HashSet::new();
-        for online in [true, false] {
-            let approval = online;
-            assert_eq!(
-                pane_attention_dot_kind(&sess, online) == Some(AttentionDotKind::NeedsApproval),
-                approval,
-                "tab dot (online={online})"
-            );
-            assert_eq!(
-                pane_agent_activity(&sess, online) == AgentActivity::NeedsApproval,
-                approval,
-                "workspace / member glyph (online={online})"
-            );
-            assert_eq!(
-                workspace_attention(&[(&sess, online)], &none)
-                    .is_some_and(|(k, _)| k == AttentionKind::Approval),
-                approval,
-                "workspace Needs-you hint (online={online})"
-            );
-        }
     }
 
     #[test]

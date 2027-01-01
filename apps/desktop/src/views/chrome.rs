@@ -539,6 +539,7 @@ impl TmateApp {
             });
             let mut seen_tab_keys: std::collections::HashSet<(String, u32)> =
                 std::collections::HashSet::new();
+            let needs_you = self.needs_you_pane_ids();
             for (idx, tab_sid) in self.open_terminal_tabs.iter().enumerate() {
                 let Some(sess) = self
                     .snapshot
@@ -579,13 +580,16 @@ impl TmateApp {
                 tab_panes
                     .sort_by(|a, b| (a.pane_num, a.id.as_str()).cmp(&(b.pane_num, b.id.as_str())));
                 tab_panes.insert(0, sess);
-                let tab_attention = crate::tab_attention_dot(
-                    tab_panes.iter().map(|s| (*s, self.pane_owner_online(s))),
-                );
-                let tab_waits_on_user = matches!(
-                    tab_attention,
-                    Some((_, _, crate::AttentionDotKind::NeedsApproval))
-                );
+                let tab_panes_online: Vec<(&tmate_domain::PaneRecord, bool)> = tab_panes
+                    .iter()
+                    .map(|s| (*s, self.pane_owner_online(s)))
+                    .collect();
+                // Same classifier (and Needs You cards) as the sidebar Workspace row.
+                let tab_status =
+                    crate::views::agent_activity::panes_row_status(&tab_panes_online, &needs_you)
+                        .map(|(status, _)| status);
+                let tab_waits_on_user =
+                    tab_status == Some(crate::views::agent_activity::RowStatus::Waiting);
                 let tab_icon_color = match sess.status {
                     PaneStatus::NeedsApproval | PaneStatus::WaitingCredential => cx.theme().warning,
                     _ if tab_waits_on_user => cx.theme().warning,
@@ -606,42 +610,38 @@ impl TmateApp {
                 let full_addr = self.pane_tab_addr_label(sess);
                 let team_memberships = pane_team_memberships(&self.snapshot.teams, sess);
 
-                let attention_indicator =
-                    tab_attention.map(|(dot_sess, dot_online, kind)| match kind {
-                        crate::AttentionDotKind::NeedsApproval => (
-                            cx.theme().warning,
-                            t(
-                                self.locale,
-                                if dot_sess.status == PaneStatus::WaitingCredential {
-                                    TextKey::PaneStatusWaitingCredential
-                                } else {
-                                    TextKey::AgentWaitingApproval
-                                },
-                            )
-                            .to_string(),
-                            false,
-                        ),
-                        crate::AttentionDotKind::UnreadCompleted => (
-                            cx.theme().primary,
-                            t(self.locale, TextKey::AgentCompletedUnread).to_string(),
-                            false,
-                        ),
-                        crate::AttentionDotKind::Working => (
-                            cx.theme().info,
-                            match crate::views::agent_activity::working_tool_label(
-                                dot_sess, dot_online,
-                            ) {
-                                Some(tool) => {
-                                    format!("{} {tool}", t(self.locale, TextKey::AgentRunningTool))
-                                }
-                                None => t(self.locale, TextKey::AgentWorkingTooltip).to_string(),
+                let attention_indicator = tab_status.map(|status| {
+                    use crate::views::agent_activity::{
+                        RowStatus, waiting_on_credential, working_tool_label,
+                    };
+                    let tip = match status {
+                        RowStatus::Waiting => t(
+                            self.locale,
+                            if waiting_on_credential(&tab_panes_online, &needs_you) {
+                                TextKey::PaneStatusWaitingCredential
+                            } else {
+                                TextKey::AgentWaitingApproval
                             },
-                            true,
-                        ),
-                    });
+                        )
+                        .to_string(),
+                        RowStatus::UnreadDone => {
+                            t(self.locale, TextKey::AgentCompletedUnread).to_string()
+                        }
+                        RowStatus::Working => match tab_panes_online
+                            .iter()
+                            .find_map(|(s, online)| working_tool_label(s, *online))
+                        {
+                            Some(tool) => {
+                                format!("{} {tool}", t(self.locale, TextKey::AgentRunningTool))
+                            }
+                            None => t(self.locale, TextKey::AgentWorkingTooltip).to_string(),
+                        },
+                    };
+                    (status, tip)
+                });
                 let status_text = attention_indicator
                     .as_ref()
-                    .map(|(_, tip, _)| tip.clone())
+                    .map(|(_, tip)| tip.clone())
                     .unwrap_or_else(|| {
                         let key = match sess.status {
                             PaneStatus::Starting => TextKey::PaneStatusStarting,
@@ -819,22 +819,13 @@ impl TmateApp {
                         cx.theme().mono_font_family.clone(),
                     ))
                     .child(title_el)
-                    .when_some(attention_indicator, |el, (dot_color, _, working)| {
-                        el.child(if working {
-                            crate::views::render_agent_working_glyph(
-                                ("term-tab-working", idx),
-                                dot_color,
-                                self.locale,
-                            )
-                        } else {
-                            div()
-                                .id(("term-tab-attn-dot", idx))
-                                .flex_shrink_0()
-                                .size(px(6.0))
-                                .rounded_full()
-                                .bg(dot_color)
-                                .into_any_element()
-                        })
+                    .when_some(attention_indicator, |el, (status, tip)| {
+                        el.child(crate::views::render_row_status_icon(
+                            ("term-tab-status", idx),
+                            status,
+                            tip.into(),
+                            cx,
+                        ))
                     })
                     .child(
                         div()

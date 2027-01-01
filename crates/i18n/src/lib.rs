@@ -191,7 +191,6 @@ pub enum TextKey {
     TerminalScrollbackLinesUnit,
     LabsSection,
     LabsBotsDesc,
-    NeedsYouJump,
     SidebarApprovalHintTooltip,
     SidebarUnreadHintTooltip,
     SelfImproveApprovalHintTooltip,
@@ -414,7 +413,6 @@ pub enum TextKey {
     TeamDispatchQuietPrefix,
     TeamDispatchMinutesUnit,
     TeamDispatchUndeliveredTooltip,
-    TeamDispatchJumpToChat,
     AgentWorkingTooltip,
     UpdateSkippedReadOnlyLabel,
     DuplicateInstallNotice,
@@ -1019,13 +1017,11 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
         }
         (Locale::ZhCn, TextKey::LabsBotsDesc) => "跨工作区的定时机器人与自动化规则触发。",
 
-        (Locale::En, TextKey::NeedsYouJump) => "Needs You",
-        (Locale::ZhCn, TextKey::NeedsYouJump) => "待你处理",
         (Locale::En, TextKey::SidebarApprovalHintTooltip) => {
-            "{n} waiting for your approval in this workspace · click to jump"
+            "{n} waiting for you (approval or credential) in this workspace · click to jump"
         }
         (Locale::ZhCn, TextKey::SidebarApprovalHintTooltip) => {
-            "本工作区有 {n} 个窗格等待你审批 · 点击依次跳转"
+            "本工作区有 {n} 个窗格等待你处理（审批或凭据）· 点击依次跳转"
         }
         (Locale::En, TextKey::SidebarUnreadHintTooltip) => {
             "{n} finished, not yet viewed in this workspace · click to jump"
@@ -1723,8 +1719,6 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
         }
         (Locale::ZhCn, TextKey::TeamDispatchUndeliveredTooltip) => "30 秒未收到送达回执",
 
-        (Locale::En, TextKey::TeamDispatchJumpToChat) => "Jump to Team Chat dispatch",
-        (Locale::ZhCn, TextKey::TeamDispatchJumpToChat) => "跳转到 Team Chat 派活消息",
         (Locale::En, TextKey::AgentWorkingTooltip) => "Agent is working on a request",
         (Locale::ZhCn, TextKey::AgentWorkingTooltip) => "Agent 正在处理请求",
         (Locale::En, TextKey::UpdateSkippedReadOnlyLabel) => "Skipped (read-only install dir)",

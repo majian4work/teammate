@@ -114,14 +114,6 @@ pub(crate) fn dispatch_is_actively_animating(dispatch: &Dispatch, now_ms: i64) -
     now_ms.saturating_sub(last_ms) <= DISPATCH_RUNNING_ANIM_QUIET_CAP_MS
 }
 
-/// Compact text-free sidebar dispatch mark (a `Send` icon) for a workspace's active/recent
-/// dispatches; its style comes from `agent_activity::dispatch_row_mark`.
-pub(crate) struct SidebarDispatchDot {
-    pub undelivered: bool,
-    pub tooltip: String,
-    pub jump_target: Option<(String, String)>,
-}
-
 /// Cached check for system/user reduced-motion preference (never spawns subprocesses in render).
 pub(crate) fn detect_reduced_motion() -> bool {
     static REDUCED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -1132,19 +1124,6 @@ impl TmateApp {
         }
     }
 
-    pub(crate) fn jump_to_team_dispatch(
-        &mut self,
-        team_id: String,
-        message_id: String,
-        cx: &mut Context<Self>,
-    ) {
-        self.active_team_id = Some(team_id);
-        self.highlighted_team_message_id = Some(message_id);
-        self.active_view = ActiveView::TeamChat;
-        self.refresh_active_team_messages(cx);
-        cx.notify();
-    }
-
     /// Reloads the recent Dispatch list, then re-reads by id (off the UI thread) the launch
     /// Dispatches of live delegated children that fell off its cap, so long-lived children keep
     /// their terminal status after a restart or resync (`docs/design/DELEGATION.md` §7).
@@ -1190,33 +1169,6 @@ impl TmateApp {
                     );
                     this.ensure_dispatch_anim_loop(cx);
                     cx.notify();
-                });
-            }
-        })
-        .detach();
-    }
-
-    /// Fetch pending Team reports (owner-authoritative) off the UI thread; only the newest
-    /// request may apply so out-of-order responses never resurrect delivered reports.
-    pub(crate) fn refresh_team_reports_async(&mut self, cx: &mut Context<Self>) {
-        self.team_reports_fetch_seq = self.team_reports_fetch_seq.wrapping_add(1);
-        let seq = self.team_reports_fetch_seq;
-        let client = self.client.clone();
-        let runtime = self.runtime.clone();
-        cx.spawn(async move |this, cx| {
-            let res = runtime
-                .spawn(async move { client.list_team_reports(None, None, false).await })
-                .await;
-            if let Ok(Ok(list)) = res {
-                let _ = this.update(cx, |this, cx| {
-                    if this.team_reports_fetch_seq != seq {
-                        return;
-                    }
-                    let next = pending_team_report_counts(&list);
-                    if next != this.pending_team_reports {
-                        this.pending_team_reports = next;
-                        cx.notify();
-                    }
                 });
             }
         })
@@ -1306,57 +1258,6 @@ impl TmateApp {
         let phase = (secs % 2.4) / 2.4 * std::f32::consts::TAU;
         let wave = 0.5 - 0.5 * phase.cos();
         0.28 + 0.57 * wave
-    }
-
-    /// Returns the sidebar workspace row's dispatch mark (undelivered?, tooltip, jump target)
-    /// when any pane in the workspace has a Running or Undelivered dispatch.
-    /// Text-free mark only (Single Representation rule).
-    pub(crate) fn sidebar_dispatch_dot_for_workspace(
-        &self,
-        pane_ids: &[&str],
-    ) -> Option<SidebarDispatchDot> {
-        let loc = self.locale;
-        let jump_for = |d: &Dispatch| -> Option<(String, String)> {
-            match &d.origin {
-                tmate_domain::DispatchOrigin::TeamMessage {
-                    team_id,
-                    message_id,
-                } if !team_id.is_empty() && !message_id.is_empty() => {
-                    Some((team_id.clone(), message_id.clone()))
-                }
-                _ => None,
-            }
-        };
-
-        // Priority 1: Undelivered (danger, steady — never blinking)
-        if let Some(d) = self.dispatches.iter().find(|d| {
-            d.status == DispatchStatus::Undelivered
-                && pane_ids.contains(&d.resolved_pane_id.as_str())
-        }) {
-            let reason = d
-                .error_message
-                .clone()
-                .unwrap_or_else(|| t(loc, TextKey::TeamDispatchUndeliveredTooltip).to_string());
-            return Some(SidebarDispatchDot {
-                undelivered: true,
-                tooltip: reason,
-                jump_target: jump_for(d),
-            });
-        }
-
-        // Priority 2: Running (primary accent)
-        if let Some(d) = self.dispatches.iter().find(|d| {
-            d.status == DispatchStatus::Running && pane_ids.contains(&d.resolved_pane_id.as_str())
-        }) {
-            let tip = t(loc, TextKey::TeamDispatchJumpToChat).to_string();
-            return Some(SidebarDispatchDot {
-                undelivered: false,
-                tooltip: tip,
-                jump_target: jump_for(d),
-            });
-        }
-
-        None
     }
 
     /// Demand-driven animation ticker: runs ONLY while at least one dispatch is actively Running
@@ -3278,11 +3179,6 @@ impl TmateApp {
             && msg.dispatches.is_empty();
         let time_label = format_local_hms(msg.created_at_ms);
 
-        let is_highlighted = self
-            .highlighted_team_message_id
-            .as_deref()
-            .is_some_and(|id| id == msg.id);
-
         let meta_chip = |label: String, color: gpui::Hsla, cx: &Context<Self>| {
             div()
                 .px_1p5()
@@ -3359,11 +3255,7 @@ impl TmateApp {
             .py_2()
             .rounded_lg()
             .border_1()
-            .border_color(if is_highlighted {
-                cx.theme().primary
-            } else {
-                gpui::transparent_black()
-            })
+            .border_color(gpui::transparent_black())
             .bg(if is_mine {
                 cx.theme().primary.opacity(0.16)
             } else {
@@ -3881,26 +3773,6 @@ impl TmateApp {
     }
 }
 
-/// Count undelivered Team reports per recipient pane.
-pub(crate) fn pending_team_report_counts(
-    reports: &[tmate_domain::TeamReportDelivery],
-) -> std::collections::HashMap<String, usize> {
-    let mut out = std::collections::HashMap::new();
-    for r in reports.iter().filter(|r| r.is_pending()) {
-        *out.entry(r.recipient_pane_id.clone()).or_insert(0) += 1;
-    }
-    out
-}
-
-/// Total pending Team reports addressed to any of `pane_ids`, if any.
-pub(crate) fn pending_reports_for_panes(
-    pending: &std::collections::HashMap<String, usize>,
-    pane_ids: &[&str],
-) -> Option<usize> {
-    let n: usize = pane_ids.iter().filter_map(|p| pending.get(*p)).sum();
-    (n > 0).then_some(n)
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
@@ -4038,29 +3910,5 @@ mod tests {
         d.status = DispatchStatus::Done;
         d.last_activity_ms = Some(now_ms);
         assert!(!dispatch_is_actively_animating(&d, now_ms));
-    }
-
-    #[test]
-    fn pending_team_reports_count_only_undelivered_and_sum_per_workspace() {
-        let mk = |mid: &str, pane: &str, delivered: bool| tmate_domain::TeamReportDelivery {
-            message_id: mid.into(),
-            recipient_pane_id: pane.into(),
-            delivered_at_ms: delivered.then_some(1),
-            ..Default::default()
-        };
-        let counts = super::pending_team_report_counts(&[
-            mk("m1", "pane-a", false),
-            mk("m2", "pane-a", false),
-            mk("m3", "pane-b", true),
-            mk("m4", "pane-c", false),
-        ]);
-        assert_eq!(counts.get("pane-a"), Some(&2));
-        assert_eq!(counts.get("pane-b"), None);
-        assert_eq!(
-            super::pending_reports_for_panes(&counts, &["pane-a", "pane-c"]),
-            Some(3)
-        );
-        assert_eq!(super::pending_reports_for_panes(&counts, &["pane-b"]), None);
-        assert_eq!(super::pending_reports_for_panes(&counts, &[]), None);
     }
 }

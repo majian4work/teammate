@@ -138,60 +138,79 @@ pub(crate) fn next_workspace_attention_pane(
     Some(candidates[next].id.clone())
 }
 
-/// Shape of one Workspace-row status mark. Only `FilledDot` / `Ring` are dot-like; the others
-/// read as an icon or plain text, so they never look like a second dot next to one.
+/// The one status icon a sidebar Workspace row or a Tab may show. Mutually exclusive: waiting on
+/// the user outranks working, which outranks a finished-but-unread turn; idle shows nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RowMarkShape {
-    /// Team dispatch (`Send` icon).
-    DispatchIcon,
-    /// Agent working loader glyph.
-    WorkingGlyph,
-    /// Text-only hint (e.g. `Report`).
-    Label,
-    FilledDot,
-    Ring,
-}
-
-/// Semantic theme token of a row mark (mapped to `cx.theme()` at render time).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RowMarkTone {
-    Primary,
-    Info,
-    Warning,
-    Danger,
-}
-
-pub(crate) type RowMark = (RowMarkShape, RowMarkTone);
-
-/// Passive activity hint of a Workspace row (hidden while an approval is shown).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RowActivity {
+pub(crate) enum RowStatus {
+    /// Tool approval, credential prompt, or Agent Needs You card.
+    Waiting,
     Working,
-    Report,
+    UnreadDone,
 }
 
-/// Team dispatch mark: a `Send` icon, accent while running, danger once undelivered — never a
-/// dot, so it cannot pair with the approval / unread / report dots in the same color.
-pub(crate) fn dispatch_row_mark(undelivered: bool) -> RowMark {
-    let tone = if undelivered {
-        RowMarkTone::Danger
-    } else {
-        RowMarkTone::Primary
-    };
-    (RowMarkShape::DispatchIcon, tone)
-}
-
-pub(crate) fn activity_row_mark(activity: RowActivity) -> RowMark {
-    match activity {
-        RowActivity::Working => (RowMarkShape::WorkingGlyph, RowMarkTone::Info),
-        RowActivity::Report => (RowMarkShape::Label, RowMarkTone::Primary),
+/// Picks the single row status from the attention hint and the working aggregate.
+pub(crate) fn row_status(attention: Option<AttentionKind>, working: bool) -> Option<RowStatus> {
+    match attention {
+        Some(AttentionKind::Approval) => Some(RowStatus::Waiting),
+        _ if working => Some(RowStatus::Working),
+        Some(AttentionKind::Unread) => Some(RowStatus::UnreadDone),
+        None => None,
     }
 }
 
-pub(crate) fn attention_row_mark(kind: AttentionKind) -> RowMark {
-    match kind {
-        AttentionKind::Approval => (RowMarkShape::FilledDot, RowMarkTone::Warning),
-        AttentionKind::Unread => (RowMarkShape::Ring, RowMarkTone::Primary),
+/// The one status classifier shared by a sidebar Workspace row and a (possibly split) Tab.
+/// `panes` are the row's panes with their owner-online flag and `needs_you` the panes holding a
+/// pending Agent Needs You card, so a decision card reads as waiting in both places. Returns the
+/// status and how many panes have the shown attention kind (0 for working).
+pub(crate) fn panes_row_status(
+    panes: &[(&PaneRecord, bool)],
+    needs_you: &HashSet<String>,
+) -> Option<(RowStatus, usize)> {
+    let attention = workspace_attention(panes, needs_you);
+    let working = aggregate_agent_activity(panes.iter().copied()) == AgentActivity::Working;
+    let status = row_status(attention.map(|(kind, _)| kind), working)?;
+    let count = match (status, attention) {
+        (RowStatus::Working, _) | (_, None) => 0,
+        (_, Some((_, n))) => n,
+    };
+    Some((status, count))
+}
+
+/// Whether the first waiting pane of a row waits on a credential prompt (vs. an approval or a
+/// Needs You card), so a Tab tooltip names what it waits for.
+pub(crate) fn waiting_on_credential(
+    panes: &[(&PaneRecord, bool)],
+    needs_you: &HashSet<String>,
+) -> bool {
+    panes
+        .iter()
+        .find(|(s, online)| pane_has_attention(s, *online, AttentionKind::Approval, needs_you))
+        .is_some_and(|(s, online)| {
+            pane_waits_on_user(s, *online) && s.status == PaneStatus::WaitingCredential
+        })
+}
+
+/// Icon of a row status; every status is a self-explanatory icon, never a bare dot or text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RowStatusIcon {
+    Warning,
+    Loader,
+    Check,
+}
+
+/// Semantic theme token of a row status (mapped to `cx.theme()` at render time).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RowStatusTone {
+    Warning,
+    Info,
+    Success,
+}
+
+pub(crate) fn row_status_mark(status: RowStatus) -> (RowStatusIcon, RowStatusTone) {
+    match status {
+        RowStatus::Waiting => (RowStatusIcon::Warning, RowStatusTone::Warning),
+        RowStatus::Working => (RowStatusIcon::Loader, RowStatusTone::Info),
+        RowStatus::UnreadDone => (RowStatusIcon::Check, RowStatusTone::Success),
     }
 }
 
@@ -409,78 +428,183 @@ mod tests {
         assert_eq!(working_tool_label(&exited, true), None, "pane exited");
     }
 
-    /// Mirrors the Workspace row render order left of `wN` (dispatch, activity, attention); the
-    /// activity hint is hidden while an approval is shown.
-    fn workspace_row_marks(
-        dispatch_undelivered: Option<bool>,
-        activity: Option<RowActivity>,
-        attention: Option<AttentionKind>,
-    ) -> Vec<RowMark> {
-        let activity = activity.filter(|_| attention != Some(AttentionKind::Approval));
-        dispatch_undelivered
-            .map(dispatch_row_mark)
-            .into_iter()
-            .chain(activity.map(activity_row_mark))
-            .chain(attention.map(attention_row_mark))
-            .collect()
-    }
-
     #[test]
-    fn workspace_row_never_shows_two_same_colored_dots_side_by_side() {
-        let dispatch = [None, Some(false), Some(true)];
-        let activity = [None, Some(RowActivity::Working), Some(RowActivity::Report)];
+    fn row_status_is_one_icon_by_strict_priority() {
         let attention = [
             None,
             Some(AttentionKind::Approval),
             Some(AttentionKind::Unread),
         ];
-        let dot_like = |s: RowMarkShape| matches!(s, RowMarkShape::FilledDot | RowMarkShape::Ring);
-        for d in dispatch {
-            for a in activity {
-                for n in attention {
-                    let marks = workspace_row_marks(d, a, n);
-                    // At most one dot-like mark per row, so no two dots can sit side by side.
-                    assert!(
-                        marks.iter().filter(|(s, _)| dot_like(*s)).count() <= 1,
-                        "{d:?} {a:?} {n:?} -> {marks:?}"
-                    );
-                    for pair in marks.windows(2) {
-                        assert_ne!(pair[0], pair[1], "{d:?} {a:?} {n:?} -> {marks:?}");
-                    }
-                }
+        for a in attention {
+            for working in [false, true] {
+                let expected = match (a, working) {
+                    (Some(AttentionKind::Approval), _) => Some(RowStatus::Waiting),
+                    (_, true) => Some(RowStatus::Working),
+                    (Some(AttentionKind::Unread), false) => Some(RowStatus::UnreadDone),
+                    (None, false) => None,
+                };
+                assert_eq!(row_status(a, working), expected, "{a:?} working={working}");
             }
+        }
+
+        // From real panes: waiting > working > unread within one Workspace; idle stays blank.
+        let unread = ws_pane("pane-u", 1, 1, PaneStatus::Idle, true);
+        let mut busy = ws_pane("pane-b", 1, 2, PaneStatus::Running, false);
+        busy.agent_turn_active = true;
+        let cred = ws_pane("pane-c", 2, 1, PaneStatus::WaitingCredential, false);
+        let status = |panes: &[(&PaneRecord, bool)]| {
+            let working = aggregate_agent_activity(panes.iter().copied()) == AgentActivity::Working;
+            row_status(workspace_attention(panes, &none()).map(|(k, _)| k), working)
+        };
+        assert_eq!(
+            status(&[(&unread, true), (&busy, true), (&cred, true)]),
+            Some(RowStatus::Waiting)
+        );
+        assert_eq!(
+            status(&[(&unread, true), (&busy, true)]),
+            Some(RowStatus::Working)
+        );
+        assert_eq!(status(&[(&unread, true)]), Some(RowStatus::UnreadDone));
+        let idle = ws_pane("pane-i", 1, 1, PaneStatus::Idle, false);
+        assert_eq!(status(&[(&idle, true)]), None);
+    }
+
+    #[test]
+    fn needs_you_card_warns_on_an_otherwise_idle_tab() {
+        let carded = ws_pane("pane-card", 1, 1, PaneStatus::Running, false);
+        let cards: HashSet<String> = ["pane-card".to_string()].into();
+        assert_eq!(panes_row_status(&[(&carded, true)], &none()), None);
+        let (status, count) = panes_row_status(&[(&carded, true)], &cards).unwrap();
+        assert_eq!((status, count), (RowStatus::Waiting, 1));
+        assert_eq!(
+            row_status_mark(status),
+            (RowStatusIcon::Warning, RowStatusTone::Warning)
+        );
+        assert!(!waiting_on_credential(&[(&carded, true)], &cards));
+    }
+
+    #[test]
+    fn needs_you_card_outranks_a_working_split_sibling() {
+        let carded = ws_pane("pane-card", 1, 1, PaneStatus::Running, false);
+        let mut busy = ws_pane("pane-busy", 1, 2, PaneStatus::Running, false);
+        busy.agent_turn_active = true;
+        let split = [(&busy, true), (&carded, true)];
+        assert_eq!(
+            panes_row_status(&split, &none()),
+            Some((RowStatus::Working, 0))
+        );
+        let cards: HashSet<String> = ["pane-card".to_string()].into();
+        let (status, _) = panes_row_status(&split, &cards).unwrap();
+        assert_eq!(status, RowStatus::Waiting);
+        assert_eq!(row_status_mark(status).0, RowStatusIcon::Warning);
+    }
+
+    #[test]
+    fn split_row_aggregates_every_pane() {
+        // p1 idle shell owns the tab button; p2 agent is mid-turn.
+        let p1 = ws_pane("pane-1", 1, 1, PaneStatus::Running, false);
+        let mut p2 = ws_pane("pane-2", 1, 2, PaneStatus::Running, false);
+        p2.agent_turn_active = true;
+        assert_eq!(
+            panes_row_status(&[(&p1, true), (&p2, true)], &none()),
+            Some((RowStatus::Working, 0))
+        );
+        assert_eq!(
+            panes_row_status(&[(&p1, true), (&p2, false)], &none()),
+            None
+        );
+        // A later working pane outranks an earlier unread one.
+        let p0 = ws_pane("pane-0", 1, 1, PaneStatus::Running, true);
+        assert_eq!(
+            panes_row_status(&[(&p0, true), (&p2, true)], &none()),
+            Some((RowStatus::Working, 0))
+        );
+        // Approval and credential both wait; the first waiting pane names the tooltip.
+        let p3 = ws_pane("pane-3", 1, 3, PaneStatus::NeedsApproval, false);
+        let p4 = ws_pane("pane-4", 1, 4, PaneStatus::WaitingCredential, false);
+        let all = [(&p1, true), (&p2, true), (&p4, true), (&p3, true)];
+        assert_eq!(
+            panes_row_status(&all, &none()),
+            Some((RowStatus::Waiting, 2))
+        );
+        assert!(waiting_on_credential(&all, &none()));
+        assert!(!waiting_on_credential(&[(&p3, true), (&p4, true)], &none()));
+        // Offline owner: stale approval hidden, persisted unread marker stays.
+        let mut stale = p3.clone();
+        stale.unread_completed = true;
+        assert_eq!(
+            panes_row_status(&[(&stale, false)], &none()),
+            Some((RowStatus::UnreadDone, 1))
+        );
+        assert_eq!(panes_row_status(&[(&p3, false)], &none()), None);
+    }
+
+    #[test]
+    fn waiting_credential_reads_as_waiting_in_every_indicator() {
+        let mut sess = ws_pane("pane-cred", 1, 1, PaneStatus::WaitingCredential, false);
+        sess.agent_turn_active = true;
+        sess.active_tool = Some("git".into());
+        for online in [true, false] {
+            assert_eq!(
+                panes_row_status(&[(&sess, online)], &none()).map(|(s, _)| s)
+                    == Some(RowStatus::Waiting),
+                online,
+                "row / tab icon (online={online})"
+            );
+            assert_eq!(
+                pane_agent_activity(&sess, online) == AgentActivity::NeedsApproval,
+                online,
+                "member glyph (online={online})"
+            );
+            assert_eq!(
+                waiting_on_credential(&[(&sess, online)], &none()),
+                online,
+                "tooltip names the credential prompt (online={online})"
+            );
         }
     }
 
     #[test]
-    fn dispatch_mark_is_an_icon_distinct_from_attention_tones() {
+    fn each_row_status_is_a_distinct_icon_with_its_semantic_tone() {
         assert_eq!(
-            dispatch_row_mark(false),
-            (RowMarkShape::DispatchIcon, RowMarkTone::Primary)
+            row_status_mark(RowStatus::Waiting),
+            (RowStatusIcon::Warning, RowStatusTone::Warning)
         );
         assert_eq!(
-            dispatch_row_mark(true),
-            (RowMarkShape::DispatchIcon, RowMarkTone::Danger)
-        );
-        // Undelivered must not reuse the approval warning color.
-        assert_ne!(
-            dispatch_row_mark(true).1,
-            attention_row_mark(AttentionKind::Approval).1
+            row_status_mark(RowStatus::Working),
+            (RowStatusIcon::Loader, RowStatusTone::Info)
         );
         assert_eq!(
-            activity_row_mark(RowActivity::Report).0,
-            RowMarkShape::Label
+            row_status_mark(RowStatus::UnreadDone),
+            (RowStatusIcon::Check, RowStatusTone::Success)
         );
     }
 
     #[test]
-    fn workspace_row_render_uses_shared_row_mark_styles() {
-        let src = include_str!("workspaces.rs");
-        let team = include_str!("../team_chat.rs");
-        assert!(src.contains("dispatch_row_mark(dot_info.undelivered)"));
-        assert!(src.contains("IconName::Send"));
-        assert!(src.contains("activity_row_mark("));
-        assert!(src.contains("attention_row_mark(kind)"));
-        assert!(!team.contains("pub color: gpui::Hsla"));
+    fn sidebar_and_tabs_render_one_status_icon_without_report_or_send() {
+        let ws = include_str!("workspaces.rs");
+        let chrome = include_str!("chrome.rs");
+        for src in [ws, chrome] {
+            assert!(src.contains("render_row_status_icon("));
+            assert!(!src.contains("IconName::Send"));
+            assert!(!src.contains("TeamReportBadge"));
+        }
+        // Workspace rows and Tabs share one classifier and both feed it the Needs You cards.
+        let compact = |src: &str| src.split_whitespace().collect::<String>();
+        assert!(compact(ws).contains("panes_row_status(&ws_panes_online,&needs_you"));
+        assert!(compact(chrome).contains("panes_row_status(&tab_panes_online,&needs_you"));
+        for src in [ws, chrome] {
+            assert!(src.contains("agent_activity::panes_row_status("));
+            assert!(src.contains("self.needs_you_pane_ids()"));
+            assert!(!src.contains("tab_attention_dot"));
+            assert!(!src.contains("AttentionDotKind"));
+        }
+        let lib = include_str!("../lib.rs");
+        assert!(!lib.contains("fn tab_attention_dot"));
+        assert!(!lib.contains("fn pane_attention_dot_kind"));
+        assert!(!ws.contains("pending_reports_for_panes"));
+        assert!(!ws.contains("sidebar_dispatch_dot_for_workspace"));
+        assert!(!ws.contains("NeedsYouJump"));
+        assert!(!chrome.contains("term-tab-attn-dot"));
     }
 }
