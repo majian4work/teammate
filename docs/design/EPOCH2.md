@@ -642,7 +642,8 @@ Milestone 2 completes.
 
 **Prerequisite — E2-00: cost baseline** (Windows, no dependency). Record the §7 Cost
 harness on the `v0.5.0` tag for both OSes before any Epoch 2 change, so every later item
-compares against the released build.
+compares against the released build. Recorded in [`EPOCH2_BASELINE.md`](EPOCH2_BASELINE.md)
+(Windows done; Linux column pending).
 
 ### Milestone 1 — toolchain, frames, L1 Delta Push, cross-epoch rejection
 
