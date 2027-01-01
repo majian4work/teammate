@@ -397,7 +397,6 @@ pub enum TextKey {
     TeamChainApprovalTooltip,
     TeamNoMoreWorkspaces,
     TeamAllLiveWorkspaces,
-    TeamAuthorYou,
     TeamAuthorSystem,
     TeamNoteBadge,
     TeamReportBadge,
@@ -1665,9 +1664,6 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
 
         (Locale::En, TextKey::TeamAllLiveWorkspaces) => "All live members",
         (Locale::ZhCn, TextKey::TeamAllLiveWorkspaces) => "所有在线成员",
-
-        (Locale::En, TextKey::TeamAuthorYou) => "You",
-        (Locale::ZhCn, TextKey::TeamAuthorYou) => "我",
 
         (Locale::En, TextKey::TeamAuthorSystem) => "System",
         (Locale::ZhCn, TextKey::TeamAuthorSystem) => "系统",

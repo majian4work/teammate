@@ -14,6 +14,9 @@
 //!   adds a single accent color (`indigo-500`, matching the existing blue chart
 //!   palette) used sparingly: primary buttons, focus rings, and links — not
 //!   splashed across every surface.
+//! - Stock `chart.1..5` are five shades of one blue, which cannot tell Team
+//!   Chat member avatars apart; they are overridden with five distinct hues
+//!   (none of them the indigo accent) so they work as a categorical palette.
 //!
 //! Only color *names* from `gpui-component`'s Tailwind-like palette are used
 //! here (no raw hex), consistent with the "dark-first semantic tokens, no
@@ -61,7 +64,12 @@ const TMATE_THEME_JSON: &str = r##"{
         "switch.background": "#4a5262",
         "switch.thumb.background": "#d8dee9",
         "sidebar.primary.background": "indigo-500",
-        "sidebar.primary.foreground": "white"
+        "sidebar.primary.foreground": "white",
+        "chart.1": "teal-400",
+        "chart.2": "orange-400",
+        "chart.3": "pink-400",
+        "chart.4": "sky-400",
+        "chart.5": "lime-400"
       }
     }
   ]

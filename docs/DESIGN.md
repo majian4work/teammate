@@ -28,6 +28,7 @@ Feature views MUST NEVER hardcode hex/RGB colors. GPUI views read `cx.theme()`; 
 | **Primary Accent** | `indigo-500` | `primary` / `ring` | `--tm-accent` | Primary CTA, focus ring, live session dot, links |
 | **Foreground / Muted** | Theme default | `foreground` / `muted_foreground` | `--tm-fg` / `--tm-fg-muted` | Primary copy vs secondary metadata & offline state; `foreground` is also the opaque terminal cursor, swapped for the best-contrasting cell color when it falls below 3:1 against a light/reverse-video cell (a block cursor redraws its glyph in a contrasting color) |
 | **Semantic Status** | Theme default | `green` / `yellow` / `red` / `blue` | `--tm-status-*` | Online/running, needs approval/warning, error/destructive, address chip |
+| **Identity (Categorical)** | `teal` / `orange` / `pink` / `sky` / `lime` `-400` | `chart_1` … `chart_5` | `--tm-identity-1` … `--tm-identity-5` | Team Chat member avatars only: slot = stable FNV-1a hash of the member alias, drawn as a 20% tint with the full color for initials; never used to convey status |
 
 ### Live vs Offline State Grammar
 - **Online / Live**: Solid accent/green dot + `opacity: 1.0`.

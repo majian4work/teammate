@@ -24,6 +24,80 @@ use tmate_domain::{
 };
 use tmate_i18n::{TextKey, t};
 
+/// Maximum width of a Team Chat bubble column, relative to the message stream.
+const CHAT_BUBBLE_MAX_WIDTH: f32 = 0.8;
+/// Number of categorical avatar colors (`chart_1..=chart_5` theme tokens).
+const CHAT_AVATAR_PALETTE_LEN: usize = 5;
+
+/// Which edge of the Team Chat stream a message is anchored to: the local user's own
+/// messages on the right, every other author (Members, System) on the left.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ChatSide {
+    Left,
+    Right,
+}
+
+pub(crate) fn team_message_side(author: &TeamMessageAuthor) -> ChatSide {
+    match author {
+        TeamMessageAuthor::User => ChatSide::Right,
+        TeamMessageAuthor::Member { .. } | TeamMessageAuthor::System => ChatSide::Left,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ChatAvatar {
+    User,
+    System,
+    /// Initials plus an index into the categorical palette, both derived only from the
+    /// member's alias (its pane id when unlabeled), so a member keeps its look everywhere.
+    Member {
+        initials: String,
+        palette: usize,
+    },
+}
+
+pub(crate) fn team_message_avatar(author: &TeamMessageAuthor) -> ChatAvatar {
+    match author {
+        TeamMessageAuthor::User => ChatAvatar::User,
+        TeamMessageAuthor::System => ChatAvatar::System,
+        TeamMessageAuthor::Member { label, pane_id, .. } => {
+            let key = if label.trim().is_empty() {
+                pane_id.to_string()
+            } else {
+                label.trim().to_string()
+            };
+            ChatAvatar::Member {
+                initials: avatar_initials(&key),
+                palette: avatar_palette_index(&key),
+            }
+        }
+    }
+}
+
+/// Up to two uppercase initials from the first alphanumeric character of the first two
+/// `-` / `_` / `.` / space separated words (`dev-win` → `DW`, `lead` → `L`).
+pub(crate) fn avatar_initials(name: &str) -> String {
+    let initials: String = name
+        .split(|c: char| matches!(c, '-' | '_' | '.' | '/') || c.is_whitespace())
+        .filter_map(|word| word.chars().find(|c| c.is_alphanumeric()))
+        .take(2)
+        .flat_map(char::to_uppercase)
+        .collect();
+    if initials.is_empty() {
+        "?".to_string()
+    } else {
+        initials
+    }
+}
+
+/// Stable (FNV-1a, process- and release-independent) palette slot for an avatar key.
+pub(crate) fn avatar_palette_index(key: &str) -> usize {
+    let hash = key.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
+    });
+    (hash % CHAT_AVATAR_PALETTE_LEN as u64) as usize
+}
+
 /// Stop driving 80ms breathing animation ticks once a Running dispatch has been quiet
 /// for more than 10 minutes so zombie/stale Running cards consume 0 idle CPU.
 pub(crate) const DISPATCH_RUNNING_ANIM_QUIET_CAP_MS: i64 = 10 * 60 * 1000;
@@ -3147,13 +3221,19 @@ impl TmateApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let loc = self.locale;
+        let side = team_message_side(&msg.author);
+        let is_mine = side == ChatSide::Right;
+        // Own messages are identified by side + avatar; only other authors carry a name.
         let author_label = match &msg.author {
-            TeamMessageAuthor::User => t(loc, TextKey::TeamAuthorYou).to_string(),
-            TeamMessageAuthor::Member { label, .. } => format!("@{label}"),
-            TeamMessageAuthor::System => t(loc, TextKey::TeamAuthorSystem).to_string(),
+            TeamMessageAuthor::User => None,
+            TeamMessageAuthor::Member { label, pane_id, .. } => Some(if label.is_empty() {
+                pane_id.to_string()
+            } else {
+                label.clone()
+            }),
+            TeamMessageAuthor::System => Some(t(loc, TextKey::TeamAuthorSystem).to_string()),
         };
-        let is_plain_note =
-            matches!(msg.author, TeamMessageAuthor::User) && msg.dispatches.is_empty();
+        let is_plain_note = is_mine && msg.dispatches.is_empty();
         // Reports carry a forced hop depth (old-daemon guard) but were never forwarded.
         let is_hop_blocked = matches!(msg.author, TeamMessageAuthor::Member { .. })
             && !msg.is_report()
@@ -3167,115 +3247,159 @@ impl TmateApp {
             .as_deref()
             .is_some_and(|id| id == msg.id);
 
-        let mut card = v_flex()
-            .p_3()
+        let meta_chip = |label: String, color: gpui::Hsla, cx: &Context<Self>| {
+            div()
+                .px_1p5()
+                .py_0p5()
+                .rounded_sm()
+                .bg(cx.theme().secondary)
+                .text_xs()
+                .text_color(color)
+                .child(label)
+        };
+        let muted = cx.theme().muted_foreground;
+        let meta = h_flex()
+            .items_center()
+            .gap_1p5()
+            .min_w_0()
+            .when_some(author_label, |el, name| {
+                el.child(
+                    div()
+                        .text_xs()
+                        .font_medium()
+                        .text_color(cx.theme().foreground)
+                        .truncate()
+                        .child(name),
+                )
+            })
+            .when(is_plain_note, |el| {
+                el.child(meta_chip(
+                    t(loc, TextKey::TeamNoteBadge).to_string(),
+                    muted,
+                    cx,
+                ))
+            })
+            .when(msg.hop_depth > 0, |el| {
+                el.child(meta_chip(
+                    format!("{} {}/3", t(loc, TextKey::TeamHopLabel), msg.hop_depth),
+                    muted,
+                    cx,
+                ))
+            })
+            .when(msg.is_report(), |el| {
+                let chat_only = msg.report_recipients.is_empty();
+                let tip = t(
+                    loc,
+                    if chat_only {
+                        TextKey::TeamReportChatOnlyTooltip
+                    } else {
+                        TextKey::TeamReportPendingTooltip
+                    },
+                );
+                el.child(
+                    meta_chip(t(loc, TextKey::TeamReportBadge).to_string(), muted, cx)
+                        .id(gpui::SharedString::from(format!("report-{}", msg.id)))
+                        .tooltip(move |window, cx| {
+                            gpui_kit::component::tooltip::Tooltip::new(tip).build(window, cx)
+                        }),
+                )
+            })
+            .when(is_hop_blocked, |el| {
+                el.child(meta_chip(
+                    t(loc, TextKey::TeamHopLimitReached).to_string(),
+                    cx.theme().danger,
+                    cx,
+                ))
+            })
+            .when(!time_label.is_empty(), |el| {
+                el.child(div().text_xs().text_color(muted).child(time_label))
+            });
+
+        let has_dispatches = !msg.dispatches.is_empty();
+        let mut bubble = v_flex()
+            .min_w_0()
             .gap_2()
+            .px_3()
+            .py_2()
             .rounded_lg()
-            .bg(cx.theme().sidebar)
             .border_1()
             .border_color(if is_highlighted {
                 cx.theme().primary
             } else {
-                cx.theme().border
+                gpui::transparent_black()
             })
+            .bg(if is_mine {
+                cx.theme().primary.opacity(0.16)
+            } else {
+                cx.theme().secondary
+            })
+            .when(has_dispatches, |el| el.w_full())
             .child(
-                h_flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap_1p5()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_semibold()
-                                    .text_color(cx.theme().primary)
-                                    .child(author_label),
-                            )
-                            .when(is_plain_note, |el| {
-                                el.child(
-                                    div()
-                                        .px_1p5()
-                                        .py_0p5()
-                                        .rounded_sm()
-                                        .bg(cx.theme().secondary)
-                                        .text_xs()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(t(loc, TextKey::TeamNoteBadge)),
-                                )
-                            })
-                            .when(msg.hop_depth > 0, |el| {
-                                el.child(
-                                    div()
-                                        .px_1p5()
-                                        .py_0p5()
-                                        .rounded_sm()
-                                        .bg(cx.theme().secondary)
-                                        .text_xs()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(format!(
-                                            "{} {}/3",
-                                            t(loc, TextKey::TeamHopLabel),
-                                            msg.hop_depth
-                                        )),
-                                )
-                            })
-                            .when(msg.is_report(), |el| {
-                                let chat_only = msg.report_recipients.is_empty();
-                                let tip = t(
-                                    loc,
-                                    if chat_only {
-                                        TextKey::TeamReportChatOnlyTooltip
-                                    } else {
-                                        TextKey::TeamReportPendingTooltip
-                                    },
-                                );
-                                el.child(
-                                    div()
-                                        .id(gpui::SharedString::from(format!("report-{}", msg.id)))
-                                        .px_1p5()
-                                        .py_0p5()
-                                        .rounded_sm()
-                                        .bg(cx.theme().secondary)
-                                        .text_xs()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(t(loc, TextKey::TeamReportBadge))
-                                        .tooltip(move |window, cx| {
-                                            gpui_kit::component::tooltip::Tooltip::new(tip)
-                                                .build(window, cx)
-                                        }),
-                                )
-                            })
-                            .when(is_hop_blocked, |el| {
-                                el.child(
-                                    div()
-                                        .px_1p5()
-                                        .py_0p5()
-                                        .rounded_sm()
-                                        .bg(cx.theme().secondary)
-                                        .text_xs()
-                                        .text_color(cx.theme().danger)
-                                        .child(t(loc, TextKey::TeamHopLimitReached)),
-                                )
-                            }),
-                    )
-                    .when(!time_label.is_empty(), |el| {
-                        el.child(
-                            div()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(time_label),
-                        )
-                    }),
-            )
-            .child(div().text_sm().child(msg.body.clone()));
-
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().foreground)
+                    .child(msg.body.clone()),
+            );
         for dispatch in &msg.dispatches {
-            card = card.child(self.render_dispatch_card(dispatch, cx));
+            bubble = bubble.child(self.render_dispatch_card(dispatch, cx));
         }
-        card
+
+        h_flex()
+            .w_full()
+            .items_start()
+            .gap_2()
+            .when(is_mine, |el| el.flex_row_reverse())
+            .child(self.render_team_avatar(&msg.author, cx))
+            .child(
+                v_flex()
+                    .min_w_0()
+                    .max_w(relative(CHAT_BUBBLE_MAX_WIDTH))
+                    .gap_1()
+                    .when(is_mine, |el| el.items_end())
+                    .when(has_dispatches, |el| el.w(relative(CHAT_BUBBLE_MAX_WIDTH)))
+                    .child(meta)
+                    .child(bubble),
+            )
+    }
+
+    fn render_team_avatar(
+        &self,
+        author: &TeamMessageAuthor,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let (tint, content): (gpui::Hsla, AnyElement) = match team_message_avatar(author) {
+            ChatAvatar::User => (
+                cx.theme().primary,
+                Icon::new(IconName::User).small().into_any_element(),
+            ),
+            ChatAvatar::System => (
+                cx.theme().muted_foreground,
+                Icon::new(IconName::Info).small().into_any_element(),
+            ),
+            ChatAvatar::Member { initials, palette } => {
+                let theme = cx.theme();
+                let colors = [
+                    theme.chart_1,
+                    theme.chart_2,
+                    theme.chart_3,
+                    theme.chart_4,
+                    theme.chart_5,
+                ];
+                (colors[palette % colors.len()], initials.into_any_element())
+            }
+        };
+        div()
+            .flex_shrink_0()
+            .size(px(28.0))
+            .rounded_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(tint.opacity(0.2))
+            .text_color(tint)
+            .text_xs()
+            .font_semibold()
+            .child(content)
     }
 
     fn render_dispatch_card(
@@ -3743,7 +3867,70 @@ pub(crate) fn pending_reports_for_panes(
 
 #[cfg(test)]
 mod tests {
-    use super::atomic_mention_backspace_range;
+    use super::{
+        CHAT_AVATAR_PALETTE_LEN, ChatAvatar, ChatSide, atomic_mention_backspace_range,
+        avatar_initials, avatar_palette_index, team_message_avatar, team_message_side,
+    };
+    use tmate_domain::TeamMessageAuthor;
+
+    #[test]
+    fn own_messages_sit_right_and_every_other_author_left() {
+        assert_eq!(team_message_side(&TeamMessageAuthor::User), ChatSide::Right);
+        assert_eq!(
+            team_message_side(&TeamMessageAuthor::System),
+            ChatSide::Left
+        );
+        let member = TeamMessageAuthor::Member {
+            server_id: "bmg-dev".into(),
+            pane_id: "pane-1".into(),
+            label: "dev-win".into(),
+        };
+        assert_eq!(team_message_side(&member), ChatSide::Left);
+    }
+
+    #[test]
+    fn member_avatars_are_stable_per_alias() {
+        assert_eq!(avatar_initials("dev-win"), "DW");
+        assert_eq!(avatar_initials("lead"), "L");
+        assert_eq!(avatar_initials("codex_review.bot"), "CR");
+        assert_eq!(avatar_initials("中文 成员"), "中成");
+        assert_eq!(avatar_initials("--"), "?");
+
+        let member = |server: &str, pane: &str, label: &str| TeamMessageAuthor::Member {
+            server_id: server.into(),
+            pane_id: pane.into(),
+            label: label.into(),
+        };
+        // The same alias looks the same from any server / pane; an unlabeled member
+        // falls back to its pane id.
+        assert_eq!(
+            team_message_avatar(&member("local", "pane-1", "dev-win")),
+            team_message_avatar(&member("bmg-dev", "pane-9", "dev-win")),
+        );
+        assert_eq!(
+            team_message_avatar(&member("local", "pane-abc", "")),
+            ChatAvatar::Member {
+                initials: "PA".into(),
+                palette: avatar_palette_index("pane-abc"),
+            }
+        );
+        assert_eq!(
+            team_message_avatar(&TeamMessageAuthor::User),
+            ChatAvatar::User
+        );
+        assert_eq!(
+            team_message_avatar(&TeamMessageAuthor::System),
+            ChatAvatar::System
+        );
+
+        // Pinned slots: colors must not reshuffle between releases.
+        let slots: Vec<usize> = ["lead", "dev-win", "dev-linux", "review"]
+            .iter()
+            .map(|k| avatar_palette_index(k))
+            .collect();
+        assert!(slots.iter().all(|&i| i < CHAT_AVATAR_PALETTE_LEN));
+        assert_eq!(slots, [2, 1, 3, 2]);
+    }
 
     #[test]
     fn dispatch_card_has_no_interrupt_or_ctrl_c_controls() {
