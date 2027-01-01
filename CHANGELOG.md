@@ -1,11 +1,35 @@
 # Changelog
 
-## v0.5.0 (Unreleased)
+## v0.5.0
 
-### Changes
-- **Team Chat refuses oversized messages**: a post too large to replicate as a single Mesh frame (measured after encoding) is rejected before it is stored, shown, or dispatched; Desktop keeps the text in the composer and asks you to shorten or split it.
+> **Epoch 1 rolling release**: stays on `EPOCH = 1` (`L0`/`L1`/`L2`/`L3` = `1`, `storage_schema = 2`) with backward/forward rolling compatibility against Epoch 1 `0.4.0` peers and live `tmate-runner` processes. (The historical pre-Epoch-1 `v0.4.0` notes below describe the earlier Session→Pane transition and do not apply to rolling upgrades from Epoch 1 `0.4.0` to `0.5.0`.)
 
-## v0.4.0 (Unreleased — Breaking)
+### Features
+- **Right Tool Rail & synced Todo panel**: added a collapsible right Tool Rail in Desktop with an owner-authoritative, Mesh-synced Todo panel (`L1`/`L3` sync, `tmate todo` CLI, and MCP tools).
+- **Cross-machine SSH agent relay (Linux & Windows)**: implemented Phase 1 (Linux consumer + Windows/Linux providers with fixed-source credential rules) and Phase 2 (Windows consumer over owner-only named pipe `\\.\pipe\tmate-ssh-agent-<sid>-<random>` with `PIPE_REJECT_REMOTE_CLIENTS` and pane-scoped `TMATE_SSH_CONFIG` injection).
+- **`tmate upgrade` CLI**: added `tmate upgrade` (`check`, `status`, and local/NodeId-pinned remote upgrade triggers) backed by `tmated`'s self-managed L0 lifecycle.
+- **Team Chat history, idle wakeup & delegation tree**:
+  - Added Team Chat IM bubbles/avatars, scrollbar, older-page prefetch, and history retention.
+  - Added two-phase idle wakeup for pending Team reports (native non-PTY wakeup tier + PTY fallback).
+  - Added delegation tree rows in the sidebar (`docs/design/DELEGATION.md`).
+  - Refuses oversized Team Chat messages before storage/display/dispatch, keeping composer text intact with localized guidance.
+- **Desktop sidebar & workspace polish**:
+  - Show Team member `@alias` beside sidebar Workspace names and Tab titles with zero-gap collapse when space is tight.
+  - Unified status indication to one self-explanatory status icon per sidebar row and Tab, plus single-source `wN` ordering across sidebar and Quick Switcher.
+  - Protected confirmed workspace renames from being overwritten by stale mirrors or snapshots.
+
+### Performance & Reliability
+- **Storage & Mesh I/O**: indexed `causal_events` hot paths, bounded SQLite vacuum, bounded Mesh sync memory, pruned `team_report` metadata, and eliminated `SyncDynamicVars` retry storms via per-peer push state.
+- **Terminal & Runner fidelity**:
+  - Kept scrolled-back terminal view anchored without duplicating the first line.
+  - Prevented TUI box borders from realigning as a right prompt on resize, and preserved wrapped wide-char replay across wider receivers.
+  - Tracked `ReadOutput` report state per reader without breaking short-connection long-polls.
+- **Lifecycle & Self-Evolve**:
+  - Safely retired exited panes, empty workspaces, and self-evolve worktrees (including launch-recorded worktrees whose directory was already deleted).
+  - Preferred the standard install directory when auto-spawning `tmated` / `tmate-runner`.
+  - Cleared all remaining workspace-wide clippy baseline warnings (`-D warnings`).
+
+## v0.4.0 (Historical — Pre-Epoch-1 Breaking Notes)
 
 ### Breaking Changes
 - **Unified `Session` -> `Pane` terminology across all APIs, protocols, CLI, MCP, and storage**:
