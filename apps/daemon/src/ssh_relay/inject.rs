@@ -1,6 +1,8 @@
 //! Per-pane SSH wiring under `<data_dir>/agent-hooks/<pane_id>/ssh/`: a generated `ssh_config`
-//! (host → relayed `.pub` key, then the user's own config) and thin `ssh`/`scp`/`sftp`
-//! wrappers that add `-F <ssh_config>` unless the caller already passed `-F`.
+//! (host → relayed `.pub` key, then the user's own config) plus, on Unix, thin
+//! `ssh`/`scp`/`sftp` wrappers that add `-F <ssh_config>` unless the caller already passed
+//! `-F`. Windows panes get the same `-F` behaviour from PowerShell functions defined by the
+//! Teammate login-shell init script (driven by `TMATE_SSH_CONFIG`).
 
 use std::path::{Path, PathBuf};
 
@@ -16,8 +18,32 @@ pub fn pane_ssh_bin_dir(data_dir: &Path, pane_id: &str) -> PathBuf {
     pane_ssh_dir(data_dir, pane_id).join("bin")
 }
 
+pub fn pane_ssh_config_path(data_dir: &Path, pane_id: &str) -> PathBuf {
+    pane_ssh_dir(data_dir, pane_id).join("ssh_config")
+}
+
+/// Quote a path for `ssh_config`. Windows paths use `/` because OpenSSH treats `\` before a
+/// quote or another `\` as an escape.
 fn quote_config_path(p: &Path) -> String {
-    format!("\"{}\"", p.to_string_lossy().replace('"', ""))
+    let s = p.to_string_lossy().replace('"', "");
+    let s = if cfg!(windows) {
+        s.replace('\\', "/")
+    } else {
+        s
+    };
+    format!("\"{s}\"")
+}
+
+/// The system-wide client config that `-F` would otherwise skip.
+fn system_ssh_config() -> Option<PathBuf> {
+    let p = if cfg!(windows) {
+        PathBuf::from(std::env::var_os("ProgramData")?)
+            .join("ssh")
+            .join("ssh_config")
+    } else {
+        PathBuf::from("/etc/ssh/ssh_config")
+    };
+    p.exists().then_some(p)
 }
 
 pub fn render_ssh_config(
@@ -45,8 +71,8 @@ pub fn render_ssh_config(
             quote_config_path(&home.join(".ssh").join("config"))
         ));
     }
-    if Path::new("/etc/ssh/ssh_config").exists() {
-        out.push_str("Include /etc/ssh/ssh_config\n");
+    if let Some(system) = system_ssh_config() {
+        out.push_str(&format!("Include {}\n", quote_config_path(&system)));
     }
     out
 }
@@ -89,18 +115,21 @@ pub fn materialize_pane_ssh_dir(
 ) -> std::io::Result<()> {
     let dir = pane_ssh_dir(data_dir, pane_id);
     let keys = dir.join("keys");
-    let bin = dir.join("bin");
     let _ = std::fs::remove_dir_all(&keys);
     std::fs::create_dir_all(&keys)?;
-    std::fs::create_dir_all(&bin)?;
     for (i, m) in mappings.iter().enumerate() {
         std::fs::write(
             keys.join(format!("{}.pub", i + 1)),
             format!("{}\n", m.public_key.trim()),
         )?;
     }
-    let config = dir.join("ssh_config");
+    let config = pane_ssh_config_path(data_dir, pane_id);
     std::fs::write(&config, render_ssh_config(&dir, mappings, home))?;
+    if cfg!(windows) {
+        return Ok(());
+    }
+    let bin = dir.join("bin");
+    std::fs::create_dir_all(&bin)?;
     for tool in WRAPPED_TOOLS {
         let path = bin.join(tool);
         std::fs::write(&path, render_wrapper(tool, &bin, &config))?;
@@ -173,5 +202,116 @@ mod tests {
     fn wrapper_passes_through_explicit_f() {
         assert_eq!(run_wrapper(&["-F", "/x", "host"]).trim(), "-F /x host");
         assert_eq!(run_wrapper(&["-F/y", "host"]).trim(), "-F/y host");
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    fn mappings() -> Vec<SshHostKeyMapping> {
+        vec![SshHostKeyMapping {
+            host_pattern: "gh".into(),
+            public_key: "ssh-ed25519 AAAAx".into(),
+            ..Default::default()
+        }]
+    }
+
+    #[test]
+    fn windows_pane_dir_has_forward_slash_config_and_no_sh_wrappers() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        materialize_pane_ssh_dir(&data, "pane-1", &mappings(), Some(dir.path())).unwrap();
+        assert!(!pane_ssh_bin_dir(&data, "pane-1").exists());
+        let cfg = std::fs::read_to_string(pane_ssh_config_path(&data, "pane-1")).unwrap();
+        assert!(!cfg.contains('\\'), "{cfg}");
+        assert!(cfg.contains("/keys/1.pub\"\n  IdentitiesOnly yes"), "{cfg}");
+        // Real Win32-OpenSSH accepts the generated file and resolves the pinned key.
+        let ssh = std::path::Path::new(r"C:\Windows\System32\OpenSSH\ssh.exe");
+        let ssh = if ssh.exists() {
+            ssh.to_path_buf()
+        } else {
+            std::path::PathBuf::from(r"C:\Program Files\OpenSSH\ssh.exe")
+        };
+        if !ssh.exists() {
+            return;
+        }
+        let out = std::process::Command::new(&ssh)
+            .arg("-G")
+            .arg("-F")
+            .arg(pane_ssh_config_path(&data, "pane-1"))
+            .arg("gh")
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).to_lowercase();
+        assert!(out.status.success(), "{out:?}");
+        assert!(text.contains("identitiesonly yes"), "{text}");
+        assert!(text.contains("keys/1.pub"), "{text}");
+    }
+
+    #[test]
+    fn powershell_ssh_functions_add_pane_config_unless_f_is_given() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let hooks = crate::ensure_shell_env_hooks(&data).unwrap();
+        materialize_pane_ssh_dir(&data, "pane-1", &mappings(), Some(dir.path())).unwrap();
+        let cfg = pane_ssh_config_path(&data, "pane-1");
+        let bin = dir.path().join("fakebin");
+        std::fs::create_dir_all(&bin).unwrap();
+        for tool in WRAPPED_TOOLS {
+            // Echo the arguments, then any piped stdin.
+            std::fs::write(
+                bin.join(format!("{tool}.cmd")),
+                format!("@echo off\r\necho {tool} %*\r\nfindstr \"^\"\r\n"),
+            )
+            .unwrap();
+        }
+        let init = hooks.pwsh_init.to_string_lossy().replace('\'', "''");
+        let script = format!(
+            ". '{init}'\n\
+             Write-Output ('A:' + ((ssh host uptime) -join ' '))\n\
+             Write-Output ('B:' + ((ssh -F C:/x host) -join ' '))\n\
+             Write-Output ('C:' + ((scp -Fcfg a b) -join ' '))\n\
+             Write-Output ('D:' + (('piped' | sftp host) -join ' '))\n\
+             $env:TMATE_SSH_CONFIG = 'C:/does/not/exist'\n\
+             Write-Output ('E:' + ((ssh host) -join ' '))\n"
+        );
+        let path = format!("{};{}", bin.display(), std::env::var("PATH").unwrap());
+        let ps1 = dir.path().join("t.ps1");
+        std::fs::write(&ps1, script).unwrap();
+        let out = std::process::Command::new("powershell")
+            .args([
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+            ])
+            .arg(&ps1)
+            .env("PATH", path)
+            .env("TMATE_SSH_CONFIG", &cfg)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let line = |p: &str| {
+            stdout
+                .lines()
+                .find(|l| l.starts_with(p))
+                .unwrap_or_else(|| {
+                    panic!(
+                        "{p} missing: {stdout}\n{}",
+                        String::from_utf8_lossy(&out.stderr)
+                    )
+                })
+                .to_string()
+        };
+        let cfg = cfg.to_string_lossy();
+        assert_eq!(line("A:").trim(), format!("A:ssh -F {cfg} host uptime"));
+        assert_eq!(line("B:").trim(), "B:ssh -F C:/x host");
+        assert_eq!(line("C:").trim(), "C:scp -Fcfg a b");
+        assert_eq!(line("D:").trim(), format!("D:sftp -F {cfg} host piped"));
+        assert_eq!(line("E:").trim(), "E:ssh host");
     }
 }

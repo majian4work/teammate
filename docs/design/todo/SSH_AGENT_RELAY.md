@@ -1,6 +1,6 @@
 # Design draft: SSH Agent forwarding (implements the "Local SSH Agent" switch)
 
-**Status:** approved by `@majian4work` on 2026-12-31 (see DECISIONS.md); Phase 1 (backend + L3) implemented; Phase 2 (Desktop UI, Windows consumer) pending. **Design change:** adds a new L3 capability and a new frame (a new long-lived wire concept). On approval, record it in DECISIONS.md.
+**Status:** approved by `@majian4work` on 2026-12-31 (see DECISIONS.md); Phase 1 (backend + L3) implemented; Phase 2 Windows consumer (named pipe) implemented; Phase 2 Desktop UI and Git for Windows' bundled MSYS ssh pending. **Design change:** adds a new L3 capability and a new frame (a new long-lived wire concept). On approval, record it in DECISIONS.md.
 **Existing design:** AGENTS.md §1 "Environment & Dynamic Credentials": on/off switch only; never read, display or store key material. The gh source-node model already exists (`SharedUserSettingsDoc.dynamic_creds[kind].source_node_id`, `MeshFrame::SyncDynamicVars`).
 
 ## Goal
@@ -33,7 +33,7 @@ pane on B: ssh/git ──unix socket──> tmated(B) relay ──L3 mTLS frame�
                                     (one conn_id per local connection)          (one agent connection per conn_id)
 ```
 - The agent protocol is request/response: 4-byte length + message. B reads one complete message and sends `SshAgentRelay { conn_id, seq, msg: bytes }`; A replies `SshAgentRelayResult { conn_id, seq, msg }`. No streaming channel is needed.
-- A keeps one real agent connection per `conn_id`, so per-connection state such as `session-bind@openssh.com` stays correct. B sends `SshAgentClose { conn_id }` when the local connection closes; A also closes after 60 s idle. A closed connection (Close frame, switch off, idle) is marked cancelled: requests still queued on it fail and never reach the agent. Stopping B's socket also ends its accepted local connections.
+- A keeps one real agent connection per `conn_id`, so per-connection state such as `session-bind@openssh.com` stays correct. B sends `SshAgentClose { conn_id }` when the local connection closes; A also closes after 60 s idle. A closed connection (Close frame, switch off, idle) is marked cancelled: requests still queued on it fail and never reach the agent. `Close` and `Relay` may travel on different streams, so A remembers each `(peer, conn_id)` it received `Close` for (5 min TTL, at most 4096, oldest evicted first); a `Relay` arriving after its `Close` is refused without opening a new agent connection. Stopping B's socket also ends its accepted local connections.
 - **Capability negotiation:** L3 capability `ssh_agent_relay`. Peers that do not advertise it do not get B-side injection. All fields use `#[serde(default)]`. L0 is not touched.
 
 ## Security
@@ -43,11 +43,13 @@ pane on B: ssh/git ──unix socket──> tmated(B) relay ──L3 mTLS frame�
 2. A provider serves only paired, mTLS-authenticated peers, and only while the switch is on and it is itself available. Relay frames are rejected when the switch is off.
    Outbound, every relay frame and every credential sync (settings, `SyncDynamicVars`, the `SyncRemoteDotenv` fallback) is pinned to the NodeId the sender chose: the mTLS handshake must prove that identity before the frame is written, even if the address now maps to another paired node; a peer without a known NodeId gets nothing.
 3. **B-side socket:** `<data_dir>/ssh-agent/agent.sock`, directory 0700 and socket 0600, so only processes of the same user can connect. This is the same trust boundary as `ssh -A`, and the UI states it.
+   **Windows:** a dedicated pipe `\\.\pipe\tmate-ssh-agent-<hash(user SID, data_dir)>-<96 random bits>` (never `openssh-ssh-agent`), held by tmated, with a fresh random suffix on every activation so names cannot be guessed in advance and never collide across activations. Security boundary: other users and remote clients are excluded by the owner-SID DACL and `PIPE_REJECT_REMOTE_CLIENTS` (other local users can still enumerate live names; the DACL, not the name, is the boundary). Windows cannot prevent a malicious process of the *same* user from re-creating an exact released name — the same threat model as a same-UID process re-binding an unlinked Unix socket, and such a process already has equivalent local access; shells drop Teammate's old names (any `<base>-` value) when the relay is switched off; the daemon registers that prefix at startup, so its refresh script restores them even if the relay never turns back on after a restart (limit: a pane only receives refresh scripts from the daemon instance whose endpoint and token it was launched with). Every instance carries an explicit protected DACL granting only the current token user (`O:<sid>D:P(A;;GA;;;<sid>)`), rejects remote clients, and the first instance is created with `FILE_FLAG_FIRST_PIPE_INSTANCE`; if the name is already owned (squatter or a second daemon) the relay stays off and nothing is injected. The next instance is created before the current one is handed off, so the name never lapses while active.
+   **Limits (both platforms):** at most 32 concurrent local connections, 60 s idle / 10 s per frame (header, body and write), 256 KiB per message received, sent or aggregated; identities 1.5 s per provider, and one 60 s budget shared by every sign fallback. Providers are recorded before a request is sent, so every contacted provider gets `Close` on EOF, timeout or stop.
 4. **Audit:** A writes an aggregated audit entry for each sign request ("bmg-dev requested 1 signature"). Key material, public-key blobs and data being signed are never logged.
 5. **Zero cost when off:** no listening socket and no background task.
 
 ## Injection (per-launch, zero global config)
-- When B is a consumer, `SSH_AUTH_SOCK=<B socket>` is injected into the pane at launch, and the existing `/_tmate/env.sh` live refresh pushes it to running shells. When the switch is turned off, the variable is `unset`.
+- When B is a consumer, `SSH_AUTH_SOCK=<B socket>` is injected into the pane at launch, and the existing `/_tmate/env.sh` live refresh pushes it to running shells. Turning the relay on captures the pane's current `SSH_AUTH_SOCK` (unless it already is one of Teammate's endpoints) as the value to restore; turning it off restores that value (or unsets it) only while `SSH_AUTH_SOCK` still points at a Teammate endpoint, so a value the user chose meanwhile is kept.
 - Only Teammate panes are affected. Nothing writes `~/.ssh/config`, rc files, or the user's own `SSH_AUTH_SOCK` outside Teammate.
 - When the source is B itself, nothing is injected (local panes already inherit the native agent).
 
@@ -61,6 +63,7 @@ pane on B: ssh/git ──unix socket──> tmated(B) relay ──L3 mTLS frame�
 - **Unmapped hosts:** ssh behaves as before and tries the agent's keys in order.
 - **Effect:** the user maintains `~/.ssh/config` only on A. The manually synced `IdentityFile` entries on remote machines can be removed. Nothing outside Teammate panes is affected, and `~/.ssh/config` is never written on either side (§1 read-only rule).
 - **Off:** delete the pane ssh directory, restore `PATH`, and `unset SSH_AUTH_SOCK`.
+- **Windows:** no `PATH` change and no wrappers. The pane gets `TMATE_SSH_CONFIG=<pane ssh_config>` (paths written with `/`, `Include` of `%ProgramData%\ssh\ssh_config` when present, then `~/.ssh/config`), and Teammate's own per-pane PowerShell init defines `ssh`/`scp`/`sftp` functions that add `-F` unless the user passed one. `git` and `cmd.exe` use the relay through `SSH_AUTH_SOCK` without the host → key mapping. The PowerShell refresh sets the pipe while on and, when off, removes or restores `SSH_AUTH_SOCK` only if it still holds Teammate's value.
 
 ## UI (reuse the existing "Servers → Environment & Credentials" panel; user-decided 2026-12-31)
 - No new entry point. Upgrade the existing dynamic-credential rows (`apps/desktop/src/views/settings.rs` ~205–320):
@@ -83,7 +86,7 @@ pane on B: ssh/git ──unix socket──> tmated(B) relay ──L3 mTLS frame�
 
 ## Phases
 - **Phase 1:** consumer B on Linux/macOS (unix socket); source A on Windows (OpenSSH pipe) and Linux/macOS (`SSH_AUTH_SOCK`). This covers the main scenario: Windows/laptop as source, Linux dev machine as consumer.
-- **Phase 2 (later):** consumer B on Windows (named pipe), and Git for Windows' bundled MSYS ssh. Not in Phase 1.
+- **Phase 2:** consumer B on Windows (named pipe, Windows OpenSSH client) — implemented. Git for Windows' bundled MSYS ssh cannot use a named-pipe agent (it needs a Cygwin socket emulation) and remains pending; users point `core.sshCommand` at Windows OpenSSH meanwhile.
 
 ## Tests
 - Relay unit tests: allowlist, conn_id lifecycle, idle close.

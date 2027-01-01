@@ -292,6 +292,9 @@ pub struct CredentialProxyStore {
     pub ssh_agent_sock: Option<String>,
     /// Last relay socket ever exported, so deactivation can restore shells that still point at it.
     pub ssh_agent_managed_sock: Option<String>,
+    /// Prefix shared by every relay endpoint this daemon may have exported (Windows rotates the
+    /// pipe name per activation); `None` means exactly `ssh_agent_managed_sock`.
+    pub ssh_agent_managed_prefix: Option<String>,
 }
 
 impl Default for CredentialProxyStore {
@@ -305,6 +308,7 @@ impl Default for CredentialProxyStore {
             dotenv_token: tmate_domain::new_id("tmenv"),
             ssh_agent_sock: None,
             ssh_agent_managed_sock: None,
+            ssh_agent_managed_prefix: None,
         }
     }
 }
@@ -344,22 +348,92 @@ impl CredentialProxyStore {
         self.ssh_agent_sock = sock;
     }
 
+    /// [`Self::set_ssh_agent_relay`] where any `SSH_AUTH_SOCK` starting with `prefix` counts as
+    /// Teammate's own (older activations included): never captured as the user's original, and
+    /// restored on deactivation.
+    pub fn set_ssh_agent_relay_with_prefix(&mut self, sock: Option<String>, prefix: String) {
+        self.set_ssh_agent_relay(sock);
+        self.ssh_agent_managed_prefix = Some(prefix);
+    }
+
+    /// Records which `SSH_AUTH_SOCK` values are Teammate's own without activating the relay
+    /// (daemon start): shells still holding an endpoint from before a restart are restored even
+    /// if the relay never comes back on. `sock` is an exact endpoint (Unix), `prefix` covers
+    /// every rotated one (Windows `<base>-`).
+    pub fn mark_ssh_agent_managed(&mut self, sock: Option<String>, prefix: String) {
+        if sock.is_some() {
+            self.ssh_agent_managed_sock = sock;
+        }
+        self.ssh_agent_managed_prefix = Some(prefix);
+    }
+
+    /// POSIX `case` pattern matching Teammate-managed `SSH_AUTH_SOCK` values (`None` when
+    /// nothing was ever managed).
+    fn managed_sock_case_pattern(&self, sock: Option<&str>) -> Option<String> {
+        match (self.ssh_agent_managed_prefix.as_deref(), sock) {
+            (Some(p), s) if s != Some(p) => {
+                Some(format!("{}*", tmate_domain::shell_single_quote(p)))
+            }
+            (_, Some(s)) => Some(tmate_domain::shell_single_quote(s)),
+            _ => None,
+        }
+    }
+
+    /// PowerShell condition true when `$env:SSH_AUTH_SOCK` is Teammate-managed.
+    fn managed_sock_pwsh_test(&self, sock: Option<&str>) -> Option<String> {
+        let quote = |s: &str| format!("'{}'", s.replace('\'', "''"));
+        match (self.ssh_agent_managed_prefix.as_deref(), sock) {
+            (Some(p), s) if s != Some(p) => Some(format!(
+                "\"$env:SSH_AUTH_SOCK\".StartsWith({}, [System.StringComparison]::OrdinalIgnoreCase)",
+                quote(p)
+            )),
+            (_, Some(s)) => Some(format!("$env:SSH_AUTH_SOCK -eq {}", quote(s))),
+            _ => None,
+        }
+    }
+
     /// POSIX lines for the SSH agent relay. Active: point `SSH_AUTH_SOCK` at the relay socket and
     /// idempotently prepend the pane's `$TMATE_SSH_BIN_DIR` wrappers. Inactive: restore the
     /// original `SSH_AUTH_SOCK` (only if it still points at the relay) and drop the wrappers.
     fn render_ssh_agent_relay_lines(&self) -> String {
         if let Some(sock) = &self.ssh_agent_sock {
+            // Capture the value the user has right now (it may have changed since launch) unless
+            // it already is one of ours, so deactivation restores the latest user choice.
             return format!(
-                "export SSH_AUTH_SOCK={}\nif [ -n \"${{TMATE_SSH_BIN_DIR:-}}\" ]; then case \":$PATH:\" in *\":$TMATE_SSH_BIN_DIR:\"*) ;; *) export PATH=\"$TMATE_SSH_BIN_DIR:$PATH\" ;; esac; fi\n",
+                "case \"${{SSH_AUTH_SOCK:-}}\" in {}) ;; *) if [ -n \"${{SSH_AUTH_SOCK:-}}\" ]; then export TMATE_ORIG_SSH_AUTH_SOCK=\"$SSH_AUTH_SOCK\"; else unset TMATE_ORIG_SSH_AUTH_SOCK; fi ;; esac\nexport SSH_AUTH_SOCK={}\nif [ -n \"${{TMATE_SSH_BIN_DIR:-}}\" ]; then case \":$PATH:\" in *\":$TMATE_SSH_BIN_DIR:\"*) ;; *) export PATH=\"$TMATE_SSH_BIN_DIR:$PATH\" ;; esac; fi\n",
+                self.managed_sock_case_pattern(Some(sock))
+                    .unwrap_or_default(),
                 tmate_domain::shell_single_quote(sock)
             );
         }
-        let Some(sock) = &self.ssh_agent_managed_sock else {
+        let Some(pattern) = self.managed_sock_case_pattern(self.ssh_agent_managed_sock.as_deref())
+        else {
             return String::new();
         };
         format!(
-            "if [ \"${{SSH_AUTH_SOCK:-}}\" = {} ]; then if [ -n \"${{TMATE_ORIG_SSH_AUTH_SOCK:-}}\" ]; then export SSH_AUTH_SOCK=\"$TMATE_ORIG_SSH_AUTH_SOCK\"; else unset SSH_AUTH_SOCK; fi; fi\nif [ -n \"${{TMATE_SSH_BIN_DIR:-}}\" ]; then case \":$PATH:\" in *\":$TMATE_SSH_BIN_DIR:\"*) PATH=\":$PATH:\"; PATH=\"${{PATH//:$TMATE_SSH_BIN_DIR:/:}}\"; PATH=\"${{PATH#:}}\"; export PATH=\"${{PATH%:}}\" ;; esac; fi\n",
-            tmate_domain::shell_single_quote(sock)
+            "case \"${{SSH_AUTH_SOCK:-}}\" in {}) if [ -n \"${{TMATE_ORIG_SSH_AUTH_SOCK:-}}\" ]; then export SSH_AUTH_SOCK=\"$TMATE_ORIG_SSH_AUTH_SOCK\"; else unset SSH_AUTH_SOCK; fi ;; esac\nif [ -n \"${{TMATE_SSH_BIN_DIR:-}}\" ]; then case \":$PATH:\" in *\":$TMATE_SSH_BIN_DIR:\"*) PATH=\":$PATH:\"; PATH=\"${{PATH//:$TMATE_SSH_BIN_DIR:/:}}\"; PATH=\"${{PATH#:}}\"; export PATH=\"${{PATH%:}}\" ;; esac; fi\n",
+            pattern
+        )
+    }
+
+    /// PowerShell counterpart of [`Self::render_ssh_agent_relay_lines`]. `PATH` is never touched
+    /// (the `ssh`/`scp`/`sftp` `-F` functions are driven by `$env:TMATE_SSH_CONFIG`); inactive
+    /// restores the original agent only while `SSH_AUTH_SOCK` still points at the relay pipe.
+    fn render_ssh_agent_relay_pwsh_lines(&self) -> String {
+        let quote = |s: &str| format!("'{}'", s.replace('\'', "''"));
+        if let Some(sock) = &self.ssh_agent_sock {
+            return format!(
+                "if (-not ({})) {{ if ($env:SSH_AUTH_SOCK) {{ $env:TMATE_ORIG_SSH_AUTH_SOCK = $env:SSH_AUTH_SOCK }} else {{ Remove-Item -Path 'Env:TMATE_ORIG_SSH_AUTH_SOCK' -ErrorAction SilentlyContinue }} }}\n$env:SSH_AUTH_SOCK = {}\n",
+                self.managed_sock_pwsh_test(Some(sock)).unwrap_or_default(),
+                quote(sock)
+            );
+        }
+        let Some(test) = self.managed_sock_pwsh_test(self.ssh_agent_managed_sock.as_deref()) else {
+            return String::new();
+        };
+        format!(
+            "if ({}) {{ if ($env:TMATE_ORIG_SSH_AUTH_SOCK) {{ $env:SSH_AUTH_SOCK = $env:TMATE_ORIG_SSH_AUTH_SOCK }} else {{ Remove-Item -Path 'Env:SSH_AUTH_SOCK' -ErrorAction SilentlyContinue }} }}\n",
+            test
         )
     }
 
@@ -422,6 +496,7 @@ impl CredentialProxyStore {
                 out.push_str("'\n");
             }
         }
+        out.push_str(&self.render_ssh_agent_relay_pwsh_lines());
         out
     }
 }
@@ -798,6 +873,212 @@ mod tests {
         ];
         for (shell, res) in eval_in_shells(&off, &env_user) {
             assert_eq!(res, "/user-chosen.sock|/usr/bin", "{shell}");
+        }
+    }
+
+    /// Run the rendered PowerShell script and print `SSH_AUTH_SOCK` (or `<unset>`).
+    fn eval_in_pwsh(script: &str, env: &[(&str, &str)]) -> Option<String> {
+        let shell = if cfg!(windows) { "powershell" } else { "pwsh" };
+        let mut cmd = std::process::Command::new(shell);
+        cmd.args(["-NoProfile", "-NonInteractive", "-Command", "-"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .env_remove("SSH_AUTH_SOCK")
+            .env_remove("TMATE_ORIG_SSH_AUTH_SOCK");
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
+        let mut child = cmd.spawn().ok()?;
+        {
+            use std::io::Write;
+            let mut stdin = child.stdin.take()?;
+            writeln!(
+                stdin,
+                "{script}\nif ($null -eq $env:SSH_AUTH_SOCK) {{ '<unset>' }} else {{ $env:SSH_AUTH_SOCK }}"
+            )
+            .ok()?;
+        }
+        let out = child.wait_with_output().ok()?;
+        Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    }
+
+    #[test]
+    fn ssh_agent_relay_pwsh_lines_set_pipe_and_restore_only_managed_value() {
+        let pipe = r"\\.\pipe\tmate-ssh-agent-abc";
+        let mut store = CredentialProxyStore::default();
+        assert!(!store.render_dotenv_pwsh_script().contains("SSH_AUTH_SOCK"));
+
+        store.set_ssh_agent_relay(Some(pipe.into()));
+        let on = store.render_dotenv_pwsh_script();
+        assert!(on.contains(r"$env:SSH_AUTH_SOCK = '\\.\pipe\tmate-ssh-agent-abc'"));
+        assert!(!on.contains("PATH"));
+        if let Some(res) = eval_in_pwsh(&on, &[("SSH_AUTH_SOCK", "orig")]) {
+            assert_eq!(res, pipe);
+        }
+
+        store.set_ssh_agent_relay(None);
+        let off = store.render_dotenv_pwsh_script();
+        assert!(!off.contains("$env:SSH_AUTH_SOCK = '"));
+        let Some(restored) = eval_in_pwsh(
+            &off,
+            &[
+                ("SSH_AUTH_SOCK", &pipe.to_uppercase()),
+                ("TMATE_ORIG_SSH_AUTH_SOCK", r"\\.\pipe\openssh-ssh-agent"),
+            ],
+        ) else {
+            return;
+        };
+        assert_eq!(restored, r"\\.\pipe\openssh-ssh-agent");
+        // No original agent: drop the variable so OpenSSH falls back to its native pipe.
+        assert_eq!(
+            eval_in_pwsh(&off, &[("SSH_AUTH_SOCK", pipe)]).unwrap(),
+            "<unset>"
+        );
+        // A value the user switched to on purpose is left alone.
+        assert_eq!(
+            eval_in_pwsh(
+                &off,
+                &[
+                    ("SSH_AUTH_SOCK", "user-chosen"),
+                    ("TMATE_ORIG_SSH_AUTH_SOCK", "orig")
+                ]
+            )
+            .unwrap(),
+            "user-chosen"
+        );
+    }
+
+    #[test]
+    fn ssh_agent_relay_pwsh_takeover_captures_latest_user_value_and_restores_any_generation() {
+        let prefix = r"\\.\pipe\tmate-ssh-agent-abc-";
+        let old_gen = r"\\.\pipe\tmate-ssh-agent-abc-1111";
+        let new_gen = r"\\.\pipe\tmate-ssh-agent-abc-2222";
+        let mut store = CredentialProxyStore::default();
+        store.set_ssh_agent_relay_with_prefix(Some(new_gen.into()), prefix.into());
+        let on = store.render_dotenv_pwsh_script();
+        store.set_ssh_agent_relay_with_prefix(None, prefix.into());
+        let off = store.render_dotenv_pwsh_script();
+        let on_off = format!("{on}\n{off}");
+        // While the relay was off the user switched to X: turning it on and off again lands on X,
+        // not on the stale launch-time snapshot.
+        let Some(res) = eval_in_pwsh(
+            &on_off,
+            &[
+                ("SSH_AUTH_SOCK", "user-x"),
+                ("TMATE_ORIG_SSH_AUTH_SOCK", "launch-time"),
+            ],
+        ) else {
+            return;
+        };
+        assert_eq!(res, "user-x");
+        // The user cleared it while off: stays cleared.
+        assert_eq!(
+            eval_in_pwsh(&on_off, &[("TMATE_ORIG_SSH_AUTH_SOCK", "launch-time")]).unwrap(),
+            "<unset>"
+        );
+        // A pane still on an older activation's pipe is ours: never captured, and restored.
+        let env_old = [
+            ("SSH_AUTH_SOCK", &old_gen.to_uppercase()[..]),
+            ("TMATE_ORIG_SSH_AUTH_SOCK", r"\\.\pipe\openssh-ssh-agent"),
+        ];
+        assert_eq!(
+            eval_in_pwsh(&on_off, &env_old).unwrap(),
+            r"\\.\pipe\openssh-ssh-agent"
+        );
+        assert_eq!(
+            eval_in_pwsh(&off, &env_old).unwrap(),
+            r"\\.\pipe\openssh-ssh-agent"
+        );
+        assert_eq!(eval_in_pwsh(&on, &env_old).unwrap(), new_gen);
+    }
+
+    #[test]
+    fn restarted_daemon_that_never_activates_still_restores_old_relay_pipes() {
+        // A fresh store (daemon restart) that only knows the managed prefix, never a socket.
+        let mut store = CredentialProxyStore::default();
+        store.mark_ssh_agent_managed(None, r"\\.\pipe\tmate-ssh-agent-abc-".into());
+        let off = store.render_dotenv_pwsh_script();
+        assert!(
+            !off.contains("$env:SSH_AUTH_SOCK = '"),
+            "never points shells at a pipe"
+        );
+        let old = r"\\.\pipe\tmate-ssh-agent-abc-5f0e1d2c3b4a596877665544";
+        let Some(res) = eval_in_pwsh(
+            &off,
+            &[
+                ("SSH_AUTH_SOCK", old),
+                ("TMATE_ORIG_SSH_AUTH_SOCK", r"\\.\pipe\openssh-ssh-agent"),
+            ],
+        ) else {
+            return;
+        };
+        assert_eq!(res, r"\\.\pipe\openssh-ssh-agent");
+        assert_eq!(
+            eval_in_pwsh(&off, &[("SSH_AUTH_SOCK", old)]).unwrap(),
+            "<unset>"
+        );
+        assert_eq!(
+            eval_in_pwsh(&off, &[("SSH_AUTH_SOCK", "user-x")]).unwrap(),
+            "user-x",
+            "a user value is never touched"
+        );
+
+        let sock = "/d/ssh-agent/agent.sock";
+        let mut store = CredentialProxyStore::default();
+        store.mark_ssh_agent_managed(Some(sock.into()), sock.into());
+        let off = store.render_dotenv_shell_script();
+        for (shell, res) in eval_in_shells(
+            &off,
+            &[
+                ("PATH", "/usr/bin"),
+                ("SSH_AUTH_SOCK", sock),
+                ("TMATE_ORIG_SSH_AUTH_SOCK", "/user.sock"),
+            ],
+        ) {
+            assert_eq!(res, "/user.sock|/usr/bin", "{shell}");
+        }
+        for (shell, res) in eval_in_shells(
+            &off,
+            &[
+                ("PATH", "/usr/bin"),
+                ("SSH_AUTH_SOCK", "/d/ssh-agent/agent.sock.user"),
+            ],
+        ) {
+            assert_eq!(
+                res, "/d/ssh-agent/agent.sock.user|/usr/bin",
+                "{shell}: exact on Unix"
+            );
+        }
+    }
+
+    #[test]
+    fn ssh_agent_relay_posix_takeover_captures_latest_user_value() {
+        let sock = "/d/ssh-agent/agent.sock";
+        let mut store = CredentialProxyStore::default();
+        store.set_ssh_agent_relay_with_prefix(Some(sock.into()), sock.into());
+        let on = store.render_dotenv_shell_script();
+        store.set_ssh_agent_relay_with_prefix(None, sock.into());
+        let off = store.render_dotenv_shell_script();
+        let on_off = format!("{on}\n{off}");
+        for (shell, res) in eval_in_shells(
+            &on_off,
+            &[
+                ("PATH", "/usr/bin"),
+                ("SSH_AUTH_SOCK", "/user-x.sock"),
+                ("TMATE_ORIG_SSH_AUTH_SOCK", "/launch.sock"),
+            ],
+        ) {
+            assert_eq!(res, "/user-x.sock|/usr/bin", "{shell}");
+        }
+        for (shell, res) in eval_in_shells(
+            &on_off,
+            &[
+                ("PATH", "/usr/bin"),
+                ("SSH_AUTH_SOCK", sock),
+                ("TMATE_ORIG_SSH_AUTH_SOCK", "/launch.sock"),
+            ],
+        ) {
+            assert_eq!(res, "/launch.sock|/usr/bin", "{shell}");
         }
     }
 

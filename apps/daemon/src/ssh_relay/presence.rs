@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 
 use tmate_domain::{
@@ -9,6 +9,25 @@ use tmate_domain::{
 
 use super::{agent, host_keys, proto};
 use crate::TmatedEngine;
+
+/// `SSH_AUTH_SOCK` values this data dir's daemon may ever have exported, as
+/// `(exact endpoint, prefix)`: Unix has one fixed socket; Windows rotates `<base>-<random>`.
+/// Known before any activation so a restarted daemon still restores shells on an old endpoint.
+pub(crate) fn managed_relay_marker(data_dir: &Path) -> (Option<String>, String) {
+    #[cfg(windows)]
+    {
+        (None, format!("{}-", super::win_pipe::pipe_name(data_dir)))
+    }
+    #[cfg(not(windows))]
+    {
+        let sock = data_dir
+            .join("ssh-agent")
+            .join("agent.sock")
+            .to_string_lossy()
+            .to_string();
+        (Some(sock.clone()), sock)
+    }
+}
 
 impl TmatedEngine {
     /// Test/diagnostic override of local credential availability (`None` = auto-detect).
@@ -33,9 +52,30 @@ impl TmatedEngine {
         self.ssh_relay.host_keys.lock().expect("ssh relay lock").key = None;
     }
 
-    /// Aggregating agent socket exposed to local panes while the consumer is active.
+    /// Aggregating agent endpoint exposed to local panes while the consumer is active: a
+    /// `0600` Unix socket, or on Windows the owner-only named pipe of the current activation
+    /// (a fresh random name each time; the never-listened base while inactive).
     pub fn ssh_relay_sock_path(&self) -> PathBuf {
-        self.config.data_dir.join("ssh-agent").join("agent.sock")
+        #[cfg(windows)]
+        {
+            self.ssh_relay
+                .consumer
+                .lock()
+                .expect("ssh relay lock")
+                .endpoint
+                .clone()
+                .unwrap_or_else(|| PathBuf::from(super::win_pipe::pipe_name(&self.config.data_dir)))
+        }
+        #[cfg(not(windows))]
+        {
+            self.config.data_dir.join("ssh-agent").join("agent.sock")
+        }
+    }
+
+    /// Prefix matching every endpoint this instance ever exposed (all Windows activations share
+    /// `<base>-`); an `SSH_AUTH_SOCK` with it is Teammate's own, never a user value to restore.
+    pub fn ssh_relay_sock_prefix(&self) -> String {
+        managed_relay_marker(&self.config.data_dir).1
     }
 
     pub(crate) fn local_ssh_agent_path(&self) -> Option<PathBuf> {

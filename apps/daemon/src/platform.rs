@@ -511,6 +511,30 @@ function global:gemini {
     }
     & $bin.Source @args
 }
+function global:__tmate_ssh_args([object[]]$Argv) {
+    $cfg = $env:TMATE_SSH_CONFIG
+    if ([string]::IsNullOrEmpty($cfg) -or -not (Test-Path -LiteralPath $cfg -PathType Leaf)) { return ,$Argv }
+    foreach ($a in $Argv) { if ("$a" -clike '-F*') { return ,$Argv } }
+    return ,(@('-F', $cfg) + $Argv)
+}
+function global:ssh {
+    $bin = __tmate_resolve_real_bin 'ssh'
+    if (-not $bin) { Write-Error "ssh: command not found"; return }
+    $a = __tmate_ssh_args $args
+    if ($MyInvocation.ExpectingInput) { $input | & $bin.Source @a } else { & $bin.Source @a }
+}
+function global:scp {
+    $bin = __tmate_resolve_real_bin 'scp'
+    if (-not $bin) { Write-Error "scp: command not found"; return }
+    $a = __tmate_ssh_args $args
+    if ($MyInvocation.ExpectingInput) { $input | & $bin.Source @a } else { & $bin.Source @a }
+}
+function global:sftp {
+    $bin = __tmate_resolve_real_bin 'sftp'
+    if (-not $bin) { Write-Error "sftp: command not found"; return }
+    $a = __tmate_ssh_args $args
+    if ($MyInvocation.ExpectingInput) { $input | & $bin.Source @a } else { & $bin.Source @a }
+}
 $global:__tmate_env_prev_prompt = $function:prompt
 function global:prompt {
     __tmate_env_sync

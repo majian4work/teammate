@@ -36,6 +36,15 @@ tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+] }
+
 [build-dependencies]
 tmate-build-support.workspace = true
 
@@ -45,3 +54,6 @@ tempfile.workspace = true
 tmate-build-support.workspace = true
 tmate-client.workspace = true
 tmate-runner = { path = "../runner" }
+
+[target.'cfg(windows)'.dev-dependencies]
+ring = "0.17"

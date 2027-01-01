@@ -1,8 +1,8 @@
 //! Minimal OpenSSH agent protocol helpers (draft-miller-ssh-agent): framing, the relay
 //! allowlist, and just enough parsing to route identities and signatures by key blob.
-#![cfg_attr(not(unix), allow(dead_code))]
 
 use std::io;
+use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
@@ -117,6 +117,10 @@ pub async fn read_msg<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<Option<Vec<
         Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
         Err(e) => return Err(e),
     }
+    read_body(r, len).await.map(Some)
+}
+
+async fn read_body<R: AsyncRead + Unpin>(r: &mut R, len: [u8; 4]) -> io::Result<Vec<u8>> {
     let len = u32::from_be_bytes(len) as usize;
     if len == 0 || len > MAX_AGENT_MSG {
         return Err(io::Error::new(
@@ -126,10 +130,39 @@ pub async fn read_msg<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<Option<Vec<
     }
     let mut buf = vec![0u8; len];
     r.read_exact(&mut buf).await?;
-    Ok(Some(buf))
+    Ok(buf)
+}
+
+/// [`read_msg`] for untrusted local clients: at most `idle` waiting for a frame to start, then
+/// at most `frame` for the rest of it (a client stalling mid-frame cannot pin the connection).
+pub async fn read_msg_timed<R: AsyncRead + Unpin>(
+    r: &mut R,
+    idle: Duration,
+    frame: Duration,
+) -> io::Result<Option<Vec<u8>>> {
+    let mut len = [0u8; 4];
+    let n = tokio::time::timeout(idle, r.read(&mut len[..1]))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "ssh agent client idle"))??;
+    if n == 0 {
+        return Ok(None);
+    }
+    tokio::time::timeout(frame, async {
+        r.read_exact(&mut len[1..]).await?;
+        read_body(r, len).await
+    })
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "ssh agent frame stalled"))?
+    .map(Some)
 }
 
 pub async fn write_msg<W: AsyncWrite + Unpin>(w: &mut W, msg: &[u8]) -> io::Result<()> {
+    if msg.len() > MAX_AGENT_MSG {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "ssh agent message too large",
+        ));
+    }
     let mut out = Vec::with_capacity(msg.len() + 4);
     out.extend_from_slice(&(msg.len() as u32).to_be_bytes());
     out.extend_from_slice(msg);
@@ -222,5 +255,63 @@ mod tests {
         assert_eq!(base64_encode(b"f"), "Zg==");
         assert_eq!(base64_encode(b"fo"), "Zm8=");
         assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
+    }
+
+    const LONG: Duration = Duration::from_secs(30);
+    const SHORT: Duration = Duration::from_millis(150);
+
+    #[tokio::test]
+    async fn timed_read_bounds_idle_wait_and_mid_frame_stalls_separately() {
+        // Idle: nothing arrives → TimedOut after `idle` even though `frame` is long.
+        let (_tx, mut rx) = tokio::io::duplex(64);
+        let err = read_msg_timed(&mut rx, SHORT, LONG).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+
+        // Half a frame then silence → TimedOut after `frame` even though `idle` is long.
+        let (mut tx, mut rx) = tokio::io::duplex(64);
+        tx.write_all(&[0, 0, 0, 8, SSH_AGENTC_REQUEST_IDENTITIES])
+            .await
+            .unwrap();
+        let started = tokio::time::Instant::now();
+        let err =
+            tokio::time::timeout(Duration::from_secs(5), read_msg_timed(&mut rx, LONG, SHORT))
+                .await
+                .expect("stalled frame must not wait for the idle timeout")
+                .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < Duration::from_secs(5));
+
+        // A complete frame and a clean EOF still read normally.
+        let (mut tx, mut rx) = tokio::io::duplex(64);
+        tx.write_all(&[0, 0, 0, 1, SSH_AGENTC_REQUEST_IDENTITIES])
+            .await
+            .unwrap();
+        drop(tx);
+        assert_eq!(
+            read_msg_timed(&mut rx, SHORT, SHORT).await.unwrap(),
+            Some(vec![SSH_AGENTC_REQUEST_IDENTITIES])
+        );
+        assert_eq!(read_msg_timed(&mut rx, SHORT, SHORT).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn frames_above_256_kib_are_refused_on_both_read_and_write() {
+        let (mut tx, mut rx) = tokio::io::duplex(64);
+        tx.write_all(&((MAX_AGENT_MSG + 1) as u32).to_be_bytes())
+            .await
+            .unwrap();
+        let err = read_msg_timed(&mut rx, LONG, LONG).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        let mut sink = Vec::new();
+        let err = write_msg(&mut sink, &vec![0u8; MAX_AGENT_MSG + 1])
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(sink.is_empty(), "nothing of an oversized reply is written");
+        write_msg(&mut sink, &vec![0u8; MAX_AGENT_MSG])
+            .await
+            .unwrap();
+        assert_eq!(sink.len(), MAX_AGENT_MSG + 4);
     }
 }

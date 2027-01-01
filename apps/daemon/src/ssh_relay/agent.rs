@@ -39,7 +39,16 @@ pub fn default_agent_path(relay_sock: &Path) -> Option<std::path::PathBuf> {
 }
 
 pub fn agent_path_available(path: &Path) -> bool {
-    path.exists()
+    // `Path::exists` on a named pipe opens (and consumes) an instance and reports a busy
+    // agent as absent, so Windows probes the pipe namespace instead.
+    #[cfg(windows)]
+    {
+        super::win_pipe::pipe_exists(path)
+    }
+    #[cfg(not(windows))]
+    {
+        path.exists()
+    }
 }
 
 pub async fn connect(path: &Path) -> io::Result<AgentStream> {

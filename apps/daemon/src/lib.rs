@@ -609,6 +609,10 @@ impl TmatedEngine {
         if initial_proxy_store.dotenv_enabled {
             initial_proxy_store.set_dotenv_vars(initial_local_vars, initial_gen);
         }
+        // Shells still on a relay endpoint from before this restart are restored even if the
+        // relay stays off.
+        let (relay_sock, relay_prefix) = ssh_relay::managed_relay_marker(&config.data_dir);
+        initial_proxy_store.mark_ssh_agent_managed(relay_sock, relay_prefix);
         let _ = write_dotenv_gen_file(&config.data_dir, initial_gen);
         let _ = ensure_shell_env_hooks(&config.data_dir);
         let cred_proxy_state = Arc::new(RwLock::new(initial_proxy_store));

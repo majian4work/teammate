@@ -38,7 +38,30 @@ impl TmatedEngine {
         }
     }
 
+    /// The consumer closed `conn_id`: drop its agent connection and remember the `Close`, so a
+    /// `Relay` for it that arrives later (on another stream) never reopens one.
     pub(crate) fn handle_ssh_agent_close_frame(&self, peer_node_id: &str, conn_id: &str) {
+        let key = (peer_node_id.to_string(), conn_id.to_string());
+        let removed = {
+            let mut map = self
+                .ssh_relay
+                .provider_conns
+                .lock()
+                .expect("ssh relay lock");
+            self.ssh_relay
+                .closed_conns
+                .lock()
+                .expect("ssh relay lock")
+                .mark(key.clone(), now_ms());
+            map.remove(&key)
+        };
+        if let Some(conn) = removed {
+            conn.close();
+        }
+    }
+
+    /// Drop a provider connection after a local failure; the consumer may retry on it.
+    fn drop_provider_conn(&self, peer_node_id: &str, conn_id: &str) {
         let removed = self
             .ssh_relay
             .provider_conns
@@ -70,6 +93,15 @@ impl TmatedEngine {
         let key = (peer_node_id.to_string(), conn_id.to_string());
         if let Some(c) = map.get(&key) {
             return Some(Arc::clone(c));
+        }
+        if self
+            .ssh_relay
+            .closed_conns
+            .lock()
+            .expect("ssh relay lock")
+            .contains(&key, now_ms())
+        {
+            return None;
         }
         let per_peer = map.keys().filter(|(p, _)| p == peer_node_id).count();
         if per_peer >= MAX_PROVIDER_CONNS_PER_PEER {
@@ -168,7 +200,7 @@ impl TmatedEngine {
             }
             Err(e) => {
                 tracing::debug!(peer = %peer_node_id, error = %e, "ssh agent relay failed");
-                self.handle_ssh_agent_close_frame(peer_node_id, conn_id);
+                self.drop_provider_conn(peer_node_id, conn_id);
                 proto::failure()
             }
         }
@@ -182,6 +214,41 @@ impl TmatedEngine {
             .find(|s| s.node_id.as_deref() == Some(node_id))
             .map(|s| format!("peer:{}", s.id))
             .unwrap_or_else(|| format!("peer:{node_id}"))
+    }
+}
+
+#[cfg(test)]
+mod close_marker_tests {
+    use crate::{DaemonConfig, TmatedEngine};
+
+    #[tokio::test]
+    async fn close_blocks_reopening_that_conn_but_local_failures_do_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = TmatedEngine::initialize(DaemonConfig {
+            data_dir: dir.path().join("d"),
+            config_dir: dir.path().join("c"),
+            ipc_endpoint: dir.path().join("t.sock").to_string_lossy().into_owned(),
+            mesh_listen_addr: "127.0.0.1:0".into(),
+            sandbox_mode: true,
+            node_name: Some("prov".into()),
+            runner_binary: None,
+            repo_root_hint: None,
+        })
+        .await
+        .unwrap();
+        // Close before any Relay for the connection arrived.
+        engine.handle_ssh_agent_close_frame("peer-x", "c1");
+        assert!(engine.provider_conn("peer-x", "c1").is_none());
+        // Close of a live connection: removed, and not reopened by a late Relay.
+        assert!(engine.provider_conn("peer-x", "c2").is_some());
+        engine.handle_ssh_agent_close_frame("peer-x", "c2");
+        assert!(engine.provider_conn("peer-x", "c2").is_none());
+        // Other connections and other peers reusing the id are unaffected.
+        assert!(engine.provider_conn("peer-x", "c3").is_some());
+        assert!(engine.provider_conn("peer-y", "c1").is_some());
+        // A local agent failure only drops the connection; the consumer may retry on it.
+        engine.drop_provider_conn("peer-x", "c3");
+        assert!(engine.provider_conn("peer-x", "c3").is_some());
     }
 }
 
@@ -302,6 +369,36 @@ mod tests {
         set_ssh_enabled(&engine, false, 2000);
         assert_eq!(reply_type(&engine, &[11]).await, 5);
         assert_eq!(seen.load(Ordering::SeqCst), 1);
+    }
+
+    /// `Close` and `Relay` ride different streams: a `Relay` that arrives after its `Close` must
+    /// be refused without ever reaching the agent.
+    #[tokio::test]
+    async fn relay_arriving_after_its_close_never_reaches_the_agent() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = TmatedEngine::initialize(DaemonConfig {
+            data_dir: dir.path().join("d"),
+            config_dir: dir.path().join("c"),
+            ipc_endpoint: dir.path().join("t.sock").to_string_lossy().into_owned(),
+            mesh_listen_addr: "127.0.0.1:0".into(),
+            sandbox_mode: true,
+            node_name: Some("prov".into()),
+            runner_binary: None,
+            repo_root_hint: None,
+        })
+        .await
+        .unwrap();
+        let agent_path = dir.path().join("agent.sock");
+        let seen = Arc::new(AtomicUsize::new(0));
+        spawn_counting_agent(&agent_path, seen.clone());
+        engine.set_local_ssh_agent_path(Some(agent_path));
+        set_ssh_enabled(&engine, true, 1000);
+
+        engine.handle_ssh_agent_close_frame("peer-x", "c1");
+        assert_eq!(reply_type(&engine, &[11]).await, 5);
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert_eq!(seen.load(Ordering::SeqCst), 0);
+        assert!(engine.ssh_relay.provider_conns.lock().unwrap().is_empty());
     }
 
     /// Agent that counts each request on arrival and only answers once the test grants a
