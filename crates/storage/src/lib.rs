@@ -109,6 +109,8 @@ pub enum StorageError {
     ApprovalNotOwner { id: String, owner: String },
     #[error("approval {approval_id} has no local bot run {run_id}")]
     BotRunMissing { approval_id: String, run_id: String },
+    #[error("conflict: {0}")]
+    Conflict(String),
 }
 
 /// Outcome of [`Store::resolve_approval_and_record`].
@@ -135,7 +137,12 @@ pub struct Store {
     conn: Arc<Mutex<Connection>>,
     db_path: Option<PathBuf>,
     recent_allocs: Arc<Mutex<RecentAllocsMap>>,
+    server_bindings: Arc<Mutex<()>>,
 }
+
+/// Held while a server record's `id -> NodeId` binding is read and mirrors keyed by that id are
+/// written, or while a binding is moved (see [`Store::lock_server_bindings`]).
+pub type ServerBindingGuard<'a> = std::sync::MutexGuard<'a, ()>;
 
 impl Store {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StorageError> {
@@ -148,9 +155,12 @@ impl Store {
             conn: Arc::new(Mutex::new(conn)),
             db_path: Some(path),
             recent_allocs: Arc::new(Mutex::new(RecentAllocsMap::new())),
+            server_bindings: Arc::new(Mutex::new(())),
         };
         store.configure_and_migrate()?;
         store.backfill_hierarchy_numbers()?;
+        // Best-effort: a failed sweep must never block startup.
+        let _ = store.purge_tombstoned_teams();
         Ok(store)
     }
 
@@ -160,9 +170,12 @@ impl Store {
             conn: Arc::new(Mutex::new(conn)),
             db_path: None,
             recent_allocs: Arc::new(Mutex::new(RecentAllocsMap::new())),
+            server_bindings: Arc::new(Mutex::new(())),
         };
         store.configure_and_migrate()?;
         store.backfill_hierarchy_numbers()?;
+        // Best-effort: a failed sweep must never block startup.
+        let _ = store.purge_tombstoned_teams();
         Ok(store)
     }
 
@@ -643,6 +656,192 @@ impl Store {
         Ok(out)
     }
 
+    /// Serialize `server_id -> NodeId` binding changes with mirror writes keyed by a server id.
+    /// Mesh/daemon code resolves a mirror's owning key and writes or deletes the mirror while
+    /// holding this guard, and [`Self::rekey_server_with_mirrors`] runs under it, so a write
+    /// resolved against a binding can never land after that binding moved. Never acquire it
+    /// while holding the connection lock, and never re-acquire it on the same thread.
+    pub fn lock_server_bindings(&self) -> ServerBindingGuard<'_> {
+        self.server_bindings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Atomically move the server record `old_id` - only while it is still bound to
+    /// `expected_node_id` - to an unused key derived from that NodeId, together with every
+    /// workspace/pane mirror keyed by `old_id`, so mirrors stay attached to the same NodeId when
+    /// the id is rebound to another node. `renamed` supplies the moved record's payload (its `id`
+    /// is replaced by the chosen key). Only `$.primary_server_id` / `$.server_id` are rewritten;
+    /// all other payload fields (including unknown `extra`) are preserved.
+    ///
+    /// In the same transaction `replacement` (whose `id` must be `old_id`) becomes the active
+    /// record at `old_id`, and Team members whose pane or workspace is one of the moved mirrors
+    /// follow them, so a crash can never leave `old_id` without a record (e.g. losing a Custom
+    /// SSH alias) or split the old node's references across both keys.
+    ///
+    /// Never overwrites an existing record: a key is used only if no server record and no mirror
+    /// references it. Returns the new key, or `None` if `old_id` no longer exists (then nothing is
+    /// written). Fails (and writes nothing) if `old_id` is now bound to a different NodeId or no
+    /// key is free. Callers hold [`Self::lock_server_bindings`].
+    pub fn rekey_server_with_mirrors(
+        &self,
+        old_id: &str,
+        expected_node_id: &str,
+        renamed: &ServerRecord,
+        replacement: &ServerRecord,
+    ) -> Result<Option<String>, StorageError> {
+        if replacement.id != old_id {
+            return Err(StorageError::Conflict(format!(
+                "replacement for {old_id} is keyed {}",
+                replacement.id
+            )));
+        }
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let Some(raw) = tx
+            .query_row(
+                "SELECT payload_json FROM servers WHERE id = ?1",
+                params![old_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+        else {
+            return Ok(None);
+        };
+        let current: ServerRecord = serde_json::from_str(&raw)?;
+        if current.node_id.as_deref() != Some(expected_node_id) {
+            return Err(StorageError::Conflict(format!(
+                "server {old_id} is no longer bound to {expected_node_id}"
+            )));
+        }
+        let key_in_use = |key: &str| -> Result<bool, StorageError> {
+            Ok(tx
+                .query_row(
+                    "SELECT 1 FROM servers WHERE id = ?1
+                     UNION ALL SELECT 1 FROM workspaces
+                       WHERE json_extract(payload_json, '$.primary_server_id') = ?1
+                     UNION ALL SELECT 1 FROM panes
+                       WHERE json_extract(payload_json, '$.server_id') = ?1
+                     LIMIT 1",
+                    params![key],
+                    |_| Ok(()),
+                )
+                .optional()?
+                .is_some())
+        };
+        let node_part: String = expected_node_id
+            .trim_start_matches("node-")
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .collect();
+        let node_part = if node_part.is_empty() {
+            "old".to_string()
+        } else {
+            node_part
+        };
+        let mut candidates: Vec<String> = [6usize, 10, 16]
+            .iter()
+            .filter(|&&len| len < node_part.len())
+            .map(|&len| format!("{old_id}-{}", &node_part[..len]))
+            .collect();
+        candidates.push(format!("{old_id}-{node_part}"));
+        candidates.extend((2..=32).map(|n| format!("{old_id}-{node_part}-{n}")));
+        let mut new_id = None;
+        for candidate in candidates {
+            if candidate != old_id && !key_in_use(&candidate)? {
+                new_id = Some(candidate);
+                break;
+            }
+        }
+        let Some(new_id) = new_id else {
+            return Err(StorageError::Conflict(format!(
+                "no free key to preserve server {old_id} ({expected_node_id})"
+            )));
+        };
+        let mut moved = renamed.clone();
+        moved.id = new_id.clone();
+        let now = Utc::now().to_rfc3339();
+        let collect_ids = |sql: &str| -> Result<std::collections::HashSet<String>, StorageError> {
+            let mut stmt = tx.prepare(sql)?;
+            let ids = stmt
+                .query_map(params![old_id], |row| row.get::<_, String>(0))?
+                .collect::<Result<_, _>>()?;
+            Ok(ids)
+        };
+        let moved_workspaces = collect_ids(
+            "SELECT id FROM workspaces WHERE json_extract(payload_json, '$.primary_server_id') = ?1",
+        )?;
+        let moved_panes = collect_ids(
+            "SELECT id FROM panes WHERE json_extract(payload_json, '$.server_id') = ?1",
+        )?;
+        tx.execute("DELETE FROM servers WHERE id = ?1", params![old_id])?;
+        tx.execute(
+            "INSERT INTO servers (id, payload_json, updated_at) VALUES (?1, ?2, ?3)",
+            params![new_id, serde_json::to_string(&moved)?, now],
+        )?;
+        tx.execute(
+            "UPDATE workspaces SET payload_json = json_set(payload_json, '$.primary_server_id', ?1)
+             WHERE json_extract(payload_json, '$.primary_server_id') = ?2",
+            params![new_id, old_id],
+        )?;
+        tx.execute(
+            "UPDATE panes SET payload_json = json_set(payload_json, '$.server_id', ?1)
+             WHERE json_extract(payload_json, '$.server_id') = ?2",
+            params![new_id, old_id],
+        )?;
+        let teams: Vec<(String, String)> = {
+            let mut stmt = tx.prepare("SELECT id, payload_json FROM teams")?;
+            stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<Result<_, _>>()?
+        };
+        for (team_id, raw) in teams {
+            // Edit the raw JSON so unknown team/member fields survive.
+            let mut team: serde_json::Value = serde_json::from_str(&raw)?;
+            let mut changed = false;
+            if let Some(members) = team.get_mut("members").and_then(|m| m.as_array_mut()) {
+                for member in members {
+                    let field = |key: &str| member.get(key).and_then(|v| v.as_str());
+                    let on_old_node = field("server_id") == Some(old_id)
+                        && (field("pane_id").is_some_and(|p| moved_panes.contains(p))
+                            || field("workspace_id").is_some_and(|w| moved_workspaces.contains(w)));
+                    if on_old_node {
+                        member["server_id"] = serde_json::Value::String(new_id.clone());
+                        changed = true;
+                    }
+                }
+            }
+            if changed {
+                tx.execute(
+                    "UPDATE teams SET payload_json = ?1 WHERE id = ?2",
+                    params![serde_json::to_string(&team)?, team_id],
+                )?;
+            }
+        }
+        tx.execute(
+            "INSERT INTO servers (id, payload_json, updated_at) VALUES (?1, ?2, ?3)",
+            params![old_id, serde_json::to_string(replacement)?, now],
+        )?;
+        tx.commit()?;
+        Ok(Some(new_id))
+    }
+
+    /// Whether any workspace or pane mirror is keyed by server id `id`.
+    pub fn server_has_mirrors(&self, id: &str) -> Result<bool, StorageError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        Ok(conn
+            .query_row(
+                "SELECT 1 FROM workspaces
+                   WHERE json_extract(payload_json, '$.primary_server_id') = ?1
+                 UNION ALL SELECT 1 FROM panes
+                   WHERE json_extract(payload_json, '$.server_id') = ?1
+                 LIMIT 1",
+                params![id],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
+    }
+
     pub fn remove_server(&self, id: &str) -> Result<(), StorageError> {
         let conn = self.conn.lock().expect("store mutex poisoned");
         conn.execute("DELETE FROM servers WHERE id = ?1", params![id])?;
@@ -777,26 +976,48 @@ impl Store {
         Ok((ws_del, sess_del))
     }
 
-    /// Atomically migrate a server record from `old_id` to canonical `new_id`, updating all
-    /// referencing `workspaces`, `sessions`, and `next_num:w:*` counters in SQLite.
+    /// Atomically (one IMMEDIATE transaction) migrate a server record from `old_id` to canonical
+    /// `new_id`, updating referencing `workspaces`, `panes`, `next_num:w:*` counters, and Team members.
     pub fn rename_server_id(
         &self,
         old_id: &str,
         new_id: &str,
         updated_server: &ServerRecord,
     ) -> Result<(), StorageError> {
-        let conn = self.conn.lock().expect("store mutex poisoned");
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        // A rekey never folds two nodes into one key: a target already bound to another
+        // NodeId keeps its own record and references.
+        if old_id != new_id {
+            let target: Option<String> = tx
+                .query_row(
+                    "SELECT payload_json FROM servers WHERE id = ?1",
+                    params![new_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(raw) = target {
+                let existing: ServerRecord = serde_json::from_str(&raw)?;
+                if let Some(bound) = existing.node_id.as_deref().filter(|n| !n.is_empty())
+                    && updated_server.node_id.as_deref() != Some(bound)
+                {
+                    return Err(StorageError::Conflict(format!(
+                        "server id '{new_id}' is already bound to node {bound}"
+                    )));
+                }
+            }
+        }
         let now = Utc::now().to_rfc3339();
         let json = serde_json::to_string(updated_server)?;
-        conn.execute(
+        tx.execute(
             "INSERT OR REPLACE INTO servers (id, payload_json, updated_at) VALUES (?1, ?2, ?3)",
             params![new_id, json, now],
         )?;
         if old_id != new_id {
-            conn.execute("DELETE FROM servers WHERE id = ?1", params![old_id])?;
+            tx.execute("DELETE FROM servers WHERE id = ?1", params![old_id])?;
 
             // Migrate workspaces referencing old_id.
-            let mut ws_stmt = conn.prepare("SELECT payload_json FROM workspaces")?;
+            let mut ws_stmt = tx.prepare("SELECT payload_json FROM workspaces")?;
             let ws_rows = ws_stmt.query_map([], |row| row.get::<_, String>(0))?;
             let mut workspaces: Vec<WorkspaceRecord> = Vec::new();
             for row in ws_rows {
@@ -807,7 +1028,7 @@ impl Store {
                 if ws.primary_server_id == old_id {
                     ws.primary_server_id = new_id.to_string();
                     let wj = serde_json::to_string(&ws)?;
-                    conn.execute(
+                    tx.execute(
                         "INSERT OR REPLACE INTO workspaces (id, payload_json, updated_at) VALUES (?1, ?2, ?3)",
                         params![ws.id, wj, ws.updated_at.to_rfc3339()],
                     )?;
@@ -815,7 +1036,7 @@ impl Store {
             }
 
             // Migrate sessions referencing old_id.
-            let mut sess_stmt = conn.prepare("SELECT payload_json FROM panes")?;
+            let mut sess_stmt = tx.prepare("SELECT payload_json FROM panes")?;
             let sess_rows = sess_stmt.query_map([], |row| row.get::<_, String>(0))?;
             let mut sessions: Vec<PaneRecord> = Vec::new();
             for row in sess_rows {
@@ -826,7 +1047,7 @@ impl Store {
                 if sess.server_id == old_id {
                     sess.server_id = new_id.to_string();
                     let sj = serde_json::to_string(&sess)?;
-                    conn.execute(
+                    tx.execute(
                         "INSERT OR REPLACE INTO panes (id, payload_json, updated_at) VALUES (?1, ?2, ?3)",
                         params![sess.id, sj, sess.updated_at.to_rfc3339()],
                     )?;
@@ -836,7 +1057,7 @@ impl Store {
             // Merge workspace monotonic counter key `next_num:w:<old_id>` -> `next_num:w:<new_id>`.
             let old_key = format!("next_num:w:{old_id}");
             let new_key = format!("next_num:w:{new_id}");
-            let old_val: Option<u32> = conn
+            let old_val: Option<u32> = tx
                 .query_row(
                     "SELECT value FROM meta WHERE key = ?1",
                     params![old_key],
@@ -845,7 +1066,7 @@ impl Store {
                 .optional()?
                 .and_then(|s| s.parse::<u32>().ok());
             if let Some(ov) = old_val {
-                let new_val: u32 = conn
+                let new_val: u32 = tx
                     .query_row(
                         "SELECT value FROM meta WHERE key = ?1",
                         params![new_key],
@@ -855,13 +1076,39 @@ impl Store {
                     .and_then(|s| s.parse::<u32>().ok())
                     .unwrap_or(1);
                 let merged = ov.max(new_val);
-                conn.execute(
+                tx.execute(
                     "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
                     params![new_key, merged.to_string()],
                 )?;
-                conn.execute("DELETE FROM meta WHERE key = ?1", params![old_key])?;
+                tx.execute("DELETE FROM meta WHERE key = ?1", params![old_key])?;
+            }
+
+            // Team members follow the merged alias; edit raw JSON so unknown fields survive.
+            let teams: Vec<(String, String)> = {
+                let mut stmt = tx.prepare("SELECT id, payload_json FROM teams")?;
+                stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                    .collect::<Result<_, _>>()?
+            };
+            for (team_id, raw) in teams {
+                let mut team: serde_json::Value = serde_json::from_str(&raw)?;
+                let mut changed = false;
+                if let Some(members) = team.get_mut("members").and_then(|m| m.as_array_mut()) {
+                    for member in members {
+                        if member.get("server_id").and_then(|v| v.as_str()) == Some(old_id) {
+                            member["server_id"] = serde_json::Value::String(new_id.to_string());
+                            changed = true;
+                        }
+                    }
+                }
+                if changed {
+                    tx.execute(
+                        "UPDATE teams SET payload_json = ?1 WHERE id = ?2",
+                        params![serde_json::to_string(&team)?, team_id],
+                    )?;
+                }
             }
         }
+        tx.commit()?;
         Ok(())
     }
 
@@ -2183,6 +2430,26 @@ impl Store {
         Ok(changed > 0)
     }
 
+    /// Startup recovery: drop Team rows (and their messages) that already carry a
+    /// `team_deleted` tombstone — left by a crash between recording the delete and removing the
+    /// row, or revived by an older build without the tombstone barrier.
+    fn purge_tombstoned_teams(&self) -> Result<usize, StorageError> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction()?;
+        tx.execute(
+            "DELETE FROM team_messages WHERE team_id IN
+                (SELECT entity_id FROM causal_events WHERE entity_type = 'team_deleted')",
+            [],
+        )?;
+        let removed = tx.execute(
+            "DELETE FROM teams WHERE id IN
+                (SELECT entity_id FROM causal_events WHERE entity_type = 'team_deleted')",
+            [],
+        )?;
+        tx.commit()?;
+        Ok(removed)
+    }
+
     pub fn find_team_by_workspace(
         &self,
         workspace_id: &str,
@@ -2854,6 +3121,382 @@ mod tests {
     use super::*;
     use tempfile::tempdir;
     use tmate_domain::{PaneStatus, new_id};
+
+    fn bound_server(id: &str, node: &str) -> ServerRecord {
+        ServerRecord {
+            id: id.into(),
+            node_id: Some(node.into()),
+            ..Default::default()
+        }
+    }
+
+    fn owned_workspace(id: &str, server: &str) -> WorkspaceRecord {
+        WorkspaceRecord {
+            id: id.into(),
+            name: id.into(),
+            primary_server_id: server.into(),
+            ..Default::default()
+        }
+    }
+
+    fn owned_pane(id: &str, server: &str) -> PaneRecord {
+        PaneRecord {
+            id: id.into(),
+            server_id: server.into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn rekey_never_overwrites_an_occupied_key_and_moves_mirrors() {
+        let store = Store::open_in_memory().unwrap();
+        store
+            .upsert_server(&bound_server("worker", "node-abcdef0123456789"))
+            .unwrap();
+        // `worker-abcdef` belongs to a third node; `worker-abcdef0123` is referenced only by an
+        // orphan mirror. Neither may be reused.
+        store
+            .upsert_server(&bound_server("worker-abcdef", "node-third"))
+            .unwrap();
+        store
+            .upsert_workspace(&owned_workspace("ws-orphan", "worker-abcdef0123"))
+            .unwrap();
+        store
+            .upsert_workspace(&owned_workspace("ws-old", "worker"))
+            .unwrap();
+        store
+            .upsert_pane(&owned_pane("pane-old", "worker"))
+            .unwrap();
+        store
+            .upsert_pane(&owned_pane("pane-third", "worker-abcdef"))
+            .unwrap();
+
+        let old = store.get_server("worker").unwrap().unwrap();
+        let new_key = store
+            .rekey_server_with_mirrors(
+                "worker",
+                "node-abcdef0123456789",
+                &old,
+                &bound_server("worker", "node-new"),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(new_key, "worker-abcdef0123456789");
+        assert_eq!(
+            store
+                .get_server("worker")
+                .unwrap()
+                .unwrap()
+                .node_id
+                .as_deref(),
+            Some("node-new")
+        );
+        let moved = store.get_server(&new_key).unwrap().unwrap();
+        assert_eq!(moved.node_id.as_deref(), Some("node-abcdef0123456789"));
+        let third = store.get_server("worker-abcdef").unwrap().unwrap();
+        assert_eq!(third.node_id.as_deref(), Some("node-third"));
+        assert_eq!(
+            store
+                .get_workspace("ws-old")
+                .unwrap()
+                .unwrap()
+                .primary_server_id,
+            new_key
+        );
+        assert_eq!(
+            store.get_pane("pane-old").unwrap().unwrap().server_id,
+            new_key
+        );
+        assert_eq!(
+            store.get_pane("pane-third").unwrap().unwrap().server_id,
+            "worker-abcdef"
+        );
+        assert_eq!(
+            store
+                .get_workspace("ws-orphan")
+                .unwrap()
+                .unwrap()
+                .primary_server_id,
+            "worker-abcdef0123"
+        );
+    }
+
+    #[test]
+    fn rekey_refuses_a_rebound_id_and_ignores_a_missing_one() {
+        let store = Store::open_in_memory().unwrap();
+        store
+            .upsert_server(&bound_server("worker", "node-current"))
+            .unwrap();
+        store
+            .upsert_workspace(&owned_workspace("ws-current", "worker"))
+            .unwrap();
+        let stale = bound_server("worker", "node-stale");
+        let err = store
+            .rekey_server_with_mirrors("worker", "node-stale", &stale, &stale)
+            .unwrap_err();
+        assert!(matches!(err, StorageError::Conflict(_)), "{err:?}");
+        assert_eq!(
+            store
+                .get_server("worker")
+                .unwrap()
+                .unwrap()
+                .node_id
+                .as_deref(),
+            Some("node-current")
+        );
+        assert_eq!(store.list_servers().unwrap().len(), 1);
+        assert_eq!(
+            store
+                .get_workspace("ws-current")
+                .unwrap()
+                .unwrap()
+                .primary_server_id,
+            "worker"
+        );
+
+        assert_eq!(
+            store
+                .rekey_server_with_mirrors("gone", "node-stale", &stale, &bound_server("gone", "x"))
+                .unwrap(),
+            None
+        );
+        assert!(store.get_server("gone").unwrap().is_none());
+    }
+
+    fn custom_worker() -> ServerRecord {
+        ServerRecord {
+            source: tmate_domain::ServerSource::Custom,
+            ssh: Some(tmate_domain::SshEndpoint {
+                host_alias: "worker".into(),
+                hostname: "10.0.0.7".into(),
+                port: Some(2224),
+                ..Default::default()
+            }),
+            ..bound_server("worker", "node-old")
+        }
+    }
+
+    fn team_with(members: &[(&str, &str, &str)]) -> tmate_domain::Team {
+        tmate_domain::Team {
+            id: "team-x".into(),
+            members: members
+                .iter()
+                .map(|(server, ws, pane)| tmate_domain::TeamMember {
+                    id: format!("m-{pane}"),
+                    server_id: (*server).into(),
+                    workspace_id: (*ws).into(),
+                    pane_id: Some((*pane).into()),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn rekey_installs_the_replacement_and_moves_old_node_team_members_in_one_step() {
+        let store = Store::open_in_memory().unwrap();
+        store.upsert_server(&custom_worker()).unwrap();
+        store
+            .upsert_workspace(&owned_workspace("ws-old", "worker"))
+            .unwrap();
+        store
+            .upsert_pane(&owned_pane("pane-old", "worker"))
+            .unwrap();
+        // The second member only shares the slug: its pane is not a mirror of the old node.
+        store
+            .upsert_team(&team_with(&[
+                ("worker", "ws-old", "pane-old"),
+                ("worker", "ws-elsewhere", "pane-elsewhere"),
+            ]))
+            .unwrap();
+
+        let mut moved = custom_worker();
+        moved.source = tmate_domain::ServerSource::MeshPeer;
+        moved.ssh = None;
+        let mut active = custom_worker();
+        active.node_id = Some("node-new".into());
+        let new_key = store
+            .rekey_server_with_mirrors("worker", "node-old", &moved, &active)
+            .unwrap()
+            .unwrap();
+
+        let current = store.get_server("worker").unwrap().unwrap();
+        assert_eq!(current.node_id.as_deref(), Some("node-new"));
+        assert_eq!(current.source, tmate_domain::ServerSource::Custom);
+        assert_eq!(current.ssh.unwrap().port, Some(2224));
+        let preserved = store.get_server(&new_key).unwrap().unwrap();
+        assert_eq!(preserved.node_id.as_deref(), Some("node-old"));
+        let team = store.get_team("team-x").unwrap().unwrap();
+        assert_eq!(team.members[0].server_id, new_key);
+        assert_eq!(team.members[1].server_id, "worker");
+    }
+
+    #[test]
+    fn rekey_failing_mid_transaction_keeps_the_old_config_and_references() {
+        let store = Store::open_in_memory().unwrap();
+        store.upsert_server(&custom_worker()).unwrap();
+        store
+            .upsert_workspace(&owned_workspace("ws-old", "worker"))
+            .unwrap();
+        store
+            .upsert_pane(&owned_pane("pane-old", "worker"))
+            .unwrap();
+        store
+            .upsert_team(&team_with(&[("worker", "ws-old", "pane-old")]))
+            .unwrap();
+        // Fail the last statement: the old row is already deleted and every mirror moved.
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "CREATE TEMP TRIGGER fail_replacement BEFORE INSERT ON servers
+                 WHEN NEW.id = 'worker'
+                 BEGIN SELECT RAISE(ABORT, 'injected'); END;",
+            )
+            .unwrap();
+
+        let mut active = custom_worker();
+        active.node_id = Some("node-new".into());
+        assert!(
+            store
+                .rekey_server_with_mirrors("worker", "node-old", &custom_worker(), &active)
+                .is_err()
+        );
+
+        let servers = store.list_servers().unwrap();
+        assert_eq!(servers.len(), 1, "{servers:?}");
+        let kept = &servers[0];
+        assert_eq!(kept.id, "worker");
+        assert_eq!(kept.node_id.as_deref(), Some("node-old"));
+        assert_eq!(kept.source, tmate_domain::ServerSource::Custom);
+        assert_eq!(kept.ssh.as_ref().unwrap().hostname, "10.0.0.7");
+        assert_eq!(
+            store
+                .get_workspace("ws-old")
+                .unwrap()
+                .unwrap()
+                .primary_server_id,
+            "worker"
+        );
+        assert_eq!(
+            store.get_pane("pane-old").unwrap().unwrap().server_id,
+            "worker"
+        );
+        assert_eq!(
+            store.get_team("team-x").unwrap().unwrap().members[0].server_id,
+            "worker"
+        );
+    }
+
+    #[test]
+    fn rename_server_id_refuses_a_target_bound_to_another_node() {
+        let store = Store::open_in_memory().unwrap();
+        store.upsert_server(&custom_worker()).unwrap();
+        store
+            .upsert_server(&bound_server("dvt02", "node-other"))
+            .unwrap();
+        store
+            .upsert_workspace(&owned_workspace("ws-other", "dvt02"))
+            .unwrap();
+        store
+            .upsert_pane(&owned_pane("pane-old", "worker"))
+            .unwrap();
+        store
+            .upsert_team(&team_with(&[("worker", "ws-old", "pane-old")]))
+            .unwrap();
+        let mut renamed = custom_worker();
+        renamed.id = "dvt02".into();
+        assert!(matches!(
+            store.rename_server_id("worker", "dvt02", &renamed),
+            Err(StorageError::Conflict(_))
+        ));
+        let other = store.get_server("dvt02").unwrap().unwrap();
+        assert_eq!(other.node_id.as_deref(), Some("node-other"));
+        let kept = store.get_server("worker").unwrap().unwrap();
+        assert_eq!(kept.node_id.as_deref(), Some("node-old"));
+        assert_eq!(
+            store.get_pane("pane-old").unwrap().unwrap().server_id,
+            "worker"
+        );
+        assert_eq!(
+            store
+                .get_workspace("ws-other")
+                .unwrap()
+                .unwrap()
+                .primary_server_id,
+            "dvt02"
+        );
+        assert_eq!(
+            store.get_team("team-x").unwrap().unwrap().members[0].server_id,
+            "worker"
+        );
+    }
+
+    #[test]
+    fn rename_server_id_is_one_transaction_and_carries_team_members() {
+        let store = Store::open_in_memory().unwrap();
+        store.upsert_server(&custom_worker()).unwrap();
+        store
+            .upsert_workspace(&owned_workspace("ws-old", "worker"))
+            .unwrap();
+        store
+            .upsert_pane(&owned_pane("pane-old", "worker"))
+            .unwrap();
+        store
+            .upsert_team(&team_with(&[("worker", "ws-old", "pane-old")]))
+            .unwrap();
+        // Fail the final step (team members): every earlier write must roll back.
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "CREATE TEMP TRIGGER fail_team BEFORE UPDATE ON teams
+                 BEGIN SELECT RAISE(ABORT, 'injected'); END;",
+            )
+            .unwrap();
+        let mut renamed = custom_worker();
+        renamed.id = "dvt02".into();
+        assert!(store.rename_server_id("worker", "dvt02", &renamed).is_err());
+        let ids: Vec<String> = store
+            .list_servers()
+            .unwrap()
+            .into_iter()
+            .map(|s| s.id)
+            .collect();
+        assert_eq!(ids, vec!["worker".to_string()]);
+        assert_eq!(
+            store.get_pane("pane-old").unwrap().unwrap().server_id,
+            "worker"
+        );
+        assert_eq!(
+            store
+                .get_workspace("ws-old")
+                .unwrap()
+                .unwrap()
+                .primary_server_id,
+            "worker"
+        );
+
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute_batch("DROP TRIGGER fail_team;")
+            .unwrap();
+        store.rename_server_id("worker", "dvt02", &renamed).unwrap();
+        assert!(store.get_server("worker").unwrap().is_none());
+        assert_eq!(
+            store.get_pane("pane-old").unwrap().unwrap().server_id,
+            "dvt02"
+        );
+        assert_eq!(
+            store.get_team("team-x").unwrap().unwrap().members[0].server_id,
+            "dvt02"
+        );
+    }
 
     #[test]
     fn causal_events_and_version_vector_reconcile() {
@@ -3859,6 +4502,43 @@ mod tests {
         assert_eq!(store.list_panes().unwrap().len(), 1);
         // Counter for gpu01 was reset so a freshly re-added gpu01 starts cleanly at w1.
         assert_eq!(store.alloc_workspace_num("gpu01").unwrap(), 1);
+    }
+
+    #[test]
+    fn reopen_purges_teams_left_behind_by_a_recorded_team_deleted_tombstone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tmated.db");
+        let team = |id: &str| tmate_domain::Team {
+            id: id.into(),
+            name: id.into(),
+            ..Default::default()
+        };
+        {
+            let store = Store::open(&path).unwrap();
+            store.upsert_team(&team("team-gone")).unwrap();
+            store.upsert_team(&team("team-live")).unwrap();
+            store
+                .upsert_team_message(&tmate_domain::TeamMessage {
+                    id: "tmsg-1".into(),
+                    team_id: "team-gone".into(),
+                    ..Default::default()
+                })
+                .unwrap();
+            // Crash after the tombstone was recorded but before the row was removed (or a row
+            // revived by an older build).
+            store
+                .append_local_causal_event("node-a", "team_deleted", "team-gone", "{}")
+                .unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        assert!(store.get_team("team-gone").unwrap().is_none());
+        assert!(
+            store
+                .list_team_messages("team-gone", 10, None)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(store.get_team("team-live").unwrap().is_some());
     }
 
     #[test]

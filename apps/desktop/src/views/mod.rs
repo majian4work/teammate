@@ -58,6 +58,65 @@ pub(crate) fn canonical_server_name<'a>(
     }
 }
 
+/// Resolve a pane/workspace `server_id` to the id of the server record it belongs to, so one
+/// node renders as one sidebar group whether its mirrors are keyed by record id, NodeId, or
+/// Mesh slug. Matching is by identity only (exact id, then NodeId, then a slug claimed by exactly
+/// one record); unresolved ids are returned unchanged so distinct nodes are never merged.
+pub(crate) fn server_record_bucket_id(
+    server_id: &str,
+    servers: &[tmate_domain::ServerRecord],
+) -> String {
+    let id = server_id.trim();
+    if servers.iter().any(|s| s.id == id) {
+        return id.to_string();
+    }
+    if let Some(s) = servers.iter().find(|s| s.node_id.as_deref() == Some(id)) {
+        return s.id.clone();
+    }
+    let mut by_slug = servers
+        .iter()
+        .filter(|s| s.server_slug.as_deref().map(str::trim) == Some(id));
+    if let (Some(s), None) = (by_slug.next(), by_slug.next()) {
+        return s.id.clone();
+    }
+    id.to_string()
+}
+
+/// Sidebar server bucket for each pane (same order), resolving every distinct raw `server_id`
+/// once per render. Local panes bucket as `"local"`; others via [`server_record_bucket_id`], so a
+/// bucket is either an exact `ServerRecord.id` or an unresolved raw id with no record.
+pub(crate) fn pane_server_buckets<'a>(
+    panes: impl IntoIterator<Item = &'a tmate_domain::PaneRecord>,
+    servers: &[tmate_domain::ServerRecord],
+    is_local: impl Fn(&str) -> bool,
+) -> Vec<String> {
+    let mut resolved: std::collections::HashMap<&'a str, String> = Default::default();
+    panes
+        .into_iter()
+        .map(|p| {
+            resolved
+                .entry(p.server_id.as_str())
+                .or_insert_with(|| {
+                    if is_local(&p.server_id) {
+                        "local".to_string()
+                    } else {
+                        server_record_bucket_id(&p.server_id, servers)
+                    }
+                })
+                .clone()
+        })
+        .collect()
+}
+
+/// Server record behind a sidebar bucket from [`pane_server_buckets`] (exact id only, so the
+/// group header and status never pick a record whose slug merely collides with the bucket).
+pub(crate) fn bucket_server_record<'a>(
+    bucket: &str,
+    servers: &'a [tmate_domain::ServerRecord],
+) -> Option<&'a tmate_domain::ServerRecord> {
+    servers.iter().find(|s| s.id == bucket)
+}
+
 /// Secondary local SSH / Custom alias to display in the Servers page subtitle when it differs
 /// from the server's canonical Mesh name. Returns `None` for the local server, unjoined
 /// `SshConfig`/`Custom` servers (which already show their alias as the primary title), or when
@@ -321,5 +380,77 @@ impl TmateApp {
             card = card.child(slot.child(row));
         }
         card
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{bucket_server_record, pane_server_buckets, server_record_bucket_id};
+    use tmate_domain::ServerRecord;
+
+    fn rec(id: &str, slug: Option<&str>, node: Option<&str>) -> ServerRecord {
+        ServerRecord {
+            id: id.into(),
+            server_slug: slug.map(Into::into),
+            node_id: node.map(Into::into),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn mirrors_keyed_by_node_id_or_slug_share_one_server_bucket() {
+        let servers = vec![
+            rec("local", Some("majian-mobl"), Some("node-local")),
+            rec("bmg-dev", Some("bmg-dev"), Some("node-c067")),
+            rec("dvt02", Some("jf-aifw2"), Some("node-fb0c")),
+        ];
+        assert_eq!(server_record_bucket_id("bmg-dev", &servers), "bmg-dev");
+        assert_eq!(server_record_bucket_id("node-c067", &servers), "bmg-dev");
+        assert_eq!(server_record_bucket_id("jf-aifw2", &servers), "dvt02");
+        assert_eq!(server_record_bucket_id("node-fb0c", &servers), "dvt02");
+    }
+
+    #[test]
+    fn unknown_or_ambiguous_ids_are_never_merged_into_another_node() {
+        let servers = vec![
+            rec("a", Some("dup"), Some("node-a")),
+            rec("b", Some("dup"), Some("node-b")),
+            rec("box", None, Some("node-box")),
+            // A different node whose Mesh slug collides with the `box` record id.
+            rec("box-2", Some("box"), Some("node-box2")),
+            rec("local", Some("me"), Some("node-me")),
+        ];
+        let pane = |srv: &str| tmate_domain::PaneRecord {
+            server_id: srv.into(),
+            ..Default::default()
+        };
+        let panes = [
+            pane("box"),
+            pane("node-box2"),
+            pane("dup"),
+            pane("node-zzz"),
+            pane("node-b"),
+            pane("local"),
+            pane("node-me"),
+            pane("box"),
+        ];
+        let calls = std::cell::Cell::new(0);
+        let buckets = pane_server_buckets(&panes, &servers, |id| {
+            calls.set(calls.get() + 1);
+            id == "local" || id == "node-me"
+        });
+        assert_eq!(
+            buckets,
+            [
+                "box", "box-2", "dup", "node-zzz", "b", "local", "local", "box"
+            ]
+        );
+        // Each distinct raw server id is resolved once per render.
+        assert_eq!(calls.get(), 7);
+        // The group header resolves the same record by exact id, never a colliding slug.
+        let header = |b: &str| bucket_server_record(b, &servers).map(|s| s.id.as_str());
+        assert_eq!(header(&buckets[0]), Some("box"));
+        assert_eq!(header(&buckets[1]), Some("box-2"));
+        assert_eq!(header(&buckets[2]), None);
     }
 }

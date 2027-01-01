@@ -232,11 +232,85 @@ impl TmatedEngine {
     }
 
     /// Persist a mirrored pane belonging to a remote peer without emitting a local causal event.
+    /// Call with [`tmate_storage::Store::lock_server_bindings`] held (Team rebind reads bindings).
     pub(crate) fn persist_remote_pane_mirror(
         &self,
         sess: &PaneRecord,
     ) -> Result<(), tmate_storage::StorageError> {
-        self.store.upsert_pane(sess)
+        self.store.upsert_pane(sess)?;
+        // A Team that arrived before this mirror still names the peer's key; move it here.
+        self.mesh
+            .rebind_teams_referencing_mirror(Some(&sess.id), &sess.workspace_id);
+        Ok(())
+    }
+
+    /// N-1 rolling compatibility for a pane created on a peer: an older tmated may not populate
+    /// workspace_id / wX / tY / pZ, so allocate them locally under the answering node's current
+    /// key (`sess.server_id`), keeping multi-tab panes grouped in one Workspace with unique
+    /// smallest-free addresses. A workspace found by id is reused only when it belongs to that
+    /// key. Call with [`tmate_storage::Store::lock_server_bindings`] held and `sess.server_id`
+    /// resolved under it, so the derived writes cannot land on a slug rebound meanwhile.
+    pub(crate) fn fill_n1_pane_placement(
+        &self,
+        sess: &mut PaneRecord,
+        req_workspace_id: Option<&str>,
+        req_working_dir: &str,
+        req_workspace_name: Option<String>,
+        req_tab_num: Option<u32>,
+        new_workspace: bool,
+    ) {
+        if !(sess.workspace_id.trim().is_empty()
+            || sess.workspace_num == 0
+            || sess.tab_num == 0
+            || sess.pane_num == 0)
+        {
+            return;
+        }
+        let key = sess.server_id.clone();
+        let owned_by_key = |ws: &tmate_domain::WorkspaceRecord| ws.primary_server_id == key;
+        let ws = req_workspace_id
+            .filter(|id| !id.trim().is_empty())
+            .and_then(|id| self.resolve_workspace_selector(&key, id))
+            .filter(owned_by_key)
+            .or_else(|| {
+                let sid = sess.workspace_id.trim();
+                if sid.is_empty() {
+                    None
+                } else {
+                    self.store.get_workspace(sid).ok().flatten()
+                }
+                .filter(owned_by_key)
+            })
+            .or_else(|| {
+                let dir = if !sess.working_dir.trim().is_empty() {
+                    sess.working_dir.as_str()
+                } else {
+                    req_working_dir
+                };
+                if new_workspace {
+                    self.store
+                        .create_workspace(&key, dir, req_workspace_name)
+                        .ok()
+                } else {
+                    self.pick_workspace_for_path(&key, dir).or_else(|| {
+                        self.store
+                            .create_workspace(&key, dir, req_workspace_name)
+                            .ok()
+                    })
+                }
+            });
+        if let Some(ws) = ws {
+            sess.workspace_id = ws.id.clone();
+            sess.workspace_num = ws.workspace_num;
+            if sess.tab_num == 0 {
+                sess.tab_num = req_tab_num
+                    .filter(|&n| n > 0)
+                    .unwrap_or_else(|| self.store.alloc_tab_num(&ws.id).unwrap_or(1));
+            }
+            if sess.pane_num == 0 {
+                sess.pane_num = self.store.alloc_pane_num(&ws.id, sess.tab_num).unwrap_or(1);
+            }
+        }
     }
 
     pub(crate) async fn handle_list_panes(&self) -> ClientResponse {
@@ -477,22 +551,26 @@ impl TmatedEngine {
             };
         }
 
-        if !is_forwarded && let Some(peer_addr) = self.peer_mesh_addr(&server_id) {
+        if !is_forwarded && let Some(pin) = self.forward_target(&server_id) {
             // Resolve `wN` (or `ws-*`) locally against mirrored workspace records before forwarding
             // so the remote owner always receives a stable `ws-*` ID (avoiding stale `wN` reuse).
+            // Resolved against the pinned node's current key, owner-checked (see helper).
             let forwarded_ws_id = match req_ws_id.as_deref() {
-                Some(selector) => match self.resolve_workspace_selector(&server_id, selector) {
-                    Some(ws) => Some(ws.id),
-                    None => {
-                        let display_server = self.display_server_slug(&server_id);
-                        return ClientResponse::Error {
-                            code: "not_found".into(),
-                            message: format!(
-                                "workspace '{selector}' not found on {display_server}"
-                            ),
-                        };
+                Some(selector) => {
+                    let resolved = self.resolve_forwarded_workspace(&pin, selector);
+                    match resolved {
+                        Some(ws) => Some(ws.id),
+                        None => {
+                            let display_server = self.display_server_slug(&server_id);
+                            return ClientResponse::Error {
+                                code: "not_found".into(),
+                                message: format!(
+                                    "workspace '{selector}' not found on {display_server}"
+                                ),
+                            };
+                        }
                     }
-                },
+                }
                 None => None,
             };
             let req_workspace_id = forwarded_ws_id.clone();
@@ -500,8 +578,8 @@ impl TmatedEngine {
             let req_workspace_name = workspace_name.clone();
             let req_tab_num = tab_num;
             let remote_resp = self
-                .forward_request_to_peer(
-                    &peer_addr,
+                .forward_request_pinned(
+                    &pin,
                     ClientRequest::CreatePane {
                         server_id: "local".into(),
                         working_dir,
@@ -521,64 +599,29 @@ impl TmatedEngine {
                 )
                 .await;
             if let ClientResponse::Pane(mut sess) = remote_resp {
-                sess.server_id = server_id.clone();
                 // Runner socket belongs to the remote node's filesystem, never local.
                 sess.runner_socket = None;
-
-                // N-1 rolling compatibility: if the remote peer is an older tmated that did not
-                // populate workspace_id / wX / tY / pZ, allocate them locally so multi-tab
-                // panes stay grouped in one Workspace with unique smallest-free addresses.
-                if sess.workspace_id.trim().is_empty()
-                    || sess.workspace_num == 0
-                    || sess.tab_num == 0
-                    || sess.pane_num == 0
+                sess.server_id = server_id.clone();
                 {
-                    let ws = req_workspace_id
-                        .as_deref()
-                        .filter(|id| !id.trim().is_empty())
-                        .and_then(|id| self.resolve_workspace_selector(&server_id, id))
-                        .or_else(|| {
-                            let sid = sess.workspace_id.trim();
-                            if sid.is_empty() {
-                                None
-                            } else {
-                                self.store.get_workspace(sid).ok().flatten()
-                            }
-                        })
-                        .or_else(|| {
-                            let dir = if !sess.working_dir.trim().is_empty() {
-                                sess.working_dir.as_str()
-                            } else {
-                                req_working_dir.as_str()
-                            };
-                            if new_workspace {
-                                self.store
-                                    .create_workspace(&server_id, dir, req_workspace_name)
-                                    .ok()
-                            } else {
-                                self.pick_workspace_for_path(&server_id, dir).or_else(|| {
-                                    self.store
-                                        .create_workspace(&server_id, dir, req_workspace_name)
-                                        .ok()
-                                })
-                            }
-                        });
-                    if let Some(ws) = ws {
-                        sess.workspace_id = ws.id.clone();
-                        sess.workspace_num = ws.workspace_num;
-                        if sess.tab_num == 0 {
-                            sess.tab_num = req_tab_num
-                                .filter(|&n| n > 0)
-                                .unwrap_or_else(|| self.store.alloc_tab_num(&ws.id).unwrap_or(1));
-                        }
-                        if sess.pane_num == 0 {
-                            sess.pane_num =
-                                self.store.alloc_pane_num(&ws.id, sess.tab_num).unwrap_or(1);
-                        }
+                    // Resolve the key of the node that actually answered before any local write,
+                    // and keep the binding fixed until the derived workspace/numbering writes and
+                    // the mirror are persisted, so none of them can land on a slug that was
+                    // rebound to another node meanwhile. A node no longer bound is not mirrored
+                    // at all (Mesh sync mirrors it later).
+                    let _bindings = self.store.lock_server_bindings();
+                    if let Some(key) = self.forward_pin_current_key(&pin) {
+                        sess.server_id = key;
+                        self.fill_n1_pane_placement(
+                            &mut sess,
+                            req_workspace_id.as_deref(),
+                            &req_working_dir,
+                            req_workspace_name,
+                            req_tab_num,
+                            new_workspace,
+                        );
+                        let _ = self.persist_remote_pane_mirror(&sess);
                     }
                 }
-
-                let _ = self.persist_remote_pane_mirror(&sess);
                 let display_server = self.display_server_slug(&sess.server_id);
                 let display_addr = format!(
                     "{}/w{}/t{}/p{}",
@@ -1054,10 +1097,10 @@ impl TmatedEngine {
                 message: format!("pane {pane_id} not found"),
             };
         };
-        if !is_forwarded && let Some(peer_addr) = self.peer_mesh_addr(&sess.server_id) {
+        if !is_forwarded && let Some(pin) = self.forward_target(&sess.server_id) {
             let remote_resp = self
-                .forward_request_to_peer(
-                    &peer_addr,
+                .forward_request_pinned(
+                    &pin,
                     ClientRequest::StopPane {
                         pane_id: pane_id.clone(),
                     },
@@ -1066,7 +1109,7 @@ impl TmatedEngine {
             if let ClientResponse::Pane(mut updated) = remote_resp {
                 updated.server_id = sess.server_id;
                 updated.runner_socket = None;
-                let _ = self.persist_remote_pane_mirror(&updated);
+                self.persist_forwarded_pane_mirror(&pin, &mut updated);
                 self.prune_closed_pane_from_teams(&updated.id);
                 return ClientResponse::Pane(updated);
             }

@@ -461,6 +461,9 @@ impl TmatedEngine {
             tmate_domain::ServerCapabilities::default()
         };
 
+        // Hold the binding lock from the uniqueness check until the record is written, so a
+        // concurrent Mesh rekey cannot claim the chosen id in between.
+        let bindings = self.store.lock_server_bindings();
         // Enforce uniqueness against all other known servers (auto-suffix `-2`, `-3`, ...).
         let occupied: std::collections::HashSet<String> = self
             .store
@@ -536,6 +539,7 @@ impl TmatedEngine {
         if let Err(e) = self.store.upsert_server(&rec) {
             return err_resp("storage", e);
         }
+        drop(bindings);
         self.record_audit(
             "client",
             "server.add_custom",
@@ -678,10 +682,17 @@ impl TmatedEngine {
                 let _ = save_custom_servers(&servers_toml, &file);
             }
         }
-        let (mut ws_deleted, mut panes_deleted) = match self.store.purge_server_state(&server_id) {
-            Ok(counts) => counts,
-            Err(e) => return err_resp("storage", e),
-        };
+        // The teardown awaits above may have let Mesh rebind `server_id` to another node or move
+        // this node to another id; purge only the state that still belongs to the removed node.
+        let bindings = self.store.lock_server_bindings();
+        let (mut ws_deleted, mut panes_deleted) =
+            match self.bound_server_key(&server_id, srv.node_id.as_deref()) {
+                Some(key) => match self.store.purge_server_state(&key) {
+                    Ok(counts) => counts,
+                    Err(e) => return err_resp("storage", e),
+                },
+                None => (0, 0),
+            };
         // Emit a durable `server_tombstone` causal event ONLY when the removed record has a
         // Mesh `node_id`. Records without a `node_id` (unbound ssh_config candidates, unjoined
         // custom entries, unpaired ghosts) stay local-only so they can never block or forget a
@@ -728,6 +739,7 @@ impl TmatedEngine {
                 }
             }
         }
+        drop(bindings);
         // If this record corresponded to a host in `~/.ssh/config` (e.g. resetting a mis-bound
         // SSH host), restore the clean unbound SSH candidate entry (`NotInitialized`, no Mesh ID).
         if srv.ssh.is_some() && srv.source != ServerSource::Custom {
@@ -816,6 +828,7 @@ impl TmatedEngine {
         path_aliases: Vec<PathAlias>,
         local_venvs: Vec<LocalVenv>,
     ) -> ClientResponse {
+        let bindings = self.store.lock_server_bindings();
         let Some(mut srv) = self.resolve_server(&server_id) else {
             let label = self.display_server_slug(&server_id);
             return ClientResponse::Error {
@@ -829,6 +842,7 @@ impl TmatedEngine {
         if let Err(e) = self.store.upsert_server(&srv) {
             return err_resp("storage", e);
         }
+        drop(bindings);
         // Mirror aliases into Teammate servers.toml if custom
         let servers_toml = self.config.config_dir.join("servers.toml");
         if let Ok(mut file) = load_custom_servers(&servers_toml)

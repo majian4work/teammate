@@ -188,10 +188,10 @@ impl TmatedEngine {
             };
         };
 
-        if !is_forwarded && let Some(peer_addr) = self.peer_mesh_addr(&target.server_id) {
+        if !is_forwarded && let Some(pin) = self.forward_target(&target.server_id) {
             let remote_resp = self
-                .forward_request_to_peer(
-                    &peer_addr,
+                .forward_request_pinned(
+                    &pin,
                     ClientRequest::SplitPane {
                         target_pane_id: target_pane_id.clone(),
                         direction,
@@ -204,7 +204,7 @@ impl TmatedEngine {
             if let ClientResponse::Pane(mut created) = remote_resp {
                 created.server_id = target.server_id.clone();
                 created.runner_socket = None;
-                let _ = self.persist_remote_pane_mirror(&created);
+                self.persist_forwarded_pane_mirror(&pin, &mut created);
                 return ClientResponse::Pane(created);
             }
             return remote_resp;
@@ -250,10 +250,10 @@ impl TmatedEngine {
             };
         };
 
-        if !is_forwarded && let Some(peer_addr) = self.peer_mesh_addr(&ws.primary_server_id) {
+        if !is_forwarded && let Some(pin) = self.forward_target(&ws.primary_server_id) {
             let remote_resp = self
-                .forward_request_to_peer(
-                    &peer_addr,
+                .forward_request_pinned(
+                    &pin,
                     ClientRequest::UpdateTabLayout {
                         workspace_id: workspace_id.clone(),
                         tab_num,
@@ -264,7 +264,7 @@ impl TmatedEngine {
                 .await;
             if let ClientResponse::Workspace(mut updated) = remote_resp {
                 updated.primary_server_id = ws.primary_server_id;
-                let _ = self.persist_remote_workspace_mirror(&updated);
+                self.persist_forwarded_workspace_mirror(&pin, &mut updated);
                 return ClientResponse::Workspace(updated);
             }
             return remote_resp;

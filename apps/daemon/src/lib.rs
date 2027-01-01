@@ -420,6 +420,9 @@ pub(crate) fn link_mesh_peer_aliases(mut servers: Vec<ServerRecord>) -> Vec<Serv
     servers
 }
 
+/// `(server id, NodeId)` of a remote peer binding.
+type PeerBindingKey = (String, Option<String>);
+
 pub struct TmatedEngine {
     pub config: DaemonConfig,
     pub node_id: String,
@@ -435,7 +438,9 @@ pub struct TmatedEngine {
     /// Last synced remote env generation per online peer `server_id` (cleared when offline).
     peer_env_sync_gen: Arc<Mutex<std::collections::HashMap<String, u64>>>,
     /// Online peer `server_id`s whose pane/workspace mirrors have been reconciled since coming online.
-    peer_mirror_reconciled: Arc<Mutex<std::collections::HashSet<String>>>,
+    /// Peers whose mirrors were reconciled since they came online, keyed by
+    /// `(server id, NodeId)` so a rebound id reconciles again.
+    peer_mirror_reconciled: Arc<Mutex<std::collections::HashSet<PeerBindingKey>>>,
     /// Monotonic generation bumped on `.env` save or forwarded dynamic credential change.
     remote_env_generation: AtomicU64,
     pub started_at: DateTime<Utc>,
@@ -1486,6 +1491,7 @@ impl TmatedEngine {
         // Load Teammate-owned custom servers.toml
         let servers_toml = self.config.config_dir.join("servers.toml");
         if let Ok(custom) = load_custom_servers(&servers_toml) {
+            let _bindings = self.store.lock_server_bindings();
             for entry in custom.servers {
                 let mut rec = entry.into_server_record();
                 if let Some(prev) = self.store.get_server(&rec.id)? {
@@ -1511,6 +1517,7 @@ impl TmatedEngine {
     /// endpoints are refreshed, and removed non-online `SshConfig` entries are pruned.
     fn sync_ssh_config_servers(&self) -> Result<(), ServerError> {
         let discovered = discover_ssh_config_hosts();
+        let _bindings = self.store.lock_server_bindings();
         self.reconcile_ssh_config_servers(discovered)?;
         self.reconcile_server_ids_and_mesh_aliases()?;
         Ok(())
@@ -1528,7 +1535,13 @@ impl TmatedEngine {
             if !canonical.is_empty() && canonical != srv.id {
                 let old_id = srv.id.clone();
                 srv.id = canonical.clone();
-                self.store.rename_server_id(&old_id, &canonical, &srv)?;
+                match self.store.rename_server_id(&old_id, &canonical, &srv) {
+                    Ok(()) => {}
+                    Err(tmate_storage::StorageError::Conflict(reason)) => {
+                        tracing::warn!(%old_id, %canonical, %reason, "kept separate server key");
+                    }
+                    Err(e) => return Err(e.into()),
+                }
             }
         }
 
@@ -1590,11 +1603,19 @@ impl TmatedEngine {
             if canonical_id.is_empty() || canonical_id == "local" {
                 continue;
             }
-            // Never overwrite or delete a user-added Custom (`servers.toml`) record.
+            // Never overwrite or delete a user-added Custom (`servers.toml`) record, and never
+            // fold a second node into an alias another NodeId already holds (two nodes on the
+            // same SSH host keep separate keys).
             if self
                 .store
                 .get_server(&canonical_id)?
-                .is_some_and(|existing| existing.source == ServerSource::Custom)
+                .is_some_and(|existing| {
+                    existing.source == ServerSource::Custom
+                        || (existing.id != srv.id
+                            && existing.node_id.as_deref().is_some_and(|n| {
+                                !n.is_empty() && srv.node_id.as_deref() != Some(n)
+                            }))
+                })
             {
                 continue;
             }
@@ -1614,7 +1635,13 @@ impl TmatedEngine {
                 srv.ssh = Some(best_ep.clone());
             }
             if old_id != canonical_id {
-                self.store.rename_server_id(&old_id, &canonical_id, &srv)?;
+                match self.store.rename_server_id(&old_id, &canonical_id, &srv) {
+                    Ok(()) => {}
+                    Err(tmate_storage::StorageError::Conflict(reason)) => {
+                        tracing::warn!(%old_id, %canonical_id, %reason, "kept separate server key");
+                    }
+                    Err(e) => return Err(e.into()),
+                }
             } else {
                 self.store.upsert_server(&srv)?;
             }
@@ -2439,18 +2466,7 @@ impl TmatedEngine {
             origin_node_id: self.node_id.clone(),
             request: Box::new(request),
         };
-        match self.mesh.send_frame(peer_addr, &frame).await {
-            Ok(MeshFrame::ForwardResponse { response }) => *response,
-            Ok(MeshFrame::Reject { reason }) => ClientResponse::Error {
-                code: "mesh_rejected".into(),
-                message: reason,
-            },
-            Ok(other) => ClientResponse::Error {
-                code: "mesh_protocol".into(),
-                message: format!("unexpected peer response frame: {other:?}"),
-            },
-            Err(e) => err_resp("mesh_forward", e),
-        }
+        forward_reply_to_response(self.mesh.send_frame(peer_addr, &frame).await)
     }
 
     /// Handle an L0 Bootstrap / Upgrade Plane request.
@@ -2845,10 +2861,10 @@ impl TmatedEngine {
                     root_path,
                     name,
                 } => {
-                    if !is_forwarded && let Some(peer_addr) = self.peer_mesh_addr(&server_id) {
+                    if !is_forwarded && let Some(pin) = self.forward_target(&server_id) {
                         let resp = self
-                            .forward_request_to_peer(
-                                &peer_addr,
+                            .forward_request_pinned(
+                                &pin,
                                 ClientRequest::ScanWorkspace {
                                     server_id: "local".into(),
                                     root_path,
@@ -2858,7 +2874,7 @@ impl TmatedEngine {
                             .await;
                         if let ClientResponse::Workspace(mut ws) = resp {
                             ws.primary_server_id = server_id;
-                            let _ = self.persist_remote_workspace_mirror(&ws);
+                            self.persist_forwarded_workspace_mirror(&pin, &mut ws);
                             return ClientResponse::Workspace(ws);
                         }
                         return resp;
@@ -3382,6 +3398,23 @@ impl TmatedEngine {
                 }
             }
         })
+    }
+}
+
+pub(crate) fn forward_reply_to_response(
+    sent: Result<MeshFrame, tmate_mesh_sync::MeshSyncError>,
+) -> ClientResponse {
+    match sent {
+        Ok(MeshFrame::ForwardResponse { response }) => *response,
+        Ok(MeshFrame::Reject { reason }) => ClientResponse::Error {
+            code: "mesh_rejected".into(),
+            message: reason,
+        },
+        Ok(other) => ClientResponse::Error {
+            code: "mesh_protocol".into(),
+            message: format!("unexpected peer response frame: {other:?}"),
+        },
+        Err(e) => err_resp("mesh_forward", e),
     }
 }
 

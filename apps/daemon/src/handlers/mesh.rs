@@ -1,5 +1,15 @@
 use crate::*;
 
+/// Server record a request was forwarded to, plus the node it was bound to and that node's Mesh
+/// address, all taken from one `ServerRecord` snapshot so the address, the TLS identity the
+/// request is sent to and the mirror write-back key can never belong to different nodes.
+#[derive(Debug, Clone)]
+pub(crate) struct ForwardPin {
+    server_id: String,
+    node_id: Option<String>,
+    addr: String,
+}
+
 impl TmatedEngine {
     /// Handle an incoming Mesh frame authenticated by Mutual TLS (`peer_node_id` derived directly
     /// from the verified X.509 client certificate), enforcing identity binding & paired-peer trust
@@ -748,14 +758,141 @@ impl TmatedEngine {
             || peer_node_id.is_some_and(|nid| record_server_id == nid)
     }
 
+    /// Whether local server record `peer_server_id` is still bound to `peer_node_id`. Call with
+    /// [`tmate_storage::Store::lock_server_bindings`] held so the answer stays valid while the
+    /// caller writes mirrors keyed by `peer_server_id`.
+    fn peer_binding_is_current(&self, peer_server_id: &str, peer_node_id: Option<&str>) -> bool {
+        self.store
+            .get_server(peer_server_id)
+            .ok()
+            .flatten()
+            .is_some_and(|s| s.node_id.as_deref() == peer_node_id)
+    }
+
+    /// Resolve the online remote peer `server_id` refers to and capture, from one bound
+    /// `ServerRecord` snapshot, its address and the node bound to it: the request is then sent
+    /// only to that node ([`Self::forward_request_pinned`]) and its response mirrored under that
+    /// node even if the slug was rebound while the request was in flight. `None` when
+    /// `server_id` is local, unknown, offline or has no Mesh address.
+    pub(crate) fn forward_target(&self, server_id: &str) -> Option<ForwardPin> {
+        if self.is_local_server_id(server_id) {
+            return None;
+        }
+        let _bindings = self.store.lock_server_bindings();
+        let srv = self.resolve_server(server_id)?;
+        if srv.node_id.as_deref() == Some(self.node_id.as_str())
+            || srv.status != ServerStatus::Online
+        {
+            return None;
+        }
+        let addr = srv.mesh_addr.filter(|a| !a.is_empty())?;
+        Some(ForwardPin {
+            server_id: srv.id,
+            node_id: srv.node_id,
+            addr,
+        })
+    }
+
+    /// Forward `request` to the node captured in `pin`, pinning the TLS peer certificate to
+    /// that node so a different node now answering at the same address is rejected.
+    pub(crate) async fn forward_request_pinned(
+        &self,
+        pin: &ForwardPin,
+        request: ClientRequest,
+    ) -> ClientResponse {
+        let frame = MeshFrame::ForwardRequest {
+            origin_node_id: self.node_id.clone(),
+            request: Box::new(request),
+        };
+        let sent = self
+            .mesh
+            .send_frame_to_node(&pin.addr, pin.node_id.as_deref(), &frame)
+            .await;
+        forward_reply_to_response(sent)
+    }
+
+    /// Current local server id of the node that was bound to `server_id` as `node_id`: `server_id`
+    /// itself while that binding holds, else the remote id the node was rekeyed to, else `None`.
+    /// Call with [`tmate_storage::Store::lock_server_bindings`] held.
+    pub(crate) fn bound_server_key(
+        &self,
+        server_id: &str,
+        node_id: Option<&str>,
+    ) -> Option<String> {
+        if self.peer_binding_is_current(server_id, node_id) {
+            return Some(server_id.to_string());
+        }
+        let node_id = node_id?;
+        self.store.list_servers().ok()?.into_iter().find_map(|s| {
+            (!self.is_local_server_id(&s.id) && s.node_id.as_deref() == Some(node_id))
+                .then_some(s.id)
+        })
+    }
+
+    pub(crate) fn forward_pin_current_key(&self, pin: &ForwardPin) -> Option<String> {
+        self.bound_server_key(&pin.server_id, pin.node_id.as_deref())
+    }
+
+    /// Resolve a `wN` / `ws-*` selector for a request forwarded to `pin`, under the binding lock
+    /// against the pinned node's *current* key, accepting only a workspace owned by that node, so
+    /// a slug rebound after the pin was taken can never select another node's workspace.
+    pub(crate) fn resolve_forwarded_workspace(
+        &self,
+        pin: &ForwardPin,
+        selector: &str,
+    ) -> Option<tmate_domain::WorkspaceRecord> {
+        let _bindings = self.store.lock_server_bindings();
+        let key = self.forward_pin_current_key(pin)?;
+        self.resolve_workspace_selector(&key, selector)
+            .filter(|ws| {
+                ws.primary_server_id == key
+                    || pin.node_id.as_deref() == Some(ws.primary_server_id.as_str())
+            })
+    }
+
+    /// Mirror a pane returned by a forwarded request under the node it was forwarded to: keyed by
+    /// that node's current server id, or not persisted at all when the node is no longer bound
+    /// locally (Mesh sync mirrors it later). Returns whether the mirror was written.
+    pub(crate) fn persist_forwarded_pane_mirror(
+        &self,
+        pin: &ForwardPin,
+        pane: &mut PaneRecord,
+    ) -> bool {
+        let _bindings = self.store.lock_server_bindings();
+        let Some(key) = self.forward_pin_current_key(pin) else {
+            return false;
+        };
+        pane.server_id = key;
+        self.persist_remote_pane_mirror(pane).is_ok()
+    }
+
+    /// Workspace counterpart of [`Self::persist_forwarded_pane_mirror`].
+    pub(crate) fn persist_forwarded_workspace_mirror(
+        &self,
+        pin: &ForwardPin,
+        ws: &mut tmate_domain::WorkspaceRecord,
+    ) -> bool {
+        let _bindings = self.store.lock_server_bindings();
+        let Some(key) = self.forward_pin_current_key(pin) else {
+            return false;
+        };
+        ws.primary_server_id = key;
+        self.persist_remote_workspace_mirror(ws).is_ok()
+    }
+
     /// Reconcile local mirrored panes for `peer_server_id` against the authoritative list returned
-    /// by that peer. Returns `(upserted, deleted)`.
+    /// by that peer (`peer_node_id`). Returns `(upserted, deleted)`; a response that arrives after
+    /// `peer_server_id` was rebound to another node (or removed) is dropped as `(0, 0)`.
     pub(crate) fn apply_authoritative_peer_panes(
         &self,
         peer_server_id: &str,
         peer_node_id: Option<&str>,
         remote_panes: Vec<PaneRecord>,
     ) -> (usize, usize) {
+        let _bindings = self.store.lock_server_bindings();
+        if !self.peer_binding_is_current(peer_server_id, peer_node_id) {
+            return (0, 0);
+        }
         let mut authoritative_ids = std::collections::HashSet::new();
         let mut upserted = 0usize;
         for mut pane in remote_panes {
@@ -787,13 +924,18 @@ impl TmatedEngine {
     }
 
     /// Reconcile local mirrored workspaces for `peer_server_id` against the authoritative list
-    /// returned by that peer. Returns `(upserted, deleted)`.
+    /// returned by that peer (`peer_node_id`). Returns `(upserted, deleted)`; dropped as `(0, 0)`
+    /// when the binding changed meanwhile (see [`Self::apply_authoritative_peer_panes`]).
     pub(crate) fn apply_authoritative_peer_workspaces(
         &self,
         peer_server_id: &str,
         peer_node_id: Option<&str>,
         remote_workspaces: Vec<tmate_domain::WorkspaceRecord>,
     ) -> (usize, usize) {
+        let _bindings = self.store.lock_server_bindings();
+        if !self.peer_binding_is_current(peer_server_id, peer_node_id) {
+            return (0, 0);
+        }
         let mut authoritative_ids = std::collections::HashSet::new();
         let mut upserted = 0usize;
         for mut ws in remote_workspaces {
@@ -834,14 +976,15 @@ impl TmatedEngine {
     }
 
     pub(crate) async fn reconcile_peer_mirrors_for_servers(&self, servers: Vec<ServerRecord>) {
-        let online_ids: std::collections::HashSet<String> = servers
+        // Reconcile state is keyed by `(server id, NodeId)`: a rebound id is a different peer.
+        let online_ids: std::collections::HashSet<(String, Option<String>)> = servers
             .iter()
             .filter(|s| {
                 !self.is_local_server_id(&s.id)
                     && s.status == ServerStatus::Online
                     && s.mesh_addr.is_some()
             })
-            .map(|s| s.id.clone())
+            .map(|s| (s.id.clone(), s.node_id.clone()))
             .collect();
 
         let peers_to_reconcile: Vec<(String, Option<String>, String)> = {
@@ -854,14 +997,12 @@ impl TmatedEngine {
 
             let mut todo = Vec::new();
             for s in &servers {
-                if !online_ids.contains(&s.id) {
-                    continue;
-                }
-                if reconciled.contains(&s.id) {
+                let key = (s.id.clone(), s.node_id.clone());
+                if !online_ids.contains(&key) || reconciled.contains(&key) {
                     continue;
                 }
                 if let Some(addr) = s.mesh_addr.clone() {
-                    reconciled.insert(s.id.clone());
+                    reconciled.insert(key);
                     todo.push((s.id.clone(), s.node_id.clone(), addr));
                 }
             }
@@ -871,6 +1012,13 @@ impl TmatedEngine {
         const PEER_RECONCILE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
         let peer_came_online = !peers_to_reconcile.is_empty();
         for (peer_id, peer_node_id, peer_addr) in peers_to_reconcile {
+            // Both authoritative lists go only to the node captured with this binding: another
+            // node answering at a reused address must never reconcile (delete) its mirrors.
+            let pin = ForwardPin {
+                server_id: peer_id.clone(),
+                node_id: peer_node_id.clone(),
+                addr: peer_addr,
+            };
             let mut panes_deleted = 0usize;
             let mut ws_deleted = 0usize;
             let mut any_ok = false;
@@ -878,7 +1026,7 @@ impl TmatedEngine {
 
             match tokio::time::timeout(
                 PEER_RECONCILE_TIMEOUT,
-                self.forward_request_to_peer(&peer_addr, ClientRequest::ListPanes),
+                self.forward_request_pinned(&pin, ClientRequest::ListPanes),
             )
             .await
             {
@@ -902,7 +1050,7 @@ impl TmatedEngine {
 
             match tokio::time::timeout(
                 PEER_RECONCILE_TIMEOUT,
-                self.forward_request_to_peer(&peer_addr, ClientRequest::ListWorkspaces),
+                self.forward_request_pinned(&pin, ClientRequest::ListWorkspaces),
             )
             .await
             {
@@ -930,7 +1078,7 @@ impl TmatedEngine {
                     self.peer_mirror_reconciled
                         .lock()
                         .expect("peer_mirror_reconciled lock")
-                        .remove(&peer_id);
+                        .remove(&(peer_id.clone(), peer_node_id.clone()));
                 }
                 continue;
             }
@@ -1272,6 +1420,7 @@ impl TmatedEngine {
             .unwrap_or_else(|| self.display_server_slug(&node_id));
         let mut removed = self.mesh.forget_incompatible_peer(&node_id);
         // Also tombstone and remove any stale server record matching this node_id.
+        let _bindings = self.store.lock_server_bindings();
         if let Ok(servers) = self.store.list_servers() {
             for srv in servers {
                 if srv.node_id.as_deref() == Some(node_id.as_str()) || srv.id == node_id {
@@ -1543,6 +1692,15 @@ mod authz_guard_tests {
         cfg.ipc_endpoint = dir.path().join("tm.sock").display().to_string();
         cfg.mesh_listen_addr = "127.0.0.1:0".into();
         let engine = TmatedEngine::initialize(cfg).await.unwrap();
+        engine
+            .store
+            .upsert_server(&ServerRecord {
+                id: "peer-a".into(),
+                node_id: Some("node-peer-a".into()),
+                source: tmate_domain::ServerSource::MeshPeer,
+                ..Default::default()
+            })
+            .unwrap();
 
         let now = Utc::now();
         // Seed: 1 local pane, 2 peer-a panes (one live, one stale ghost), 1 peer-b pane.
@@ -1653,6 +1811,983 @@ mod authz_guard_tests {
         assert!(engine.store.get_workspace("ws-b-forged").unwrap().is_none());
         assert!(engine.store.get_workspace("ws-local").unwrap().is_some());
         assert!(engine.store.get_workspace("ws-b-keep").unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn slug_rebind_keeps_old_node_mirrors_out_of_new_node_snapshot_and_deletable_by_old_owner()
+     {
+        use super::*;
+        use tmate_domain::{CausalEvent, HlcTimestamp, ServerSource, ServerStatus};
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = DaemonConfig::default_paths(true);
+        cfg.data_dir = dir.path().join("data");
+        cfg.config_dir = dir.path().join("config");
+        cfg.ipc_endpoint = dir.path().join("tm.sock").display().to_string();
+        cfg.mesh_listen_addr = "127.0.0.1:0".into();
+        let engine = TmatedEngine::initialize(cfg).await.unwrap();
+
+        let (old_node, new_node) = ("node-0ldd0ldd", "node-11ee11ee");
+        let now = Utc::now();
+        let ev = |origin: &str, seq: u64, ty: &str, id: &str, payload: String| CausalEvent {
+            origin_node_id: origin.into(),
+            origin_seq: seq,
+            hlc: HlcTimestamp::now(origin),
+            entity_type: ty.into(),
+            entity_id: id.into(),
+            payload_json: payload,
+            extra: Default::default(),
+        };
+        let server = |nid: &str| ServerRecord {
+            id: "worker".into(),
+            node_id: Some(nid.into()),
+            server_slug: Some("worker".into()),
+            server_slug_claimed: true,
+            display_name: "worker".into(),
+            source: ServerSource::MeshPeer,
+            status: ServerStatus::Offline,
+            ..Default::default()
+        };
+        let ws = |id: &str, srv: &str| tmate_domain::WorkspaceRecord {
+            id: id.into(),
+            name: id.into(),
+            primary_server_id: srv.into(),
+            root_path: format!("/home/u/{id}"),
+            updated_at: now,
+            ..Default::default()
+        };
+        let pane = |id: &str, srv: &str, wsid: &str| PaneRecord {
+            id: id.into(),
+            server_id: srv.into(),
+            workspace_id: wsid.into(),
+            status: PaneStatus::Running,
+            created_at: now,
+            updated_at: now,
+            ..PaneRecord::default()
+        };
+        fn json<T: serde::Serialize>(v: &T) -> String {
+            serde_json::to_string(v).unwrap()
+        }
+
+        // 1. Old node publishes itself and its workspace/panes (keyed by its NodeId and "local").
+        let mut old_ws = ws("ws-old", old_node);
+        old_ws
+            .extra
+            .insert("future_field".into(), serde_json::json!(7));
+        engine
+            .mesh
+            .apply_causal_batch(&[
+                ev(old_node, 1, "server", "worker", json(&server(old_node))),
+                ev(old_node, 2, "workspace", "ws-old", json(&old_ws)),
+                ev(
+                    old_node,
+                    3,
+                    "pane",
+                    "pane-old-a",
+                    json(&pane("pane-old-a", old_node, "ws-old")),
+                ),
+                ev(
+                    old_node,
+                    4,
+                    "pane",
+                    "pane-old-b",
+                    json(&pane("pane-old-b", "local", "ws-old")),
+                ),
+            ])
+            .unwrap();
+        assert_eq!(
+            engine
+                .store
+                .get_pane("pane-old-a")
+                .unwrap()
+                .unwrap()
+                .server_id,
+            "worker"
+        );
+
+        // 2. The same slug is rebound to a reinstalled node.
+        engine
+            .mesh
+            .apply_causal_batch(&[ev(new_node, 1, "server", "worker", json(&server(new_node)))])
+            .unwrap();
+        let servers = engine.store.list_servers().unwrap();
+        let old_key = servers
+            .iter()
+            .find(|s| s.node_id.as_deref() == Some(old_node))
+            .map(|s| s.id.clone())
+            .expect("old node record preserved");
+        assert_ne!(old_key, "worker");
+        assert_eq!(
+            engine
+                .store
+                .get_server("worker")
+                .unwrap()
+                .unwrap()
+                .node_id
+                .as_deref(),
+            Some(new_node)
+        );
+        let old_ws_now = engine.store.get_workspace("ws-old").unwrap().unwrap();
+        assert_eq!(old_ws_now.primary_server_id, old_key);
+        assert_eq!(
+            old_ws_now.extra.get("future_field"),
+            Some(&serde_json::json!(7))
+        );
+        for id in ["pane-old-a", "pane-old-b"] {
+            assert_eq!(
+                engine.store.get_pane(id).unwrap().unwrap().server_id,
+                old_key
+            );
+        }
+
+        // 3a. A reconcile response captured for the OLD binding before the rebind arrives late:
+        //     it is dropped and neither adopts nor prunes anything under the rebound id.
+        let late_p = engine.apply_authoritative_peer_panes(
+            "worker",
+            Some(old_node),
+            vec![pane("pane-late", "local", "ws-old")],
+        );
+        let late_w = engine.apply_authoritative_peer_workspaces(
+            "worker",
+            Some(old_node),
+            vec![ws("ws-late", "local")],
+        );
+        assert_eq!((late_p, late_w), ((0, 0), (0, 0)));
+        assert!(engine.store.get_pane("pane-late").unwrap().is_none());
+        assert!(engine.store.get_workspace("ws-late").unwrap().is_none());
+        assert_eq!(
+            engine
+                .store
+                .get_pane("pane-old-a")
+                .unwrap()
+                .unwrap()
+                .server_id,
+            old_key
+        );
+
+        // 3b. The new node's authoritative snapshot neither adopts nor prunes old-node mirrors.
+        let (_, deleted_p) = engine.apply_authoritative_peer_panes(
+            "worker",
+            Some(new_node),
+            vec![pane("pane-new", "local", "ws-new")],
+        );
+        let (_, deleted_w) = engine.apply_authoritative_peer_workspaces(
+            "worker",
+            Some(new_node),
+            vec![ws("ws-new", "local")],
+        );
+        assert_eq!((deleted_p, deleted_w), (0, 0));
+        assert_eq!(
+            engine
+                .store
+                .get_pane("pane-new")
+                .unwrap()
+                .unwrap()
+                .server_id,
+            "worker"
+        );
+        assert!(engine.store.get_pane("pane-old-a").unwrap().is_some());
+        assert!(engine.store.get_workspace("ws-old").unwrap().is_some());
+
+        // 4. A tombstone from the new node cannot delete the old node's mirrors...
+        engine
+            .mesh
+            .apply_causal_batch(&[ev(new_node, 2, "pane_deleted", "pane-old-a", "{}".into())])
+            .unwrap();
+        assert!(engine.store.get_pane("pane-old-a").unwrap().is_some());
+        // ...while the old owner's pane tombstone alone still hits its rekeyed mirror...
+        engine
+            .mesh
+            .apply_causal_batch(&[ev(old_node, 5, "pane_deleted", "pane-old-a", "{}".into())])
+            .unwrap();
+        assert!(engine.store.get_pane("pane-old-a").unwrap().is_none());
+        assert_eq!(
+            engine
+                .store
+                .get_pane("pane-old-b")
+                .unwrap()
+                .unwrap()
+                .server_id,
+            old_key
+        );
+        assert!(engine.store.get_workspace("ws-old").unwrap().is_some());
+        // ...and its workspace tombstone cascades, leaving the new node untouched.
+        engine
+            .mesh
+            .apply_causal_batch(&[ev(old_node, 6, "workspace_deleted", "ws-old", "{}".into())])
+            .unwrap();
+        assert!(engine.store.get_pane("pane-old-b").unwrap().is_none());
+        assert!(engine.store.get_workspace("ws-old").unwrap().is_none());
+        assert!(engine.store.get_pane("pane-new").unwrap().is_some());
+        assert!(engine.store.get_workspace("ws-new").unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn forwarded_response_mirrors_under_the_node_it_was_forwarded_to_after_a_rebind() {
+        use super::*;
+        use tmate_domain::{CausalEvent, HlcTimestamp, ServerSource, ServerStatus};
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = DaemonConfig::default_paths(true);
+        cfg.data_dir = dir.path().join("data");
+        cfg.config_dir = dir.path().join("config");
+        cfg.ipc_endpoint = dir.path().join("tm.sock").display().to_string();
+        cfg.mesh_listen_addr = "127.0.0.1:0".into();
+        let engine = TmatedEngine::initialize(cfg).await.unwrap();
+
+        let (old_node, new_node) = ("node-0ldd0ldd", "node-11ee11ee");
+        let announce = |nid: &str| CausalEvent {
+            origin_node_id: nid.into(),
+            origin_seq: 1,
+            hlc: HlcTimestamp::now(nid),
+            entity_type: "server".into(),
+            entity_id: "worker".into(),
+            payload_json: serde_json::to_string(&ServerRecord {
+                id: "worker".into(),
+                node_id: Some(nid.into()),
+                server_slug: Some("worker".into()),
+                server_slug_claimed: true,
+                display_name: "worker".into(),
+                source: ServerSource::MeshPeer,
+                status: ServerStatus::Online,
+                mesh_addr: Some(format!("{nid}.test:7000")),
+                ..Default::default()
+            })
+            .unwrap(),
+            extra: Default::default(),
+        };
+        let pane = |id: &str| PaneRecord {
+            id: id.into(),
+            server_id: "worker".into(),
+            workspace_id: "ws-fwd".into(),
+            status: PaneStatus::Running,
+            ..PaneRecord::default()
+        };
+        let ws = || tmate_domain::WorkspaceRecord {
+            id: "ws-fwd".into(),
+            name: "ws-fwd".into(),
+            primary_server_id: "worker".into(),
+            root_path: "/home/u/fwd".into(),
+            ..Default::default()
+        };
+
+        engine
+            .mesh
+            .apply_causal_batch(&[announce(old_node)])
+            .unwrap();
+        // Liveness is local (replicated records arrive Offline): a heartbeat marks it online.
+        let mut live = engine.store.get_server("worker").unwrap().unwrap();
+        live.status = ServerStatus::Online;
+        engine.store.upsert_server(&live).unwrap();
+        // A request is forwarded to `worker` while it is the old node...
+        let old_pin = engine.forward_target("worker").expect("online peer");
+        // Address, TLS identity and write-back key all come from the same record snapshot.
+        assert_eq!(old_pin.addr, format!("{old_node}.test:7000"));
+        assert_eq!(old_pin.node_id.as_deref(), Some(old_node));
+        // ...and the slug is rebound to a reinstalled node before the response arrives.
+        engine
+            .mesh
+            .apply_causal_batch(&[announce(new_node)])
+            .unwrap();
+        let old_key = engine
+            .store
+            .list_servers()
+            .unwrap()
+            .into_iter()
+            .find(|s| s.node_id.as_deref() == Some(old_node))
+            .map(|s| s.id)
+            .expect("old node record preserved");
+        assert_ne!(old_key, "worker");
+
+        let mut created = pane("pane-fwd");
+        assert!(engine.persist_forwarded_pane_mirror(&old_pin, &mut created));
+        assert_eq!(created.server_id, old_key);
+        assert_eq!(
+            engine
+                .store
+                .get_pane("pane-fwd")
+                .unwrap()
+                .unwrap()
+                .server_id,
+            old_key
+        );
+        let mut updated = ws();
+        assert!(engine.persist_forwarded_workspace_mirror(&old_pin, &mut updated));
+        assert_eq!(
+            engine
+                .store
+                .get_workspace("ws-fwd")
+                .unwrap()
+                .unwrap()
+                .primary_server_id,
+            old_key
+        );
+
+        // A request forwarded to the new binding keeps the plain slug.
+        let new_pin = engine.forward_target("worker").expect("online peer");
+        assert_eq!(new_pin.addr, format!("{new_node}.test:7000"));
+        assert_eq!(new_pin.node_id.as_deref(), Some(new_node));
+        let mut fresh = pane("pane-new");
+        assert!(engine.persist_forwarded_pane_mirror(&new_pin, &mut fresh));
+        assert_eq!(fresh.server_id, "worker");
+
+        // An N-1 peer reply without placement derives its workspace and numbering under the
+        // answering node's key, never reusing or creating workspaces on the rebound slug.
+        engine
+            .store
+            .upsert_workspace(&tmate_domain::WorkspaceRecord {
+                id: "ws-new-node".into(),
+                name: "n1".into(),
+                workspace_num: 1,
+                primary_server_id: "worker".into(),
+                root_path: "/home/u/n1".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let mut n1 = PaneRecord {
+            id: "pane-n1".into(),
+            working_dir: "/home/u/n1".into(),
+            status: PaneStatus::Running,
+            ..PaneRecord::default()
+        };
+        {
+            let _bindings = engine.store.lock_server_bindings();
+            n1.server_id = engine.forward_pin_current_key(&old_pin).unwrap();
+            engine.fill_n1_pane_placement(
+                &mut n1,
+                Some("ws-new-node"),
+                "/home/u/n1",
+                None,
+                None,
+                false,
+            );
+        }
+        assert_eq!(n1.server_id, old_key);
+        assert_ne!(n1.workspace_id, "ws-new-node");
+        assert!(n1.workspace_num > 0 && n1.tab_num > 0 && n1.pane_num > 0);
+        let n1_ws = engine
+            .store
+            .get_workspace(&n1.workspace_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(n1_ws.primary_server_id, old_key);
+        let on_slug: Vec<String> = engine
+            .store
+            .list_workspaces()
+            .unwrap()
+            .into_iter()
+            .filter(|w| w.primary_server_id == "worker")
+            .map(|w| w.id)
+            .collect();
+        assert_eq!(on_slug, vec!["ws-new-node".to_string()]);
+
+        // A CreatePane pinned to the old node resolves `wN` / `ws-*` only among that node's
+        // workspaces, under its current key, never the rebound slug's.
+        let old_w = format!("w{}", n1_ws.workspace_num);
+        assert_eq!(
+            engine
+                .resolve_forwarded_workspace(&old_pin, &old_w)
+                .map(|w| w.id),
+            Some(n1_ws.id.clone())
+        );
+        assert!(
+            engine
+                .resolve_forwarded_workspace(&old_pin, "ws-new-node")
+                .is_none()
+        );
+        assert_eq!(
+            engine
+                .resolve_forwarded_workspace(&new_pin, "w1")
+                .map(|w| w.id),
+            Some("ws-new-node".to_string())
+        );
+        assert!(
+            engine
+                .resolve_forwarded_workspace(&new_pin, &n1_ws.id)
+                .is_none()
+        );
+
+        // Once the old node is gone locally, its late responses are not mirrored at all.
+        engine.store.remove_server(&old_key).unwrap();
+        assert!(
+            engine
+                .resolve_forwarded_workspace(&old_pin, &old_w)
+                .is_none()
+        );
+        let mut late = pane("pane-late");
+        assert!(!engine.persist_forwarded_pane_mirror(&old_pin, &mut late));
+        assert!(engine.store.get_pane("pane-late").unwrap().is_none());
+    }
+
+    async fn reconcile_test_engine(dir: &std::path::Path) -> std::sync::Arc<super::TmatedEngine> {
+        use super::*;
+        let mut cfg = DaemonConfig::default_paths(true);
+        cfg.data_dir = dir.join("data");
+        cfg.config_dir = dir.join("config");
+        cfg.ipc_endpoint = dir.join("tm.sock").display().to_string();
+        cfg.mesh_listen_addr = "127.0.0.1:0".into();
+        TmatedEngine::initialize(cfg).await.unwrap()
+    }
+
+    /// Review P1: the reconnect reconcile's authoritative `ListPanes` / `ListWorkspaces` go only
+    /// to the NodeId captured with the binding. Another node now answering at the same (reused)
+    /// address must never have its lists reconcile - and delete - the original node's mirrors.
+    #[tokio::test]
+    async fn reconnect_reconcile_pins_authoritative_lists_to_the_captured_node() {
+        use super::*;
+        use tmate_domain::{ServerSource, ServerStatus};
+        let dir = tempfile::tempdir().unwrap();
+        let engine = reconcile_test_engine(dir.path()).await;
+
+        // Node B answers every forwarded list with an empty authoritative list.
+        let id_b = tmate_mesh_transport::NodeIdentity::generate_ephemeral().unwrap();
+        let node_b = id_b.node_id.clone();
+        let (listener, addr) = tmate_mesh_transport::bind_tls_mesh_listener("127.0.0.1:0", &id_b)
+            .await
+            .unwrap();
+        let node_b_task = tokio::spawn(async move {
+            loop {
+                // A handshake pinned to another node surfaces as an accept error; keep serving.
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    continue;
+                };
+                tokio::spawn(async move {
+                    while let Ok(frame) =
+                        tmate_protocol::read_frame::<_, MeshFrame>(&mut sock).await
+                    {
+                        let response = match frame {
+                            MeshFrame::ForwardRequest { request, .. } => match *request {
+                                ClientRequest::ListPanes => ClientResponse::Panes(vec![]),
+                                ClientRequest::ListWorkspaces => ClientResponse::Workspaces(vec![]),
+                                _ => ClientResponse::Ok {
+                                    message: String::new(),
+                                },
+                            },
+                            _ => ClientResponse::Ok {
+                                message: String::new(),
+                            },
+                        };
+                        let reply = MeshFrame::ForwardResponse {
+                            response: Box::new(response),
+                        };
+                        let _ = tmate_protocol::write_frame(&mut sock, &reply).await;
+                    }
+                });
+            }
+        });
+        let addr = addr.to_string();
+        let record = |id: &str, nid: &str| ServerRecord {
+            id: id.into(),
+            node_id: Some(nid.into()),
+            server_slug: Some(id.into()),
+            display_name: id.into(),
+            source: ServerSource::MeshPeer,
+            status: ServerStatus::Online,
+            mesh_addr: Some(addr.clone()),
+            ..Default::default()
+        };
+        // `worker` was captured as node A; node B now answers at the reused address (its record
+        // sorts first, so an address-only lookup would pick B).
+        engine
+            .store
+            .upsert_server(&record("aaa-reused", &node_b))
+            .unwrap();
+        engine
+            .store
+            .upsert_server(&record("worker", "node-0ldd0ldd"))
+            .unwrap();
+        engine.mesh.mark_peer_compatible(&node_b);
+        let pane = |id: &str, key: &str, ws: &str| PaneRecord {
+            id: id.into(),
+            server_id: key.into(),
+            workspace_id: ws.into(),
+            status: PaneStatus::Running,
+            ..PaneRecord::default()
+        };
+        let ws = |id: &str, key: &str| tmate_domain::WorkspaceRecord {
+            id: id.into(),
+            name: id.into(),
+            primary_server_id: key.into(),
+            root_path: format!("/home/u/{id}"),
+            ..Default::default()
+        };
+        engine
+            .persist_remote_pane_mirror(&pane("pane-worker", "worker", "ws-worker"))
+            .unwrap();
+        engine
+            .persist_remote_workspace_mirror(&ws("ws-worker", "worker"))
+            .unwrap();
+        // Control: B's own stale mirror is reconciled by B's (correctly pinned) lists.
+        engine
+            .persist_remote_pane_mirror(&pane("pane-b-ghost", "aaa-reused", "ws-b-ghost"))
+            .unwrap();
+
+        let servers = engine.store.list_servers().unwrap();
+        engine.reconcile_peer_mirrors_for_servers(servers).await;
+
+        assert!(
+            engine.store.get_pane("pane-worker").unwrap().is_some(),
+            "node B's list must not reconcile node A's pane mirrors"
+        );
+        assert!(engine.store.get_workspace("ws-worker").unwrap().is_some());
+        assert!(
+            engine.store.get_pane("pane-b-ghost").unwrap().is_none(),
+            "node B's own lists still reconcile its mirrors"
+        );
+        // A's lists were never answered, so A is retried on the next cycle.
+        assert!(
+            !engine
+                .peer_mirror_reconciled
+                .lock()
+                .unwrap()
+                .contains(&("worker".to_string(), Some("node-0ldd0ldd".to_string())))
+        );
+        node_b_task.abort();
+    }
+
+    /// Review P2-1: every Team read-modify-write path shares the server binding lock, so a rekey
+    /// that moves member keys meanwhile is never reverted by a stale whole-row write-back.
+    #[tokio::test]
+    async fn team_write_paths_wait_for_the_binding_lock_and_keep_rekeyed_members() {
+        use super::*;
+        use tmate_domain::{Team, TeamMember};
+        let dir = tempfile::tempdir().unwrap();
+        let engine = reconcile_test_engine(dir.path()).await;
+        let member = |id: &str, pane: &str| TeamMember {
+            id: id.into(),
+            alias: id.into(),
+            server_id: "worker".into(),
+            workspace_id: "ws-team".into(),
+            pane_id: Some(pane.into()),
+            ..Default::default()
+        };
+        let seeded = Team {
+            id: "team-lock".into(),
+            name: "lock".into(),
+            members: vec![member("m1", "pane-closed"), member("m2", "pane-live")],
+            ..Default::default()
+        };
+        let removed_m1 = |t: &Team| !t.members.iter().any(|m| m.id == "m1");
+        type Op = Box<dyn FnOnce(&TmatedEngine) + Send>;
+        type Case = (&'static str, Op, fn(&Team) -> bool);
+        let cases: Vec<Case> = vec![
+            (
+                "RemoveTeamMember",
+                Box::new(|e: &TmatedEngine| {
+                    e.handle_remove_team_member(
+                        "team-lock".into(),
+                        "ws-team".into(),
+                        Some("pane-closed".into()),
+                    );
+                }),
+                removed_m1,
+            ),
+            (
+                "AddTeamMember",
+                Box::new(|e: &TmatedEngine| {
+                    e.handle_add_team_member(
+                        "team-lock".into(),
+                        TeamMember {
+                            id: "m3".into(),
+                            alias: "m3".into(),
+                            server_id: "worker".into(),
+                            workspace_id: "ws-other".into(),
+                            ..Default::default()
+                        },
+                    );
+                }),
+                |t: &Team| t.members.iter().any(|m| m.id == "m3"),
+            ),
+            (
+                "ListTeams lazy prune",
+                Box::new(|e: &TmatedEngine| {
+                    e.handle_list_teams();
+                }),
+                removed_m1,
+            ),
+            (
+                "exit prune",
+                Box::new(|e: &TmatedEngine| e.prune_closed_pane_from_teams("pane-closed")),
+                removed_m1,
+            ),
+        ];
+        for (name, op, applied) in cases {
+            engine.store.upsert_team(&seeded).unwrap();
+            engine
+                .store
+                .upsert_pane(&PaneRecord {
+                    id: "pane-closed".into(),
+                    server_id: "worker".into(),
+                    workspace_id: "ws-team".into(),
+                    status: PaneStatus::Completed,
+                    ..PaneRecord::default()
+                })
+                .unwrap();
+
+            let bindings = engine.store.lock_server_bindings();
+            let e = engine.clone();
+            let task = tokio::task::spawn_blocking(move || op(&e));
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            assert_eq!(
+                engine.store.get_team("team-lock").unwrap().unwrap(),
+                seeded,
+                "{name} must wait for the binding lock"
+            );
+            // A rekey moves m2's key while the write path is blocked.
+            let mut rekeyed = seeded.clone();
+            rekeyed.members[1].server_id = "worker-moved".into();
+            engine.store.upsert_team(&rekeyed).unwrap();
+            drop(bindings);
+            task.await.unwrap();
+
+            let team = engine.store.get_team("team-lock").unwrap().unwrap();
+            assert!(applied(&team), "{name} applied: {team:?}");
+            assert_eq!(
+                team.members
+                    .iter()
+                    .find(|m| m.id == "m2")
+                    .map(|m| m.server_id.as_str()),
+                Some("worker-moved"),
+                "{name} kept the rekeyed member key"
+            );
+        }
+    }
+
+    /// Review P2-2: a Team that arrived before its mirrors (naming a stale key) is rebound when
+    /// the mirror is materialized by the reconnect authoritative list or a forwarded response,
+    /// not only by causal events.
+    #[tokio::test]
+    async fn authoritative_and_forwarded_mirrors_rebind_teams_that_arrived_first() {
+        use super::*;
+        use tmate_domain::{ServerSource, ServerStatus, Team, TeamMember};
+        let dir = tempfile::tempdir().unwrap();
+        let engine = reconcile_test_engine(dir.path()).await;
+        let node = "node-0ldd0ldd";
+        engine
+            .store
+            .upsert_server(&ServerRecord {
+                id: "worker".into(),
+                node_id: Some(node.into()),
+                server_slug: Some("worker".into()),
+                display_name: "worker".into(),
+                source: ServerSource::MeshPeer,
+                status: ServerStatus::Online,
+                mesh_addr: Some("worker.test:7000".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        engine
+            .store
+            .upsert_team(&Team {
+                id: "team-early".into(),
+                name: "early".into(),
+                members: vec![
+                    TeamMember {
+                        id: "m-pane".into(),
+                        server_id: "stale-alias".into(),
+                        workspace_id: "ws-auth".into(),
+                        pane_id: Some("pane-auth".into()),
+                        ..Default::default()
+                    },
+                    TeamMember {
+                        id: "m-ws".into(),
+                        server_id: "stale-alias".into(),
+                        workspace_id: "ws-fwd".into(),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            })
+            .unwrap();
+        let key_of = |id: &str| {
+            engine
+                .store
+                .get_team("team-early")
+                .unwrap()
+                .unwrap()
+                .members
+                .into_iter()
+                .find(|m| m.id == id)
+                .unwrap()
+                .server_id
+        };
+
+        // Reconnect authoritative list materializes the pane mirror.
+        engine.apply_authoritative_peer_panes(
+            "worker",
+            Some(node),
+            vec![PaneRecord {
+                id: "pane-auth".into(),
+                server_id: "worker".into(),
+                workspace_id: "ws-auth".into(),
+                status: PaneStatus::Running,
+                ..PaneRecord::default()
+            }],
+        );
+        assert_eq!(key_of("m-pane"), "worker");
+        assert_eq!(key_of("m-ws"), "stale-alias");
+
+        // A forwarded response materializes the workspace mirror.
+        let pin = engine.forward_target("worker").expect("online peer");
+        let mut ws = tmate_domain::WorkspaceRecord {
+            id: "ws-fwd".into(),
+            name: "fwd".into(),
+            primary_server_id: "worker".into(),
+            root_path: "/home/u/fwd".into(),
+            ..Default::default()
+        };
+        assert!(engine.persist_forwarded_workspace_mirror(&pin, &mut ws));
+        assert_eq!(key_of("m-ws"), "worker");
+    }
+
+    /// Review P1: DeleteTeam shares the binding lock with mirror rebinds, so a rebind that
+    /// read the Team cannot write it back after the delete, and later mirrors never revive it.
+    #[tokio::test]
+    async fn delete_team_waits_for_the_binding_lock_and_rebinds_never_revive_it() {
+        use super::*;
+        use tmate_domain::{Team, TeamMember};
+        let dir = tempfile::tempdir().unwrap();
+        let engine = reconcile_test_engine(dir.path()).await;
+        engine
+            .store
+            .upsert_team(&Team {
+                id: "team-gone".into(),
+                name: "gone".into(),
+                members: vec![TeamMember {
+                    id: "m1".into(),
+                    server_id: "stale-alias".into(),
+                    workspace_id: "ws-gone".into(),
+                    pane_id: Some("pane-gone".into()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+            .unwrap();
+
+        let bindings = engine.store.lock_server_bindings();
+        let e = engine.clone();
+        let task = tokio::task::spawn_blocking(move || e.handle_delete_team("team-gone".into()));
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(
+            engine.store.get_team("team-gone").unwrap().is_some(),
+            "DeleteTeam must wait for the binding lock"
+        );
+        drop(bindings);
+        assert!(matches!(task.await.unwrap(), ClientResponse::Ok { .. }));
+        assert!(engine.store.get_team("team-gone").unwrap().is_none());
+
+        engine
+            .persist_remote_pane_mirror(&PaneRecord {
+                id: "pane-gone".into(),
+                server_id: "worker".into(),
+                workspace_id: "ws-gone".into(),
+                status: PaneStatus::Running,
+                ..PaneRecord::default()
+            })
+            .unwrap();
+        assert!(
+            engine.store.get_team("team-gone").unwrap().is_none(),
+            "a later mirror rebind must not revive a deleted Team"
+        );
+    }
+
+    /// Review P1: a Team update appends its replication event inside the binding-lock critical
+    /// section, so it is strictly ordered against a concurrent DeleteTeam's `team_deleted` and a
+    /// stale snapshot can never follow the delete (peers replaying the log would revive it).
+    #[tokio::test]
+    async fn team_update_events_never_follow_a_concurrent_delete() {
+        use tmate_domain::Team;
+        let src = include_str!("../team.rs");
+        assert!(
+            !src.contains("drop(bindings);\n        self.replicate_team("),
+            "Team writes must append their causal event before releasing the binding lock"
+        );
+        assert_eq!(
+            src.matches("self.append_team_causal_event(&team);\n        drop(bindings);")
+                .count(),
+            4,
+            "create/update/add/remove must append under the binding lock"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let engine = reconcile_test_engine(dir.path()).await;
+        for i in 0..40 {
+            let id = format!("team-race-{i}");
+            engine
+                .store
+                .upsert_team(&Team {
+                    id: id.clone(),
+                    name: "race".into(),
+                    ..Default::default()
+                })
+                .unwrap();
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+            let (e1, b1, id1) = (engine.clone(), barrier.clone(), id.clone());
+            let upd = tokio::task::spawn_blocking(move || {
+                b1.wait();
+                e1.handle_update_team(id1, Some("renamed".into()), None, None, None)
+            });
+            let (e2, b2, id2) = (engine.clone(), barrier, id.clone());
+            let del = tokio::task::spawn_blocking(move || {
+                b2.wait();
+                e2.handle_delete_team(id2)
+            });
+            upd.await.unwrap();
+            del.await.unwrap();
+            assert!(engine.store.get_team(&id).unwrap().is_none());
+            let last_of = |ty: &str| {
+                engine
+                    .store
+                    .list_causal_events_of_type_after(ty, 0)
+                    .unwrap()
+                    .into_iter()
+                    .filter(|(_, ev)| ev.entity_id == id)
+                    .map(|(rowid, _)| rowid)
+                    .max()
+            };
+            let deleted = last_of("team_deleted").expect("team_deleted appended");
+            assert!(
+                last_of("team").is_none_or(|upserted| upserted < deleted),
+                "iteration {i}: a team snapshot followed team_deleted"
+            );
+        }
+    }
+
+    /// Review P2: without a local mirror, the same stable member keeps its migrated key even
+    /// when an older client's alias now names a different node.
+    #[tokio::test]
+    async fn add_team_member_stale_alias_reused_by_another_node_keeps_the_migrated_key() {
+        use super::*;
+        use tmate_domain::{ServerSource, ServerStatus, Team, TeamMember};
+        let dir = tempfile::tempdir().unwrap();
+        let engine = reconcile_test_engine(dir.path()).await;
+        for (id, node) in [("worker", "node-0ldd0ldd"), ("old-alias", "node-n3wn3wn3")] {
+            engine
+                .store
+                .upsert_server(&ServerRecord {
+                    id: id.into(),
+                    node_id: Some(node.into()),
+                    server_slug: Some(id.into()),
+                    display_name: id.into(),
+                    source: ServerSource::MeshPeer,
+                    status: ServerStatus::Online,
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        let member = |server: &str, pane: Option<&str>, ws: &str, id: &str| TeamMember {
+            id: id.into(),
+            alias: id.into(),
+            server_id: server.into(),
+            workspace_id: ws.into(),
+            pane_id: pane.map(Into::into),
+            ..Default::default()
+        };
+        engine
+            .store
+            .upsert_team(&Team {
+                id: "team-reuse".into(),
+                name: "reuse".into(),
+                members: vec![
+                    member("worker", None, "ws-nomirror", "m-ws"),
+                    member("worker", Some("pane-nomirror"), "ws-p", "m-pane"),
+                ],
+                ..Default::default()
+            })
+            .unwrap();
+        let key_of = |id: &str| {
+            engine
+                .store
+                .get_team("team-reuse")
+                .unwrap()
+                .unwrap()
+                .members
+                .into_iter()
+                .find(|m| m.id == id)
+                .map(|m| m.server_id)
+        };
+        engine.handle_add_team_member(
+            "team-reuse".into(),
+            member("old-alias", None, "ws-nomirror", "m-ws"),
+        );
+        engine.handle_add_team_member(
+            "team-reuse".into(),
+            member("old-alias", Some("pane-nomirror"), "ws-p", "m-pane"),
+        );
+        assert_eq!(key_of("m-ws").as_deref(), Some("worker"));
+        assert_eq!(key_of("m-pane").as_deref(), Some("worker"));
+    }
+    /// Review P2: an older client naming an already-migrated member by its pre-rekey server
+    /// alias keeps the migrated key; with a local mirror the mirror's owner key wins.
+    #[tokio::test]
+    async fn add_team_member_with_a_stale_alias_keeps_the_migrated_key() {
+        use super::*;
+        use tmate_domain::{ServerSource, ServerStatus, Team, TeamMember};
+        let dir = tempfile::tempdir().unwrap();
+        let engine = reconcile_test_engine(dir.path()).await;
+        let node = "node-0ldd0ldd";
+        for id in ["aaa-reused", "worker"] {
+            engine
+                .store
+                .upsert_server(&ServerRecord {
+                    id: id.into(),
+                    node_id: Some(node.into()),
+                    server_slug: Some(id.into()),
+                    display_name: id.into(),
+                    source: ServerSource::MeshPeer,
+                    status: ServerStatus::Online,
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        let migrated = |id: &str, ws: &str, pane: Option<&str>| TeamMember {
+            id: id.into(),
+            alias: id.into(),
+            server_id: "worker".into(),
+            workspace_id: ws.into(),
+            pane_id: pane.map(Into::into),
+            ..Default::default()
+        };
+        engine
+            .store
+            .upsert_team(&Team {
+                id: "team-alias".into(),
+                name: "alias".into(),
+                members: vec![migrated("m-ws", "ws-nomirror", None)],
+                ..Default::default()
+            })
+            .unwrap();
+        let key_of = |id: &str| {
+            engine
+                .store
+                .get_team("team-alias")
+                .unwrap()
+                .unwrap()
+                .members
+                .into_iter()
+                .find(|m| m.id == id)
+                .map(|m| m.server_id)
+        };
+
+        // Existing member, no local mirror: the stale alias names the same node.
+        let mut stale = migrated("m-ws", "ws-nomirror", None);
+        stale.server_id = "aaa-reused".into();
+        stale.role_label = "reviewer".into();
+        engine.handle_add_team_member("team-alias".into(), stale);
+        assert_eq!(key_of("m-ws").as_deref(), Some("worker"));
+
+        // New member with a local mirror: the mirror's owner key wins over the stale alias.
+        engine
+            .persist_remote_pane_mirror(&PaneRecord {
+                id: "pane-mirror".into(),
+                server_id: "worker".into(),
+                workspace_id: "ws-mirror".into(),
+                status: PaneStatus::Running,
+                ..PaneRecord::default()
+            })
+            .unwrap();
+        let mut fresh = migrated("m-pane", "ws-mirror", Some("pane-mirror"));
+        fresh.server_id = "aaa-reused".into();
+        engine.handle_add_team_member("team-alias".into(), fresh);
+        assert_eq!(key_of("m-pane").as_deref(), Some("worker"));
     }
 
     #[test]

@@ -37,6 +37,9 @@ impl TmatedEngine {
                 };
             }
         };
+        // Resolve, check uniqueness and write under one binding lock so a concurrent Mesh rekey
+        // cannot move or rebind this record in between.
+        let bindings = self.store.lock_server_bindings();
         let Some(mut srv) = self.resolve_server(&server_id) else {
             let shown = self.display_server_slug(&server_id);
             return ClientResponse::Error {
@@ -77,6 +80,7 @@ impl TmatedEngine {
         if let Err(e) = self.store.upsert_server(&srv) {
             return err_resp("rename_server", e);
         }
+        drop(bindings);
         if srv.id == "local" {
             self.mesh.set_local_server_slug(valid.clone(), true);
         }
@@ -107,6 +111,9 @@ impl TmatedEngine {
     }
 
     pub(crate) fn handle_list_teams(&self) -> ClientResponse {
+        // Lazy pruning rewrites whole Team rows: do it under the binding lock so a snapshot read
+        // here cannot revert member keys a concurrent rekey just moved.
+        let _bindings = self.store.lock_server_bindings();
         match self.store.list_teams() {
             Ok(mut teams) => {
                 // Lazily prune members whose bound pane is already confirmed closed/exited
@@ -153,6 +160,8 @@ impl TmatedEngine {
             };
         }
         let now = Utc::now().timestamp_millis();
+        // Detaching members rewrites other Teams: hold the binding lock (see handle_update_team).
+        let bindings = self.store.lock_server_bindings();
         let mut normalized_members: Vec<TeamMember> = Vec::with_capacity(members.len());
         let mut used_aliases: std::collections::BTreeSet<String> =
             std::collections::BTreeSet::new();
@@ -211,7 +220,12 @@ impl TmatedEngine {
         if let Err(e) = self.store.upsert_team(&team) {
             return err_resp("create_team", e);
         }
-        self.replicate_team(&team, "team.updated");
+        // Append the replication event inside the critical section so it is ordered strictly
+        // against a concurrent DeleteTeam's `team_deleted` (a stale snapshot can never follow
+        // the delete and resurrect the Team on peers); the push wakeup fires after release.
+        self.append_team_causal_event(&team);
+        drop(bindings);
+        self.emit_team_updated(&team, "team.updated");
         ClientResponse::Team(Box::new(team))
     }
 
@@ -223,6 +237,9 @@ impl TmatedEngine {
         active_group_id: Option<String>,
         require_chain_approval: Option<bool>,
     ) -> ClientResponse {
+        // Read-modify-write under the binding lock: a concurrent rekey that moved this Team's
+        // member keys cannot be reverted by writing back a stale snapshot.
+        let bindings = self.store.lock_server_bindings();
         let Some(mut team) = self.store.get_team(&team_id).ok().flatten() else {
             return ClientResponse::Error {
                 code: "team_not_found".into(),
@@ -252,19 +269,28 @@ impl TmatedEngine {
         if let Err(e) = self.store.upsert_team(&team) {
             return err_resp("update_team", e);
         }
-        self.replicate_team(&team, "team.updated");
+        // Append the replication event inside the critical section so it is ordered strictly
+        // against a concurrent DeleteTeam's `team_deleted` (a stale snapshot can never follow
+        // the delete and resurrect the Team on peers); the push wakeup fires after release.
+        self.append_team_causal_event(&team);
+        drop(bindings);
+        self.emit_team_updated(&team, "team.updated");
         ClientResponse::Team(Box::new(team))
     }
 
     pub(crate) fn handle_delete_team(&self, team_id: TeamId) -> ClientResponse {
-        match self.store.delete_team(&team_id) {
+        // Under the binding lock: a mirror rebind that read this Team must not write it back
+        // after the delete.
+        let bindings = self.store.lock_server_bindings();
+        let deleted = self.store.delete_team(&team_id);
+        if deleted.is_ok() {
+            let _ =
+                self.store
+                    .append_local_causal_event(&self.node_id, "team_deleted", &team_id, "{}");
+        }
+        drop(bindings);
+        match deleted {
             Ok(_) => {
-                let _ = self.store.append_local_causal_event(
-                    &self.node_id,
-                    "team_deleted",
-                    &team_id,
-                    "{}",
-                );
                 self.emit_event(
                     "team.deleted",
                     &team_id,
@@ -284,6 +310,8 @@ impl TmatedEngine {
         team_id: TeamId,
         mut member: TeamMember,
     ) -> ClientResponse {
+        // Read-modify-write under the binding lock (see handle_update_team).
+        let bindings = self.store.lock_server_bindings();
         let Some(mut team) = self.store.get_team(&team_id).ok().flatten() else {
             return ClientResponse::Error {
                 code: "team_not_found".into(),
@@ -305,7 +333,7 @@ impl TmatedEngine {
                 _ => {}
             }
         }
-        member.server_id = self.resolve_member_server_id(&member.workspace_id, &member.server_id);
+        member.server_id = self.member_owner_server_id(&member);
         let _ = self.detach_member_from_other_teams(
             &member.workspace_id,
             member.pane_id.as_deref(),
@@ -331,6 +359,14 @@ impl TmatedEngine {
             .filter(|a| !a.is_empty())
             .collect();
         if let Some(idx) = existing_idx {
+            // The member is matched by its stable pane/workspace id, whose owner never changes.
+            // Only a local mirror may decide its key; without one, an older client's alias (which
+            // may by now name a different node) never overwrites the member's migrated key.
+            if self.member_has_mirror_owner(&member)
+                || team.members[idx].server_id.trim().is_empty()
+            {
+                team.members[idx].server_id = member.server_id.clone();
+            }
             if !member.alias.is_empty() {
                 if used_aliases.contains(&member.alias.to_ascii_lowercase()) {
                     return ClientResponse::Error {
@@ -350,7 +386,6 @@ impl TmatedEngine {
             if !member.role_label.trim().is_empty() {
                 team.members[idx].role_label = member.role_label;
             }
-            team.members[idx].server_id = member.server_id;
             team.members[idx].workspace_id = member.workspace_id;
         } else {
             if member.alias.is_empty() {
@@ -370,7 +405,12 @@ impl TmatedEngine {
         if let Err(e) = self.store.upsert_team(&team) {
             return err_resp("add_team_member", e);
         }
-        self.replicate_team(&team, "team.updated");
+        // Append the replication event inside the critical section so it is ordered strictly
+        // against a concurrent DeleteTeam's `team_deleted` (a stale snapshot can never follow
+        // the delete and resurrect the Team on peers); the push wakeup fires after release.
+        self.append_team_causal_event(&team);
+        drop(bindings);
+        self.emit_team_updated(&team, "team.updated");
         ClientResponse::Team(Box::new(team))
     }
 
@@ -380,6 +420,8 @@ impl TmatedEngine {
         workspace_id: WorkspaceId,
         pane_id: Option<PaneId>,
     ) -> ClientResponse {
+        // Read-modify-write under the binding lock (see handle_update_team).
+        let bindings = self.store.lock_server_bindings();
         let Some(mut team) = self.store.get_team(&team_id).ok().flatten() else {
             return ClientResponse::Error {
                 code: "team_not_found".into(),
@@ -403,7 +445,12 @@ impl TmatedEngine {
         if let Err(e) = self.store.upsert_team(&team) {
             return err_resp("remove_team_member", e);
         }
-        self.replicate_team(&team, "team.updated");
+        // Append the replication event inside the critical section so it is ordered strictly
+        // against a concurrent DeleteTeam's `team_deleted` (a stale snapshot can never follow
+        // the delete and resurrect the Team on peers); the push wakeup fires after release.
+        self.append_team_causal_event(&team);
+        drop(bindings);
+        self.emit_team_updated(&team, "team.updated");
         ClientResponse::Team(Box::new(team))
     }
 
@@ -694,6 +741,51 @@ impl TmatedEngine {
         ClientResponse::TeamMessage(Box::new(msg))
     }
 
+    /// Owner server of the pane/workspace a member names, from its local record (owned or
+    /// mirrored) — the key mirror rebinds converge on. `None` without a local record.
+    fn member_mirror_owner(&self, member: &TeamMember) -> Option<String> {
+        if let Some(pid) = member.pane_id.as_deref().filter(|s| !s.is_empty())
+            && let Ok(Some(pane)) = self.store.get_pane(pid)
+        {
+            return Some(pane.server_id);
+        }
+        if member.workspace_id.trim().is_empty() {
+            return None;
+        }
+        self.store
+            .get_workspace(&member.workspace_id)
+            .ok()
+            .flatten()
+            .map(|ws| ws.primary_server_id)
+    }
+
+    fn member_has_mirror_owner(&self, member: &TeamMember) -> bool {
+        self.member_mirror_owner(member).is_some()
+    }
+
+    /// Member server key: the local record's owner key when one exists — the requested id is
+    /// kept only where a mirror rebind would keep it (that key, or its owner's node id), so a
+    /// stale alias from an older client never wins — else the requested id.
+    fn member_owner_server_id(&self, member: &TeamMember) -> String {
+        let requested = self.resolve_member_server_id(&member.workspace_id, &member.server_id);
+        let Some(owner) = self.member_mirror_owner(member) else {
+            return requested;
+        };
+        let owner = canonicalize_server_id(&owner, &self.node_id);
+        let names_owner_node = self
+            .store
+            .get_server(&owner)
+            .ok()
+            .flatten()
+            .and_then(|s| s.node_id)
+            .is_some_and(|nid| nid == requested);
+        if requested == owner || names_owner_node {
+            requested
+        } else {
+            owner
+        }
+    }
+
     fn resolve_member_server_id(&self, workspace_id: &str, requested_server_id: &str) -> String {
         let raw = if requested_server_id.trim().is_empty() || requested_server_id == "local" {
             self.store
@@ -778,6 +870,8 @@ impl TmatedEngine {
         if let Ok(Some(pane)) = self.store.get_pane(pane_id) {
             self.reconcile_tab_layout_on_owner(&pane.workspace_id, pane.tab_num, "pane_closed");
         }
+        // Rewrites whole Team rows: hold the binding lock (see handle_update_team).
+        let _bindings = self.store.lock_server_bindings();
         let Ok(teams) = self.store.list_teams() else {
             return;
         };
@@ -798,11 +892,19 @@ impl TmatedEngine {
     }
 
     fn replicate_team(&self, team: &Team, event_type: &str) {
+        self.append_team_causal_event(team);
+        self.emit_team_updated(team, event_type);
+    }
+
+    fn append_team_causal_event(&self, team: &Team) {
         if let Ok(json) = serde_json::to_string(team) {
             let _ = self
                 .store
                 .append_local_causal_event(&self.node_id, "team", &team.id, &json);
         }
+    }
+
+    fn emit_team_updated(&self, team: &Team, event_type: &str) {
         self.emit_event(
             event_type,
             &team.id,
@@ -860,6 +962,7 @@ impl TmatedEngine {
     /// Startup reconciliation: backfill empty `member.alias` for locally owned members using the
     /// default alias rule (current workspace display name, `-2`/`-3` suffix on collision).
     pub(crate) fn backfill_team_member_aliases_on_owner(&self) {
+        let _bindings = self.store.lock_server_bindings();
         let Ok(teams) = self.store.list_teams() else {
             return;
         };

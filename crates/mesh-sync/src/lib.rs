@@ -590,6 +590,7 @@ impl MeshSyncEngine {
         // Prune only nameless or same-node_id stale MeshPeer ghosts that collide with our
         // canonical local slug. Never remove an Online or distinct-node_id paired peer —
         // real peer name collisions are resolved via the `-2` suffix path.
+        let _bindings = self.store.lock_server_bindings();
         if let Ok(existing) = self.store.list_servers() {
             for srv in existing {
                 let is_unpaired_or_same_node = srv.node_id.is_none()
@@ -683,7 +684,22 @@ impl MeshSyncEngine {
         peer_addr: &str,
         frame: &MeshFrame,
     ) -> Result<MeshFrame, MeshSyncError> {
-        let pin = self.known_peer_node_id(peer_addr);
+        self.send_frame_to_node(peer_addr, None, frame).await
+    }
+
+    /// [`Self::send_frame`] pinned to the caller's `expected_node_id` (falling back to the peer
+    /// known at `peer_addr` when `None`): the mTLS handshake fails unless the peer presents that
+    /// node's certificate, so a reply can only come from the node the caller resolved.
+    pub async fn send_frame_to_node(
+        &self,
+        peer_addr: &str,
+        expected_node_id: Option<&str>,
+        frame: &MeshFrame,
+    ) -> Result<MeshFrame, MeshSyncError> {
+        let pin = match expected_node_id {
+            Some(nid) => Some(nid.to_string()),
+            None => self.known_peer_node_id(peer_addr),
+        };
         if !frame.is_l0_control_frame() {
             let already_compatible = pin
                 .as_deref()
@@ -1186,12 +1202,34 @@ impl MeshSyncEngine {
         if self.is_peer_forgotten(peer) {
             return None;
         }
-        let mut latest = self.store.get_server(&peer.id).ok().flatten()?;
-        latest.status = status;
-        if touch_last_seen {
-            latest.last_seen_at = Some(Utc::now());
+        // A probe of `peer.node_id` must not mark another node that took over `peer.id`.
+        self.update_server_if_bound(&peer.id, peer.node_id.as_deref(), |latest| {
+            latest.status = status;
+            if touch_last_seen {
+                latest.last_seen_at = Some(Utc::now());
+            }
+            true
+        })
+    }
+
+    /// Re-read server record `id` under [`Store::lock_server_bindings`] and let `update` change
+    /// fields of that fresh row, writing it back when `update` returns `true`. When
+    /// `expected_node_id` is given, nothing is written unless `id` is still bound to it, so a
+    /// read-modify-write prepared against an old binding can never revert or cross a rebind.
+    fn update_server_if_bound(
+        &self,
+        id: &str,
+        expected_node_id: Option<&str>,
+        update: impl FnOnce(&mut ServerRecord) -> bool,
+    ) -> Option<ServerRecord> {
+        let _bindings = self.store.lock_server_bindings();
+        let mut latest = self.store.get_server(id).ok().flatten()?;
+        if expected_node_id.is_some_and(|nid| latest.node_id.as_deref() != Some(nid)) {
+            return None;
         }
-        let _ = self.store.upsert_server(&latest);
+        if update(&mut latest) {
+            self.store.upsert_server(&latest).ok()?;
+        }
         Some(latest)
     }
 
@@ -1210,6 +1248,9 @@ impl MeshSyncEngine {
         if self.is_self_server_record(&peer) || self.is_peer_forgotten(&peer) {
             return Ok(peer);
         }
+        // The binding read below, a possible migration of the old binding, and the final write
+        // form one step with respect to mirror writes resolved against these bindings.
+        let _bindings = self.store.lock_server_bindings();
         let existing_servers = self.store.list_servers()?;
 
         // 1. Prefer an existing record already linked to the same `node_id`.
@@ -1420,35 +1461,43 @@ impl MeshSyncEngine {
         // Freshly written/active peer record is not superseded.
         peer.superseded = false;
 
-        // If `peer.id` is currently occupied by an older MeshPeer with a DIFFERENT `node_id`
-        // (e.g. container rebuild reusing the same slug), preserve the old record under a unique
-        // superseded key rather than silently overwriting it.
+        // If `peer.id` is currently bound to a DIFFERENT `node_id` (e.g. container rebuild or a
+        // token-bound reinstall reusing the same slug / Custom alias), preserve the old node's
+        // record under an unused superseded key instead of silently overwriting it. Mirrors keyed
+        // by `peer.id` belong to the old node and move with it, so they neither appear under the
+        // new node nor get pruned by its authoritative snapshot, and the old owner's `*_deleted`
+        // tombstones still resolve to them. If that move fails, the old binding is kept.
+        // A Custom alias is reconciled in place (no extra superseded row) unless the old node
+        // still owns mirrors under it. The move and the new active record commit together.
+        let mut active_written = false;
         if let Some(new_nid) = peer.node_id.as_deref()
             && peer.id != "local"
             && let Ok(Some(mut old)) = self.store.get_server(&peer.id)
-            && old.source == ServerSource::MeshPeer
-            && old
-                .node_id
-                .as_deref()
-                .is_some_and(|old_nid| old_nid != new_nid)
+            && let Some(old_nid) = old.node_id.clone().filter(|old_nid| old_nid != new_nid)
+            && match old.source {
+                ServerSource::MeshPeer => true,
+                ServerSource::Custom => self.store.server_has_mirrors(&old.id)?,
+                _ => false,
+            }
         {
-            let suffix: String = old
-                .node_id
-                .as_deref()
-                .unwrap_or("old")
-                .trim_start_matches("node-")
-                .chars()
-                .take(6)
-                .collect();
             let old_key = old.id.clone();
-            old.id = format!("{old_key}-{suffix}");
             old.superseded = true;
             old.status = ServerStatus::Offline;
-            let _ = self.store.remove_server(&old_key);
-            let _ = self.store.upsert_server(&old);
+            if old.source == ServerSource::Custom {
+                // The SSH alias stays with the active binding at `old_key`; the preserved record
+                // only represents the old node's identity and mirrors.
+                old.source = ServerSource::MeshPeer;
+                old.ssh = None;
+            }
+            active_written = self
+                .store
+                .rekey_server_with_mirrors(&old_key, &old_nid, &old, &peer)?
+                .is_some();
         }
 
-        self.store.upsert_server(&peer)?;
+        if !active_written {
+            self.store.upsert_server(&peer)?;
+        }
 
         // When a canonical `server_slug` is bound to a new `node_id`, mark any older MeshPeer
         // records sharing that slug (with a distinct `node_id`) as `superseded`.
@@ -1690,24 +1739,34 @@ impl MeshSyncEngine {
                         detected_at_ms: Utc::now().timestamp_millis(),
                         foreign: peer_is_foreign,
                     });
-                    if peer_is_foreign && let Some(mut existing) = existing_local {
+                    if peer_is_foreign && let Some(existing) = existing_local {
                         let mut changed = false;
-                        if existing.status != ServerStatus::Foreign {
-                            existing.status = ServerStatus::Foreign;
-                            changed = true;
-                        }
-                        if existing.node_id.is_none() {
-                            existing.node_id = Some(node_id.clone());
-                            changed = true;
-                        }
-                        if !daemon_version.is_empty()
-                            && existing.daemon_version.as_deref() != Some(daemon_version.as_str())
-                        {
-                            existing.daemon_version = Some(daemon_version.clone());
-                            changed = true;
-                        }
+                        // Bound to this node, or still unbound (then it binds to it here).
+                        let still_matches = |cur: &ServerRecord| {
+                            cur.node_id.is_none()
+                                || cur.node_id.as_deref() == Some(node_id.as_str())
+                        };
+                        self.update_server_if_bound(&existing.id, None, |cur| {
+                            if !still_matches(cur) {
+                                return false;
+                            }
+                            if cur.status != ServerStatus::Foreign {
+                                cur.status = ServerStatus::Foreign;
+                                changed = true;
+                            }
+                            if cur.node_id.is_none() {
+                                cur.node_id = Some(node_id.clone());
+                                changed = true;
+                            }
+                            if !daemon_version.is_empty()
+                                && cur.daemon_version.as_deref() != Some(daemon_version.as_str())
+                            {
+                                cur.daemon_version = Some(daemon_version.clone());
+                                changed = true;
+                            }
+                            changed
+                        });
                         if changed {
-                            let _ = self.store.upsert_server(&existing);
                             *applied += 1;
                         }
                     }
@@ -1880,13 +1939,16 @@ impl MeshSyncEngine {
                     return Ok(Self::deny_to_mesh_frame(reason));
                 }
                 if let Ok(list) = self.store.list_servers()
-                    && let Some(mut existing) = list
+                    && let Some(existing) = list
                         .into_iter()
                         .find(|s| s.node_id.as_deref() == Some(node_id.as_str()))
                 {
-                    existing.capabilities = *capabilities;
-                    existing.last_seen_at = Some(Utc::now());
-                    let _ = self.store.upsert_server(&existing);
+                    let capabilities = *capabilities;
+                    self.update_server_if_bound(&existing.id, Some(node_id.as_str()), |cur| {
+                        cur.capabilities = capabilities;
+                        cur.last_seen_at = Some(Utc::now());
+                        true
+                    });
                 }
                 let peers = self.exportable_mesh_peers()?;
                 let vv = self.store.version_vector()?;
@@ -2738,6 +2800,22 @@ impl MeshSyncEngine {
         })
     }
 
+    /// Local mirror key for an owner-authored workspace/pane `server_id`. Owners key their own
+    /// records as `"local"` or by their NodeId; both map to the local server record id so mirrors
+    /// match what `apply_authoritative_peer_panes` / `_workspaces` write on reconnect.
+    fn mirror_server_id(&self, record_server_id: &str, origin_node_id: &str) -> Option<String> {
+        if record_server_id == "local" {
+            return Some(
+                self.resolve_origin_server_id(origin_node_id)
+                    .unwrap_or_else(|| origin_node_id.to_string()),
+            );
+        }
+        if record_server_id == origin_node_id {
+            return self.resolve_origin_server_id(origin_node_id);
+        }
+        None
+    }
+
     fn is_origin_owner(&self, origin_node_id: &str, owning_server_id: &str) -> bool {
         let origin_alias = (origin_node_id != self.local_node_id)
             .then(|| self.resolve_origin_server_id(origin_node_id))
@@ -2798,6 +2876,85 @@ impl MeshSyncEngine {
             .count()
     }
 
+    /// Point each Team member at the local key its pane (or workspace) mirror currently lives
+    /// under, so a late or stale snapshot naming a rebound alias cannot route the member to a
+    /// different node. A member whose pane mirror is not here (not yet received, or removed)
+    /// falls back to its workspace mirror, then to the key the local copy of the same member
+    /// already carries (kept current by rekeys), so an old alias is never written back. A
+    /// member that already names the owning node's `NodeId` is left as-is.
+    /// Caller must hold `lock_server_bindings()`.
+    fn rebind_team_members_to_local_mirrors(&self, team: &mut tmate_domain::Team) {
+        let local_copy = self.store.get_team(&team.id).ok().flatten();
+        for member in &mut team.members {
+            let pane_key = member
+                .pane_id
+                .as_deref()
+                .and_then(|pane_id| self.store.get_pane(pane_id).ok().flatten())
+                .map(|p| p.server_id);
+            let mirror_key = pane_key.or_else(|| {
+                self.store
+                    .get_workspace(&member.workspace_id)
+                    .ok()
+                    .flatten()
+                    .map(|w| w.primary_server_id)
+            });
+            let key = match mirror_key {
+                Some(key) => key,
+                None => {
+                    let Some(kept) = local_copy.as_ref().and_then(|t| {
+                        t.members.iter().find(|m| {
+                            m.id == member.id
+                                && m.pane_id == member.pane_id
+                                && m.workspace_id == member.workspace_id
+                        })
+                    }) else {
+                        continue;
+                    };
+                    kept.server_id.clone()
+                }
+            };
+            // Members of this node's own panes keep the peer's naming; only remote mirrors move.
+            if key == member.server_id || key == "local" || key == self.local_node_id {
+                continue;
+            }
+            let names_owner_node = self
+                .store
+                .get_server(&key)
+                .ok()
+                .flatten()
+                .and_then(|s| s.node_id)
+                .is_some_and(|nid| nid == member.server_id);
+            if !names_owner_node {
+                member.server_id = key;
+            }
+        }
+    }
+
+    /// After a workspace/pane mirror was (re)materialized, move Team members that reference it
+    /// onto its key: a Team snapshot that arrived before the mirror kept the peer's naming.
+    /// Every mirror materialization path (causal replay here, and the daemon's authoritative
+    /// reconnect lists and forwarded responses) calls this. Caller must hold
+    /// `lock_server_bindings()`.
+    pub fn rebind_teams_referencing_mirror(&self, pane_id: Option<&str>, workspace_id: &str) {
+        let Ok(teams) = self.store.list_teams() else {
+            return;
+        };
+        for mut team in teams {
+            let references = team.members.iter().any(|m| match pane_id {
+                Some(p) => m.pane_id.as_deref() == Some(p),
+                // A pane member whose pane mirror is absent falls back to the workspace key.
+                None => m.workspace_id == workspace_id,
+            });
+            if !references {
+                continue;
+            }
+            let before = team.members.clone();
+            self.rebind_team_members_to_local_mirrors(&mut team);
+            if team.members != before {
+                let _ = self.store.upsert_team(&team);
+            }
+        }
+    }
     pub fn apply_causal_batch(&self, events: &[CausalEvent]) -> Result<usize, MeshSyncError> {
         let mut applied = 0usize;
         // Apply `"server_tombstone"` first, then `"server"` events so removals and remote
@@ -2835,6 +2992,7 @@ impl MeshSyncEngine {
                             && !tomb_nid.eq_ignore_ascii_case(&self.local_node_id)
                         {
                             self.forget_peer(&tomb.server_id, Some(tomb_nid), None);
+                            let _bindings = self.store.lock_server_bindings();
                             if let Ok(all) = self.store.list_servers() {
                                 for existing in all {
                                     if existing.id == "local"
@@ -2913,7 +3071,7 @@ impl MeshSyncEngine {
                                 //    is allowed to update ONLY `server_slug`/`display_name`/`name_updated_at_ms`.
                                 if is_remote
                                     && !is_self_announcement
-                                    && let Some(mut cur) = existing
+                                    && let Some(cur) = existing
                                 {
                                     if srv.name_updated_at_ms > cur.name_updated_at_ms
                                         && let Some(new_slug) = srv
@@ -2925,11 +3083,21 @@ impl MeshSyncEngine {
                                                     && !tmate_domain::is_reserved_server_name(s)
                                             })
                                     {
-                                        cur.server_slug = Some(new_slug.clone());
-                                        cur.server_slug_claimed = true;
-                                        cur.display_name = new_slug;
-                                        cur.name_updated_at_ms = srv.name_updated_at_ms;
-                                        let _ = self.store.upsert_server(&cur);
+                                        let renamed_at = srv.name_updated_at_ms;
+                                        self.update_server_if_bound(
+                                            &cur.id,
+                                            cur.node_id.as_deref(),
+                                            |fresh| {
+                                                if renamed_at <= fresh.name_updated_at_ms {
+                                                    return false;
+                                                }
+                                                fresh.server_slug = Some(new_slug.clone());
+                                                fresh.server_slug_claimed = true;
+                                                fresh.display_name = new_slug;
+                                                fresh.name_updated_at_ms = renamed_at;
+                                                true
+                                            },
+                                        );
                                     }
                                     continue;
                                 }
@@ -2962,25 +3130,32 @@ impl MeshSyncEngine {
                         }
                     }
                     "workspace" => {
+                        let _bindings = self.store.lock_server_bindings();
                         if let Ok(mut ws) =
                             serde_json::from_str::<tmate_domain::WorkspaceRecord>(&ev.payload_json)
                         {
-                            if is_remote && ws.primary_server_id == "local" {
-                                ws.primary_server_id = self
-                                    .resolve_origin_server_id(&ev.origin_node_id)
-                                    .unwrap_or_else(|| ev.origin_node_id.clone());
+                            if is_remote
+                                && let Some(sid) =
+                                    self.mirror_server_id(&ws.primary_server_id, &ev.origin_node_id)
+                            {
+                                ws.primary_server_id = sid;
                             }
                             let _ = self.store.upsert_workspace(&ws);
+                            if is_remote {
+                                self.rebind_teams_referencing_mirror(None, &ws.id);
+                            }
                         }
                     }
                     "pane" => {
+                        let _bindings = self.store.lock_server_bindings();
                         if let Ok(mut pane) =
                             serde_json::from_str::<tmate_domain::PaneRecord>(&ev.payload_json)
                         {
-                            if is_remote && pane.server_id == "local" {
-                                pane.server_id = self
-                                    .resolve_origin_server_id(&ev.origin_node_id)
-                                    .unwrap_or_else(|| ev.origin_node_id.clone());
+                            if is_remote
+                                && let Some(sid) =
+                                    self.mirror_server_id(&pane.server_id, &ev.origin_node_id)
+                            {
+                                pane.server_id = sid;
                             }
                             // Never treat a remote runner's local socket path as local on another node.
                             pane.runner_socket = None;
@@ -3007,6 +3182,12 @@ impl MeshSyncEngine {
                                 }
                             }
                             let _ = self.store.upsert_pane(&pane);
+                            if is_remote {
+                                self.rebind_teams_referencing_mirror(
+                                    Some(&pane.id),
+                                    &pane.workspace_id,
+                                );
+                            }
                         }
                     }
                     "bot_rule" => {
@@ -3018,9 +3199,22 @@ impl MeshSyncEngine {
                         self.materialize_approval_event(ev);
                     }
                     "team" => {
-                        if let Ok(team) =
+                        if let Ok(mut team) =
                             serde_json::from_str::<tmate_domain::Team>(&ev.payload_json)
                         {
+                            let _bindings = self.store.lock_server_bindings();
+                            // Tombstone barrier: Team ids are random and never reused, so once a
+                            // `team_deleted` is recorded no snapshot may revive the Team — even
+                            // one ordered after the delete by a wall-clock step back or arriving
+                            // in a later batch.
+                            if self
+                                .store
+                                .has_causal_event("team_deleted", &team.id)
+                                .unwrap_or(true)
+                            {
+                                continue;
+                            }
+                            self.rebind_team_members_to_local_mirrors(&mut team);
                             let should_apply = self
                                 .store
                                 .get_team(&team.id)
@@ -3033,9 +3227,11 @@ impl MeshSyncEngine {
                         }
                     }
                     "team_deleted" => {
+                        let _bindings = self.store.lock_server_bindings();
                         let _ = self.store.delete_team(&ev.entity_id);
                     }
                     "workspace_deleted" => {
+                        let _bindings = self.store.lock_server_bindings();
                         if let Ok(Some(ws)) = self.store.get_workspace(&ev.entity_id)
                             && self.is_origin_owner(&ev.origin_node_id, &ws.primary_server_id)
                         {
@@ -3043,6 +3239,7 @@ impl MeshSyncEngine {
                         }
                     }
                     "pane_deleted" => {
+                        let _bindings = self.store.lock_server_bindings();
                         if let Ok(Some(pane)) = self.store.get_pane(&ev.entity_id)
                             && self.is_origin_owner(&ev.origin_node_id, &pane.server_id)
                         {
@@ -3057,6 +3254,19 @@ impl MeshSyncEngine {
                         }
                     }
                     _ => {}
+                }
+            } else if stored_ev.entity_type == "team_deleted" {
+                // Idempotent finish: a crash between recording the tombstone and deleting the row
+                // (or a row revived by an older build) must still be cleared on redelivery. A
+                // dedup only proves the `(origin, seq)` slot is taken — possibly by another event
+                // after a restore reused it — so delete only if this Team's tombstone is stored.
+                let _bindings = self.store.lock_server_bindings();
+                if self
+                    .store
+                    .has_causal_event("team_deleted", &stored_ev.entity_id)
+                    .unwrap_or(false)
+                {
+                    let _ = self.store.delete_team(&stored_ev.entity_id);
                 }
             }
         }
@@ -3794,6 +4004,76 @@ mod tests {
             store.get_server("foreign-024").unwrap().is_some(),
             "apply_local_server_name must never remove an Online/paired peer with a different node_id"
         );
+    }
+
+    #[tokio::test]
+    async fn send_frame_to_node_rejects_a_different_node_at_the_pinned_address() {
+        let id_b = NodeIdentity::generate_ephemeral().unwrap();
+        let node_b = id_b.node_id.clone();
+        let (listener_b, addr_b) =
+            tmate_mesh_transport::bind_tls_mesh_listener("127.0.0.1:0", &id_b)
+                .await
+                .unwrap();
+        let server_task = tokio::spawn(async move {
+            // A rejected handshake surfaces as an accept error; keep serving.
+            loop {
+                let Ok((mut sock, _)) = listener_b.accept().await else {
+                    continue;
+                };
+                tokio::spawn(async move {
+                    while read_frame::<_, MeshFrame>(&mut sock).await.is_ok() {
+                        let reply = MeshFrame::Heartbeat {
+                            node_id: "node-b".into(),
+                            timestamp: Utc::now(),
+                        };
+                        let _ = write_frame(&mut sock, &reply).await;
+                    }
+                });
+            }
+        });
+
+        let store_a = Store::open_in_memory().unwrap();
+        // The slug now resolves to node B at this address (rebound after the caller captured A).
+        store_a
+            .upsert_server(&ServerRecord {
+                id: "worker".into(),
+                node_id: Some(node_b.clone()),
+                server_slug: Some("worker".into()),
+                source: ServerSource::MeshPeer,
+                status: ServerStatus::Online,
+                mesh_addr: Some(addr_b.to_string()),
+                ..Default::default()
+            })
+            .unwrap();
+        let engine_a = MeshSyncEngine::new(
+            NodeIdentity::generate_ephemeral().unwrap(),
+            "a".into(),
+            "0.4.0".into(),
+            store_a,
+        )
+        .unwrap();
+        let ping = MeshFrame::Heartbeat {
+            node_id: "node-a".into(),
+            timestamp: Utc::now(),
+        };
+        let addr = addr_b.to_string();
+
+        // A request pinned to the node captured before the rebind never accepts B's reply...
+        assert!(
+            engine_a
+                .send_frame_to_node(&addr, Some("node-0ldd0ldd"), &ping)
+                .await
+                .is_err()
+        );
+        // ...while pinning the node really bound there (or the store default) still works.
+        assert!(
+            engine_a
+                .send_frame_to_node(&addr, Some(&node_b), &ping)
+                .await
+                .is_ok()
+        );
+        assert!(engine_a.send_frame(&addr, &ping).await.is_ok());
+        server_task.abort();
     }
 
     #[tokio::test]
@@ -4847,6 +5127,395 @@ mod tests {
         let bot_now = store.get_approval("apr-bot").unwrap().unwrap();
         assert!(bot_now.is_owner_routed() && bot_now.status == ApprovalStatus::Approved);
         assert_eq!(engine.replay_stored_approval_events(), 0, "idempotent");
+    }
+
+    #[test]
+    fn late_team_snapshot_cannot_point_members_back_at_a_rebound_alias() {
+        let store = Store::open_in_memory().unwrap();
+        let id = NodeIdentity::generate_ephemeral().unwrap();
+        let engine =
+            MeshSyncEngine::new(id, "local".into(), "0.4.0".into(), store.clone()).unwrap();
+        // "worker" was rebound to node-new; node-old's mirrors were rekeyed to "worker-old".
+        for (key, node) in [("worker", "node-new"), ("worker-old", "node-old")] {
+            store
+                .upsert_server(&ServerRecord {
+                    id: key.into(),
+                    node_id: Some(node.into()),
+                    display_name: key.into(),
+                    source: ServerSource::MeshPeer,
+                    status: ServerStatus::Online,
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        let now = Utc::now();
+        store
+            .upsert_workspace(&tmate_domain::WorkspaceRecord {
+                id: "ws-old".into(),
+                primary_server_id: "worker-old".into(),
+                workspace_num: 1,
+                updated_at: now,
+                ..Default::default()
+            })
+            .unwrap();
+        store
+            .upsert_pane(&tmate_domain::PaneRecord {
+                id: "pane-old".into(),
+                server_id: "worker-old".into(),
+                workspace_id: "ws-old".into(),
+                workspace_num: 1,
+                tab_num: 1,
+                pane_num: 1,
+                created_at: now,
+                updated_at: now,
+                ..Default::default()
+            })
+            .unwrap();
+        let member =
+            |id: &str, server: &str, ws: &str, pane: Option<&str>| tmate_domain::TeamMember {
+                id: id.into(),
+                server_id: server.into(),
+                workspace_id: ws.into(),
+                pane_id: pane.map(Into::into),
+                ..Default::default()
+            };
+        let team = tmate_domain::Team {
+            id: "team-x".into(),
+            updated_at_ms: 5,
+            members: vec![
+                // Stale alias from before the rekey: must follow the pane's mirror.
+                member("m1", "worker", "ws-old", Some("pane-old")),
+                // Workspace-only member, same stale alias.
+                member("m2", "worker", "ws-old", None),
+                // Already names the owner NodeId: keep that representation.
+                member("m3", "node-old", "ws-old", Some("pane-old")),
+                // Unknown pane/workspace: nothing local to anchor on, leave as sent.
+                member("m4", "worker", "ws-new", Some("pane-new")),
+            ],
+            ..Default::default()
+        };
+        let ev = CausalEvent {
+            origin_node_id: "node-new".into(),
+            origin_seq: 1,
+            hlc: tmate_domain::HlcTimestamp::now("node-new"),
+            entity_type: "team".into(),
+            entity_id: "team-x".into(),
+            payload_json: serde_json::to_string(&team).unwrap(),
+            extra: Default::default(),
+        };
+        engine.apply_causal_batch(&[ev]).unwrap();
+
+        let stored = store.get_team("team-x").unwrap().unwrap();
+        let servers: Vec<&str> = stored
+            .members
+            .iter()
+            .map(|m| m.server_id.as_str())
+            .collect();
+        assert_eq!(servers, ["worker-old", "worker-old", "node-old", "worker"]);
+    }
+
+    /// Review P1: a deleted Team is never rebuilt on a receiver, whether the stale snapshot
+    /// precedes the delete, follows it in the same batch (origin wall clock stepped back), or
+    /// arrives in a later batch.
+    #[test]
+    fn team_tombstone_blocks_stale_snapshots_in_any_delivery_order() {
+        let team = |id: &str| tmate_domain::Team {
+            id: id.into(),
+            name: "gone".into(),
+            updated_at_ms: 10,
+            ..Default::default()
+        };
+        let ev = |seq: u64, wall_ms: i64, entity_type: &str, id: &str| CausalEvent {
+            origin_node_id: "node-peer".into(),
+            origin_seq: seq,
+            hlc: tmate_domain::HlcTimestamp {
+                wall_ms,
+                logical: 0,
+                node_id: "node-peer".into(),
+            },
+            entity_type: entity_type.into(),
+            entity_id: id.into(),
+            payload_json: if entity_type == "team" {
+                serde_json::to_string(&team(id)).unwrap()
+            } else {
+                "{}".into()
+            },
+            extra: Default::default(),
+        };
+        let receiver = || {
+            let store = Store::open_in_memory().unwrap();
+            let id = NodeIdentity::generate_ephemeral().unwrap();
+            let engine =
+                MeshSyncEngine::new(id, "local".into(), "0.4.0".into(), store.clone()).unwrap();
+            (store, engine)
+        };
+
+        // In order: [upsert, delete].
+        let (store, engine) = receiver();
+        engine
+            .apply_causal_batch(&[
+                ev(1, 1_000, "team", "team-a"),
+                ev(2, 2_000, "team_deleted", "team-a"),
+            ])
+            .unwrap();
+        assert!(store.get_team("team-a").unwrap().is_none());
+
+        // Same batch, wall clock stepped back: [delete, upsert].
+        let (store, engine) = receiver();
+        engine
+            .apply_causal_batch(&[
+                ev(2, 500, "team_deleted", "team-b"),
+                ev(1, 1_000, "team", "team-b"),
+            ])
+            .unwrap();
+        assert!(
+            store.get_team("team-b").unwrap().is_none(),
+            "a snapshot after the delete in one batch must not revive the Team"
+        );
+
+        // Split batches: the stale snapshot arrives late.
+        let (store, engine) = receiver();
+        engine
+            .apply_causal_batch(&[ev(2, 2_000, "team_deleted", "team-c")])
+            .unwrap();
+        engine
+            .apply_causal_batch(&[ev(1, 1_000, "team", "team-c")])
+            .unwrap();
+        assert!(
+            store.get_team("team-c").unwrap().is_none(),
+            "a late snapshot must not revive the Team"
+        );
+
+        // Tombstone already recorded but the row survived (crash before removal, or revived by
+        // an older build): a redelivered (deduplicated) delete still clears it.
+        store.upsert_team(&team("team-c")).unwrap();
+        engine
+            .apply_causal_batch(&[ev(2, 2_000, "team_deleted", "team-c")])
+            .unwrap();
+        assert!(
+            store.get_team("team-c").unwrap().is_none(),
+            "a redelivered delete must clear a Team row left behind its tombstone"
+        );
+
+        // `(origin, seq)` slot already taken by another event (peer restored from an old backup
+        // reuses its seq): the deduplicated delete carries no tombstone for this Team here.
+        let (store, engine) = receiver();
+        engine
+            .apply_causal_batch(&[ev(2, 1_000, "team", "team-other")])
+            .unwrap();
+        store.upsert_team(&team("team-d")).unwrap();
+        engine
+            .apply_causal_batch(&[ev(2, 2_000, "team_deleted", "team-d")])
+            .unwrap();
+        assert!(
+            store.get_team("team-d").unwrap().is_some(),
+            "a seq collision must not delete a Team without its own tombstone"
+        );
+    }
+    #[test]
+    fn team_members_fall_back_to_workspace_or_kept_key_and_follow_late_pane_mirrors() {
+        let store = Store::open_in_memory().unwrap();
+        let id = NodeIdentity::generate_ephemeral().unwrap();
+        let engine =
+            MeshSyncEngine::new(id, "local".into(), "0.4.0".into(), store.clone()).unwrap();
+        for (key, node) in [("worker", "node-new"), ("worker-old", "node-old")] {
+            store
+                .upsert_server(&ServerRecord {
+                    id: key.into(),
+                    node_id: Some(node.into()),
+                    display_name: key.into(),
+                    source: ServerSource::MeshPeer,
+                    status: ServerStatus::Online,
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        let now = Utc::now();
+        store
+            .upsert_workspace(&tmate_domain::WorkspaceRecord {
+                id: "ws-old".into(),
+                primary_server_id: "worker-old".into(),
+                workspace_num: 1,
+                updated_at: now,
+                ..Default::default()
+            })
+            .unwrap();
+        let member =
+            |id: &str, server: &str, ws: &str, pane: Option<&str>| tmate_domain::TeamMember {
+                id: id.into(),
+                server_id: server.into(),
+                workspace_id: ws.into(),
+                pane_id: pane.map(Into::into),
+                ..Default::default()
+            };
+        // Local copy already rekeyed: the member without any local mirror keeps its key.
+        store
+            .upsert_team(&tmate_domain::Team {
+                id: "team-x".into(),
+                updated_at_ms: 1,
+                members: vec![member("m3", "worker-old", "ws-gone", Some("pane-gone"))],
+                ..Default::default()
+            })
+            .unwrap();
+        let team = tmate_domain::Team {
+            id: "team-x".into(),
+            updated_at_ms: 5,
+            members: vec![
+                // Pane mirror not here yet, workspace mirror is: use the workspace key.
+                member("m1", "worker", "ws-old", Some("pane-unsynced")),
+                // Neither mirror here yet: left as sent until the mirror materializes.
+                member("m2", "worker", "ws-late", Some("pane-late")),
+                // No mirror at all: keep the local key, never write the old alias back.
+                member("m3", "worker", "ws-gone", Some("pane-gone")),
+            ],
+            ..Default::default()
+        };
+        let mut seq = 0;
+        let mut event = |entity_type: &str, entity_id: &str, payload: String| {
+            seq += 1;
+            CausalEvent {
+                origin_node_id: "node-old".into(),
+                origin_seq: seq,
+                hlc: tmate_domain::HlcTimestamp::now("node-old"),
+                entity_type: entity_type.into(),
+                entity_id: entity_id.into(),
+                payload_json: payload,
+                extra: Default::default(),
+            }
+        };
+        let team_ev = event("team", "team-x", serde_json::to_string(&team).unwrap());
+        engine.apply_causal_batch(&[team_ev]).unwrap();
+        let servers = |store: &Store| -> Vec<String> {
+            store
+                .get_team("team-x")
+                .unwrap()
+                .unwrap()
+                .members
+                .iter()
+                .map(|m| m.server_id.clone())
+                .collect()
+        };
+        assert_eq!(servers(&store), ["worker-old", "worker", "worker-old"]);
+
+        // The owner's pane arrives after the Team: the member follows its mirror key.
+        let pane = tmate_domain::PaneRecord {
+            id: "pane-late".into(),
+            server_id: "local".into(),
+            workspace_id: "ws-late".into(),
+            workspace_num: 2,
+            tab_num: 1,
+            pane_num: 1,
+            created_at: now,
+            updated_at: now,
+            ..Default::default()
+        };
+        let pane_ev = event("pane", "pane-late", serde_json::to_string(&pane).unwrap());
+        engine.apply_causal_batch(&[pane_ev]).unwrap();
+        assert_eq!(
+            store.get_pane("pane-late").unwrap().unwrap().server_id,
+            "worker-old"
+        );
+        assert_eq!(servers(&store), ["worker-old", "worker-old", "worker-old"]);
+    }
+
+    #[test]
+    fn remote_pane_and_workspace_events_keyed_by_origin_node_id_mirror_under_server_record_id() {
+        let store = Store::open_in_memory().unwrap();
+        let id = NodeIdentity::generate_ephemeral().unwrap();
+        let engine =
+            MeshSyncEngine::new(id, "local".into(), "0.4.0".into(), store.clone()).unwrap();
+        let owner_node = "node-bmg";
+        store
+            .upsert_server(&ServerRecord {
+                id: "bmg-dev".into(),
+                node_id: Some(owner_node.into()),
+                server_slug: Some("bmg-dev".into()),
+                source: ServerSource::MeshPeer,
+                status: ServerStatus::Online,
+                ..Default::default()
+            })
+            .unwrap();
+        let now = Utc::now();
+        let ws = tmate_domain::WorkspaceRecord {
+            id: "ws-bmg".into(),
+            name: "repo".into(),
+            primary_server_id: owner_node.into(),
+            root_path: "/home/u/repo".into(),
+            workspace_num: 2,
+            updated_at: now,
+            ..Default::default()
+        };
+        let mk_pane = |id: &str, server_id: &str| tmate_domain::PaneRecord {
+            id: id.into(),
+            server_id: server_id.into(),
+            workspace_id: "ws-bmg".into(),
+            workspace_num: 2,
+            tab_num: 1,
+            pane_num: 1,
+            status: tmate_domain::PaneStatus::Running,
+            created_at: now,
+            updated_at: now,
+            ..Default::default()
+        };
+        let mk_ev = |seq: u64, entity_type: &str, entity_id: &str, payload: String| CausalEvent {
+            origin_node_id: owner_node.into(),
+            origin_seq: seq,
+            hlc: tmate_domain::HlcTimestamp::now(owner_node),
+            entity_type: entity_type.into(),
+            entity_id: entity_id.into(),
+            payload_json: payload,
+            extra: Default::default(),
+        };
+        engine
+            .apply_causal_batch(&[
+                mk_ev(
+                    1,
+                    "workspace",
+                    "ws-bmg",
+                    serde_json::to_string(&ws).unwrap(),
+                ),
+                mk_ev(
+                    2,
+                    "pane",
+                    "pane-node",
+                    serde_json::to_string(&mk_pane("pane-node", owner_node)).unwrap(),
+                ),
+                mk_ev(
+                    3,
+                    "pane",
+                    "pane-local",
+                    serde_json::to_string(&mk_pane("pane-local", "local")).unwrap(),
+                ),
+                mk_ev(
+                    4,
+                    "pane",
+                    "pane-other",
+                    serde_json::to_string(&mk_pane("pane-other", "node-other")).unwrap(),
+                ),
+            ])
+            .unwrap();
+
+        assert_eq!(
+            store
+                .get_workspace("ws-bmg")
+                .unwrap()
+                .unwrap()
+                .primary_server_id,
+            "bmg-dev"
+        );
+        assert_eq!(
+            store.get_pane("pane-node").unwrap().unwrap().server_id,
+            "bmg-dev"
+        );
+        assert_eq!(
+            store.get_pane("pane-local").unwrap().unwrap().server_id,
+            "bmg-dev"
+        );
+        // A record owned by a different node is never re-attributed to the event origin.
+        assert_eq!(
+            store.get_pane("pane-other").unwrap().unwrap().server_id,
+            "node-other"
+        );
     }
 
     #[test]
@@ -6566,6 +7235,238 @@ mod tests {
             .expect("old node record must be preserved and marked superseded");
         assert!(superseded.superseded);
         assert_eq!(superseded.status, ServerStatus::Offline);
+    }
+
+    #[test]
+    fn stale_liveness_update_never_writes_over_a_rebound_slug() {
+        let store = Store::open_in_memory().unwrap();
+        let id_local = NodeIdentity::generate_ephemeral().unwrap();
+        let id_old = NodeIdentity::generate_ephemeral().unwrap();
+        let id_new = NodeIdentity::generate_ephemeral().unwrap();
+        let engine =
+            MeshSyncEngine::new(id_local, "local".into(), "0.4.0".into(), store.clone()).unwrap();
+        let peer = |nid: &str, addr: &str| ServerRecord {
+            id: "devbox".into(),
+            node_id: Some(nid.into()),
+            server_slug: Some("devbox".into()),
+            server_slug_claimed: true,
+            display_name: "devbox".into(),
+            source: ServerSource::MeshPeer,
+            status: ServerStatus::Online,
+            mesh_addr: Some(addr.into()),
+            ..Default::default()
+        };
+        let old_peer = peer(&id_old.node_id, "10.0.0.10:9876");
+        engine.upsert_remote_peer(old_peer.clone(), true).unwrap();
+        engine
+            .upsert_remote_peer(peer(&id_new.node_id, "10.0.0.11:9876"), true)
+            .unwrap();
+
+        // A probe of the old node that was prepared before the rebind finishes afterwards.
+        assert!(
+            engine
+                .update_peer_liveness(&old_peer, ServerStatus::Offline, true)
+                .is_none()
+        );
+        let active = store.get_server("devbox").unwrap().unwrap();
+        assert_eq!(active.node_id.as_deref(), Some(id_new.node_id.as_str()));
+        assert_eq!(active.status, ServerStatus::Online);
+        assert_eq!(active.mesh_addr.as_deref(), Some("10.0.0.11:9876"));
+    }
+
+    #[test]
+    fn slug_rebind_preserves_old_node_without_overwriting_a_colliding_key() {
+        let store = Store::open_in_memory().unwrap();
+        let id_local = NodeIdentity::generate_ephemeral().unwrap();
+        let id_old = NodeIdentity::generate_ephemeral().unwrap();
+        let id_new = NodeIdentity::generate_ephemeral().unwrap();
+        let engine =
+            MeshSyncEngine::new(id_local, "local".into(), "0.4.0".into(), store.clone()).unwrap();
+        let peer = |nid: &str| ServerRecord {
+            id: "devbox".into(),
+            node_id: Some(nid.into()),
+            server_slug: Some("devbox".into()),
+            server_slug_claimed: true,
+            display_name: "devbox".into(),
+            source: ServerSource::MeshPeer,
+            status: ServerStatus::Online,
+            ..Default::default()
+        };
+        engine
+            .upsert_remote_peer(peer(&id_old.node_id), true)
+            .unwrap();
+        store
+            .upsert_workspace(&tmate_domain::WorkspaceRecord {
+                id: "ws-old".into(),
+                primary_server_id: "devbox".into(),
+                ..Default::default()
+            })
+            .unwrap();
+
+        // A third node already owns the first preferred key `devbox-<6 chars of old NodeId>`.
+        let part: String = id_old
+            .node_id
+            .trim_start_matches("node-")
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .collect();
+        let taken = format!("devbox-{}", &part[..6]);
+        let third = ServerRecord {
+            id: taken.clone(),
+            node_id: Some("node-third".into()),
+            display_name: "third".into(),
+            source: ServerSource::MeshPeer,
+            status: ServerStatus::Online,
+            ..Default::default()
+        };
+        store.upsert_server(&third).unwrap();
+        store
+            .upsert_workspace(&tmate_domain::WorkspaceRecord {
+                id: "ws-third".into(),
+                primary_server_id: taken.clone(),
+                ..Default::default()
+            })
+            .unwrap();
+
+        engine
+            .upsert_remote_peer(peer(&id_new.node_id), true)
+            .unwrap();
+
+        let third_after = store.get_server(&taken).unwrap().unwrap();
+        assert_eq!(third_after.node_id.as_deref(), Some("node-third"));
+        assert!(!third_after.superseded);
+        assert_eq!(third_after.status, ServerStatus::Online);
+        let old = store
+            .list_servers()
+            .unwrap()
+            .into_iter()
+            .find(|s| s.node_id.as_deref() == Some(id_old.node_id.as_str()))
+            .expect("old node preserved");
+        assert!(old.superseded);
+        assert_ne!(old.id, taken);
+        assert_ne!(old.id, "devbox");
+        assert_eq!(
+            store
+                .get_workspace("ws-old")
+                .unwrap()
+                .unwrap()
+                .primary_server_id,
+            old.id
+        );
+        assert_eq!(
+            store
+                .get_workspace("ws-third")
+                .unwrap()
+                .unwrap()
+                .primary_server_id,
+            taken
+        );
+        assert_eq!(
+            store
+                .get_server("devbox")
+                .unwrap()
+                .unwrap()
+                .node_id
+                .as_deref(),
+            Some(id_new.node_id.as_str())
+        );
+    }
+
+    #[test]
+    fn custom_alias_rebind_moves_old_node_mirrors_and_keeps_alias_on_active_binding() {
+        let store = Store::open_in_memory().unwrap();
+        let id_local = NodeIdentity::generate_ephemeral().unwrap();
+        let id_old = NodeIdentity::generate_ephemeral().unwrap();
+        let id_new = NodeIdentity::generate_ephemeral().unwrap();
+        let engine =
+            MeshSyncEngine::new(id_local, "local".into(), "0.4.0".into(), store.clone()).unwrap();
+        let ssh = tmate_domain::SshEndpoint {
+            host_alias: "lab".into(),
+            hostname: "10.0.0.20".into(),
+            port: Some(22),
+            user: Some("u".into()),
+            identity_file: None,
+            proxy_jump: None,
+            extra: Default::default(),
+        };
+        store
+            .upsert_server(&ServerRecord {
+                id: "lab".into(),
+                node_id: Some(id_old.node_id.clone()),
+                display_name: "lab".into(),
+                source: ServerSource::Custom,
+                status: ServerStatus::Online,
+                ssh: Some(ssh.clone()),
+                ..Default::default()
+            })
+            .unwrap();
+        store
+            .upsert_workspace(&tmate_domain::WorkspaceRecord {
+                id: "ws-old".into(),
+                primary_server_id: "lab".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        store
+            .upsert_pane(&tmate_domain::PaneRecord {
+                id: "pane-old".into(),
+                server_id: "lab".into(),
+                workspace_id: "ws-old".into(),
+                ..Default::default()
+            })
+            .unwrap();
+
+        // Verified token-bound reinstall of the Custom alias with a fresh NodeId.
+        engine
+            .upsert_remote_peer_with_reclaim(
+                ServerRecord {
+                    id: "lab".into(),
+                    node_id: Some(id_new.node_id.clone()),
+                    server_slug: Some("lab".into()),
+                    server_slug_claimed: true,
+                    display_name: "lab".into(),
+                    source: ServerSource::MeshPeer,
+                    status: ServerStatus::Online,
+                    ..Default::default()
+                },
+                true,
+                true,
+                false,
+            )
+            .unwrap();
+
+        let active = store.get_server("lab").unwrap().unwrap();
+        assert_eq!(active.node_id.as_deref(), Some(id_new.node_id.as_str()));
+        assert_eq!(active.source, ServerSource::Custom);
+        assert_eq!(
+            active.ssh.as_ref().map(|e| e.host_alias.as_str()),
+            Some("lab")
+        );
+        assert!(!active.superseded);
+
+        let old = store
+            .list_servers()
+            .unwrap()
+            .into_iter()
+            .find(|s| s.node_id.as_deref() == Some(id_old.node_id.as_str()))
+            .expect("old Custom-bound node preserved");
+        assert_ne!(old.id, "lab");
+        assert!(old.superseded);
+        assert_eq!(old.status, ServerStatus::Offline);
+        assert_eq!(old.source, ServerSource::MeshPeer);
+        assert!(old.ssh.is_none());
+        assert_eq!(
+            store
+                .get_workspace("ws-old")
+                .unwrap()
+                .unwrap()
+                .primary_server_id,
+            old.id
+        );
+        assert_eq!(
+            store.get_pane("pane-old").unwrap().unwrap().server_id,
+            old.id
+        );
     }
 
     #[test]

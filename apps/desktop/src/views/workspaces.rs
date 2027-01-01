@@ -306,14 +306,14 @@ impl TmateApp {
                 })
                 .map(|s| s.id.clone())
                 .collect();
-            for &(_, sess) in &active_panes {
-                let bucket_id = if self.is_local_server_id(&sess.server_id) {
-                    "local".to_string()
-                } else {
-                    sess.server_id.clone()
-                };
-                if !server_ids.iter().any(|id| id == &bucket_id) {
-                    server_ids.push(bucket_id);
+            let pane_buckets = super::pane_server_buckets(
+                active_panes.iter().map(|&(_, s)| s),
+                &self.snapshot.servers,
+                |id| self.is_local_server_id(id),
+            );
+            for bucket_id in &pane_buckets {
+                if !server_ids.contains(bucket_id) {
+                    server_ids.push(bucket_id.clone());
                 }
             }
             server_ids.sort_by(|a, b| {
@@ -325,11 +325,7 @@ impl TmateApp {
             let active_group_id = self.active_pane_group_id();
 
             for (srv_idx, server_id) in server_ids.into_iter().enumerate() {
-                let srv_rec = self.snapshot.servers.iter().find(|s| {
-                    s.id == server_id
-                        || s.server_slug.as_deref() == Some(server_id.as_str())
-                        || s.node_id.as_deref() == Some(server_id.as_str())
-                });
+                let srv_rec = super::bucket_server_record(&server_id, &self.snapshot.servers);
                 let is_local = self.is_local_server_id(&server_id)
                     || srv_rec.map(|s| s.is_local_alias).unwrap_or(false);
                 let srv_foreign = srv_rec
@@ -518,13 +514,18 @@ impl TmateApp {
                 // Layer 2: Workspaces under this Server (grouped by `workspace_id`).
                 // Every workspace always stays visible under its Server even when linked across servers.
                 let grouped = group_sidebar_workspaces(
-                    active_panes.iter().copied().filter(|&(_, sess)| {
-                        if is_local {
-                            self.is_local_server_id(&sess.server_id)
-                        } else {
-                            sess.server_id == server_id
-                        }
-                    }),
+                    active_panes
+                        .iter()
+                        .copied()
+                        .zip(&pane_buckets)
+                        .filter(|(_, bucket)| {
+                            if is_local {
+                                *bucket == "local"
+                            } else {
+                                **bucket == server_id
+                            }
+                        })
+                        .map(|(item, _)| item),
                     |gid| self.workspace_owner_num(gid),
                 );
 

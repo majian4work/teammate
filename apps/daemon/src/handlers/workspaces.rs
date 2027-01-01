@@ -18,11 +18,15 @@ impl TmatedEngine {
     }
 
     /// Persist a mirrored workspace belonging to a remote peer without emitting a causal event.
+    /// Call with [`tmate_storage::Store::lock_server_bindings`] held (Team rebind reads bindings).
     pub(crate) fn persist_remote_workspace_mirror(
         &self,
         ws: &tmate_domain::WorkspaceRecord,
     ) -> Result<(), tmate_storage::StorageError> {
-        self.store.upsert_workspace(ws)
+        self.store.upsert_workspace(ws)?;
+        // A Team that arrived before this mirror still names the peer's key; move it here.
+        self.mesh.rebind_teams_referencing_mirror(None, &ws.id);
+        Ok(())
     }
 
     /// Delete an owner-local workspace and its panes and emit a `"workspace_deleted"` tombstone.
@@ -410,10 +414,10 @@ impl TmatedEngine {
                 message: format!("workspace {workspace_id} not found"),
             };
         };
-        if !is_forwarded && let Some(peer_addr) = self.peer_mesh_addr(&ws.primary_server_id) {
+        if !is_forwarded && let Some(pin) = self.forward_target(&ws.primary_server_id) {
             let remote_resp = self
-                .forward_request_to_peer(
-                    &peer_addr,
+                .forward_request_pinned(
+                    &pin,
                     ClientRequest::SetWorkspaceAutoCheckpoint {
                         workspace_id: workspace_id.clone(),
                         enabled,
@@ -422,7 +426,7 @@ impl TmatedEngine {
                 .await;
             if let ClientResponse::Workspace(mut updated) = remote_resp {
                 updated.primary_server_id = ws.primary_server_id;
-                let _ = self.persist_remote_workspace_mirror(&updated);
+                self.persist_forwarded_workspace_mirror(&pin, &mut updated);
                 return ClientResponse::Workspace(updated);
             }
             return remote_resp;
@@ -967,7 +971,7 @@ impl TmatedEngine {
             };
         };
 
-        if !is_forwarded && let Some(peer_addr) = self.peer_mesh_addr(&ws.primary_server_id) {
+        if !is_forwarded && let Some(pin) = self.forward_target(&ws.primary_server_id) {
             let peer_supports_rename =
                 self.resolve_server(&ws.primary_server_id).is_some_and(|s| {
                     s.capabilities
@@ -984,8 +988,8 @@ impl TmatedEngine {
                 };
             }
             let remote_resp = self
-                .forward_request_to_peer(
-                    &peer_addr,
+                .forward_request_pinned(
+                    &pin,
                     ClientRequest::RenameWorkspace {
                         workspace_id: workspace_id.clone(),
                         name,
@@ -994,7 +998,7 @@ impl TmatedEngine {
                 .await;
             if let ClientResponse::Workspace(mut updated) = remote_resp {
                 updated.primary_server_id = ws.primary_server_id;
-                let _ = self.persist_remote_workspace_mirror(&updated);
+                self.persist_forwarded_workspace_mirror(&pin, &mut updated);
                 return ClientResponse::Workspace(updated);
             }
             return remote_resp;
