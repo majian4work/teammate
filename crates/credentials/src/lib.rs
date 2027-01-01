@@ -876,30 +876,49 @@ mod tests {
         }
     }
 
-    /// Run the rendered PowerShell script and print `SSH_AUTH_SOCK` (or `<unset>`).
+    /// Run the rendered PowerShell script and return `SSH_AUTH_SOCK` (or `<unset>`).
+    ///
+    /// Returns `None` only when PowerShell is not installed. Once it started, any failure
+    /// (wait error, non-zero exit, no result file) panics so assertions are never skipped.
+    /// The result goes through a file, not stdout: `pwsh` on CI runners may emit terminal
+    /// escape sequences (e.g. DECCKM `ESC[?1h`) on stdout.
     fn eval_in_pwsh(script: &str, env: &[(&str, &str)]) -> Option<String> {
         let shell = if cfg!(windows) { "powershell" } else { "pwsh" };
+        let dir = tempfile::tempdir().expect("tempdir");
+        let out_path = dir.path().join("ssh_auth_sock.txt");
         let mut cmd = std::process::Command::new(shell);
         cmd.args(["-NoProfile", "-NonInteractive", "-Command", "-"])
             .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .env("TERM", "dumb")
+            .env("TMATE_TEST_PWSH_OUT", &out_path)
             .env_remove("SSH_AUTH_SOCK")
             .env_remove("TMATE_ORIG_SSH_AUTH_SOCK");
         for (k, v) in env {
             cmd.env(k, v);
         }
-        let mut child = cmd.spawn().ok()?;
+        let mut child = match cmd.spawn() {
+            Ok(child) => child,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+            Err(e) => panic!("failed to start {shell}: {e}"),
+        };
         {
             use std::io::Write;
-            let mut stdin = child.stdin.take()?;
+            let mut stdin = child.stdin.take().expect("piped stdin");
             writeln!(
                 stdin,
-                "{script}\nif ($null -eq $env:SSH_AUTH_SOCK) {{ '<unset>' }} else {{ $env:SSH_AUTH_SOCK }}"
+                "{script}\n$r = if ($null -eq $env:SSH_AUTH_SOCK) {{ '<unset>' }} else {{ $env:SSH_AUTH_SOCK }}\n[System.IO.File]::WriteAllText($env:TMATE_TEST_PWSH_OUT, $r)"
             )
-            .ok()?;
+            .unwrap_or_else(|e| panic!("write script to {shell}: {e}"));
         }
-        let out = child.wait_with_output().ok()?;
-        Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
+        let status = child
+            .wait()
+            .unwrap_or_else(|e| panic!("wait for {shell}: {e}"));
+        assert!(status.success(), "{shell} exited with {status}");
+        let out = std::fs::read_to_string(&out_path)
+            .unwrap_or_else(|e| panic!("{shell} wrote no result file: {e}"));
+        Some(out.trim().to_string())
     }
 
     #[test]

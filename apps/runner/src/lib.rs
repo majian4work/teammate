@@ -1203,7 +1203,9 @@ pub enum AgentScan {
     Incomplete,
 }
 
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
 const AGENT_SCAN_MAX_PROCS: usize = 64;
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
 const AGENT_SCAN_MAX_DEPTH: u8 = 5;
 
 pub fn scan_live_agent(root_pid: u32) -> AgentScan {
