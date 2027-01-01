@@ -18,8 +18,58 @@ pub use tmate_domain::MAX_TEAM_HOP_DEPTH;
 
 const MAX_EXCERPT_LINES: usize = 40;
 const MAX_EXCERPT_BYTES: usize = 64 * 1024;
+/// Team Chat history retention runs at startup and then at this low frequency.
+pub(crate) const TEAM_MESSAGE_PRUNE_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
+
+/// Runs [`tmate_storage::Store::prune_team_messages`] once now and then every
+/// [`TEAM_MESSAGE_PRUNE_INTERVAL`], off the async workers, until shutdown.
+pub(crate) fn spawn_team_message_pruner(engine: std::sync::Arc<TmatedEngine>) {
+    let mut shutdown = engine.subscribe_shutdown();
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(TEAM_MESSAGE_PRUNE_INTERVAL);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                _ = ticker.tick() => {
+                    let eng = std::sync::Arc::clone(&engine);
+                    let _ = tokio::task::spawn_blocking(move || eng.prune_team_messages_now()).await;
+                }
+                _ = shutdown.changed() => {
+                    if *shutdown.borrow() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+}
 
 impl TmatedEngine {
+    /// One Team Chat retention pass (orphans, 30 active days, per-Team cap).
+    pub(crate) fn prune_team_messages_now(&self) -> tmate_storage::TeamMessagePrune {
+        match self.store.prune_team_messages(
+            Utc::now().timestamp_millis(),
+            tmate_storage::TEAM_MESSAGE_RETENTION_ACTIVE_DAYS,
+            tmate_storage::TEAM_MESSAGE_MAX_PER_TEAM,
+        ) {
+            Ok(pruned) => {
+                if pruned.total() > 0 {
+                    tracing::info!(
+                        orphaned = pruned.orphaned,
+                        expired = pruned.expired,
+                        over_cap = pruned.over_cap,
+                        "pruned team chat history"
+                    );
+                }
+                pruned
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "prune team chat history");
+                tmate_storage::TeamMessagePrune::default()
+            }
+        }
+    }
+
     /// Resolve any server reference (`"local"`, canonical `server_slug`, local SSH alias,
     /// or `node_id`), validate uniqueness and `[a-z0-9._-]` rules, update its single
     /// canonical `server_slug`, and replicate across the entire Mesh.
@@ -2006,6 +2056,22 @@ mod tests {
             "数一下有几个文件数一下有几个文件\r\ncommand not found\r\nPS C:\\Users\\majian>\r\n";
         let clean_doubled = clean_output_excerpt(doubled.as_bytes(), "数一下有几个文件");
         assert_eq!(clean_doubled, "command not found");
+    }
+
+    #[test]
+    fn daemon_startup_arms_team_chat_history_pruner() {
+        let lib: String = include_str!("lib.rs")
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        assert!(lib.contains("team::spawn_team_message_pruner(Arc::clone(&engine));"));
+        let team: String = include_str!("team.rs")
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        let team = &team[..team.find("#[cfg(test)]").unwrap_or(team.len())];
+        // The store call runs off the async workers; the interval's first tick is the startup pass.
+        assert!(team.contains("spawn_blocking(move||eng.prune_team_messages_now())"));
     }
 
     #[test]

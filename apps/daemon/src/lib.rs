@@ -4280,6 +4280,8 @@ pub async fn run_daemon(engine: Arc<TmatedEngine>) -> Result<(), ServerError> {
     engine.init_team_reports();
     // Nudge idle agents with pending Team reports once nobody is typing (event driven).
     engine.spawn_idle_wakeup();
+    // Bound Team Chat history now and every few hours (see `team::spawn_team_message_pruner`).
+    team::spawn_team_message_pruner(Arc::clone(&engine));
 
     // 2. Start background Mesh anti-entropy & heartbeat liveness loop (every 15s, reusing
     //    pooled persistent mTLS keep-alive streams with offline backoff & bounded gossip fan-out).

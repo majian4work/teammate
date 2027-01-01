@@ -28,6 +28,323 @@ use tmate_i18n::{TextKey, t};
 const CHAT_BUBBLE_MAX_WIDTH: f32 = 0.8;
 /// Number of categorical avatar colors (`chart_1..=chart_5` theme tokens).
 const CHAT_AVATAR_PALETTE_LEN: usize = 5;
+/// Messages fetched per Team Chat page (latest page on entry, then each older page).
+pub(crate) const TEAM_CHAT_PAGE_SIZE: usize = 100;
+/// Prefetch the next older page once the reader is within this distance of the top.
+const TEAM_CHAT_PREFETCH_TOP_PX: f32 = 600.0;
+/// New messages keep the stream pinned to the bottom only when the reader is this close to it.
+const TEAM_CHAT_STICK_BOTTOM_PX: f32 = 80.0;
+
+/// Largest page the daemon returns (`Store::list_team_messages` clamps `limit` to 500).
+const TEAM_CHAT_MAX_PAGE: usize = 500;
+/// First retry delay after an older-page request fails; doubles per failure up to the cap.
+const TEAM_CHAT_OLDER_RETRY_BASE: std::time::Duration = std::time::Duration::from_secs(2);
+const TEAM_CHAT_OLDER_RETRY_MAX: std::time::Duration = std::time::Duration::from_secs(60);
+/// Frames to wait for the prepended layout before giving up on the sub-item anchor offset.
+const TEAM_CHAT_ANCHOR_MAX_FRAMES: u8 = 4;
+
+/// Paging state for the active Team Chat stream. `generation` changes whenever the
+/// viewed Team changes, so in-flight responses for the previous Team are dropped.
+/// `older_epoch` additionally changes when the latest page replaces the stream, so
+/// older pages requested against the discarded stream are dropped too.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct TeamChatHistory {
+    pub(crate) team_id: Option<String>,
+    pub(crate) generation: u64,
+    pub(crate) older_epoch: u64,
+    pub(crate) initial_loaded: bool,
+    pub(crate) has_more: bool,
+    pub(crate) loading_older: bool,
+    pub(crate) older_failures: u32,
+    pub(crate) older_retry_at: Option<std::time::Instant>,
+}
+
+impl TeamChatHistory {
+    /// Points the history at `team_id`; returns `true` when the Team changed and the
+    /// caller must discard the messages loaded for the previous Team.
+    pub(crate) fn switch_to(&mut self, team_id: Option<&str>) -> bool {
+        if self.team_id.as_deref() == team_id {
+            return false;
+        }
+        self.team_id = team_id.map(str::to_owned);
+        self.generation = self.generation.wrapping_add(1);
+        self.initial_loaded = false;
+        self.has_more = false;
+        self.reset_older_paging();
+        true
+    }
+
+    fn reset_older_paging(&mut self) {
+        self.older_epoch = self.older_epoch.wrapping_add(1);
+        self.loading_older = false;
+        self.older_failures = 0;
+        self.older_retry_at = None;
+    }
+
+    pub(crate) fn accepts(&self, team_id: &str, generation: u64) -> bool {
+        self.generation == generation && self.team_id.as_deref() == Some(team_id)
+    }
+
+    pub(crate) fn accepts_older(&self, team_id: &str, generation: u64, epoch: u64) -> bool {
+        self.accepts(team_id, generation) && self.older_epoch == epoch
+    }
+
+    /// Records a merged latest page. When it replaced the stream (gap), older pages
+    /// still in flight were requested against the discarded stream and must be dropped.
+    pub(crate) fn latest_page_applied(
+        &mut self,
+        first_page: bool,
+        replaced: bool,
+        page_len: usize,
+    ) {
+        if replaced {
+            self.reset_older_paging();
+        }
+        if first_page || replaced {
+            self.initial_loaded = true;
+            self.has_more = page_len >= TEAM_CHAT_PAGE_SIZE;
+        }
+    }
+
+    /// An older page that arrives while Team Chat is hidden is dropped instead of
+    /// prepended (prepending would shift the stream under the reader's scroll offset with
+    /// no frame to re-pin it). Only the in-flight flag settles; `has_more`, the stream and
+    /// any backoff stay untouched, so paging resumes by itself once Team Chat is shown.
+    pub(crate) fn older_page_discarded(&mut self) {
+        self.loading_older = false;
+    }
+
+    pub(crate) fn older_page_loaded(&mut self, has_more: bool) {
+        self.loading_older = false;
+        self.older_failures = 0;
+        self.older_retry_at = None;
+        self.has_more = has_more;
+    }
+
+    /// Backs off after a failed older-page request so the next frames do not re-send it.
+    /// Returns the delay after which the caller wakes the view to retry.
+    pub(crate) fn older_page_failed(&mut self, now: std::time::Instant) -> std::time::Duration {
+        self.loading_older = false;
+        self.older_failures = self.older_failures.saturating_add(1);
+        let factor = 1u32 << (self.older_failures - 1).min(5);
+        let delay = (TEAM_CHAT_OLDER_RETRY_BASE * factor).min(TEAM_CHAT_OLDER_RETRY_MAX);
+        self.older_retry_at = Some(now + delay);
+        delay
+    }
+
+    /// Whether a backoff wake-up armed for `(team_id, generation, epoch)` should retry
+    /// now: Team Chat is the visible view, same Team and stream, still near the top,
+    /// nothing in flight, delay elapsed. While another view is shown nothing is sent;
+    /// returning to Team Chat re-renders the stream, which resumes paging by itself.
+    pub(crate) fn older_retry_due(
+        &self,
+        teams_visible: bool,
+        team_id: &str,
+        generation: u64,
+        epoch: u64,
+        scroll_top_px: f32,
+        now: std::time::Instant,
+    ) -> bool {
+        teams_visible
+            && self.accepts_older(team_id, generation, epoch)
+            && self.should_prefetch_older(scroll_top_px, now)
+    }
+
+    /// `scroll_top_px` is how far the stream is scrolled down from its top edge.
+    pub(crate) fn should_prefetch_older(
+        &self,
+        scroll_top_px: f32,
+        now: std::time::Instant,
+    ) -> bool {
+        self.initial_loaded
+            && self.has_more
+            && !self.loading_older
+            && self.older_retry_at.is_none_or(|at| now >= at)
+            && scroll_top_px <= TEAM_CHAT_PREFETCH_TOP_PX
+    }
+}
+
+fn team_message_order(a: &TeamMessage, b: &TeamMessage) -> std::cmp::Ordering {
+    a.created_at_ms
+        .cmp(&b.created_at_ms)
+        .then_with(|| a.id.cmp(&b.id))
+}
+
+/// Merges the latest page into the loaded stream, keeping older pages. Returns
+/// `(new_tail, replaced)`: whether a newer message now ends the stream, and whether
+/// the stream was reset because the page could not be stitched to it (gap).
+pub(crate) fn merge_latest_team_messages(
+    loaded: &mut Vec<TeamMessage>,
+    page: Vec<TeamMessage>,
+    page_size: usize,
+) -> (bool, bool) {
+    let old_tail = loaded.last().map(|m| (m.created_at_ms, m.id.clone()));
+    let gap = match (loaded.last(), page.first()) {
+        (Some(last), Some(first)) => {
+            page.len() >= page_size && team_message_order(first, last).is_gt()
+        }
+        _ => false,
+    };
+    if gap || loaded.is_empty() {
+        *loaded = page;
+        loaded.sort_by(team_message_order);
+        loaded.dedup_by(|a, b| a.id == b.id);
+        return (!loaded.is_empty(), gap);
+    }
+    for msg in page {
+        if let Some(slot) = loaded.iter_mut().rev().find(|m| m.id == msg.id) {
+            *slot = msg;
+        } else {
+            loaded.push(msg);
+        }
+    }
+    loaded.sort_by(team_message_order);
+    let new_tail = loaded.last().map(|m| (m.created_at_ms, m.id.clone()));
+    (new_tail != old_tail, false)
+}
+
+/// Prepends an older page requested with `limit`, dropping messages already loaded.
+/// Returns `(added, has_more)`; paging stops once a short or fully duplicated page arrives.
+pub(crate) fn prepend_older_team_messages(
+    loaded: &mut Vec<TeamMessage>,
+    older: Vec<TeamMessage>,
+    limit: usize,
+) -> (usize, bool) {
+    let full_page = older.len() >= limit;
+    let known: std::collections::HashSet<&str> = loaded.iter().map(|m| m.id.as_str()).collect();
+    let mut fresh: Vec<TeamMessage> = older
+        .into_iter()
+        .filter(|m| !known.contains(m.id.as_str()))
+        .collect();
+    fresh.sort_by(team_message_order);
+    fresh.dedup_by(|a, b| a.id == b.id);
+    let added = fresh.len();
+    if added > 0 {
+        fresh.append(loaded);
+        fresh.sort_by(team_message_order);
+        *loaded = fresh;
+    }
+    (added, full_page && added > 0)
+}
+
+/// Index of the message with id `anchor_id`. The reader's anchor is tracked by stable
+/// message id: a prepended older page (or a late message in the same millisecond) may
+/// sort on either side of it, so `old index + added` can point at a different message.
+pub(crate) fn team_chat_anchor_index(loaded: &[TeamMessage], anchor_id: &str) -> Option<usize> {
+    loaded.iter().position(|m| m.id == anchor_id)
+}
+
+/// Id of the message at layout index `top_ix` of the last rendered frame. The scroll
+/// handle's indices refer to that frame's children, so they must never be looked up in
+/// `team_messages`, which a newer page may already have changed before the next paint.
+pub(crate) fn team_chat_rendered_anchor(rendered: &[String], top_ix: usize) -> Option<String> {
+    rendered.get(top_ix).cloned()
+}
+
+/// `(before_ms, limit)` for the next older page. The daemon filters `created_at < before`
+/// and orders by `(created_at, id)` descending, so `oldest + 1` re-includes the loaded
+/// messages of the oldest millisecond; the limit is widened by their count so a full page
+/// always carries new messages, even when one millisecond holds more than a page.
+/// Known limit (no protocol/schema change in Epoch 1): `ListTeamMessages` caps a page at
+/// 500 and only filters by `created_at < before`, so at most 500 messages of a single
+/// millisecond can be loaded. Once that millisecond alone reaches the cap, paging steps
+/// past it (`before = oldest`) to keep loading earlier history instead of re-requesting
+/// the same page forever; any further messages of that millisecond are not shown. An
+/// exact `(created_at, id)` cursor (`before_id`) is left to an Epoch 2 protocol change.
+pub(crate) fn team_chat_older_request(loaded: &[TeamMessage]) -> Option<(i64, usize)> {
+    let oldest = loaded.first()?.created_at_ms;
+    let same_ms = loaded
+        .iter()
+        .take_while(|m| m.created_at_ms == oldest)
+        .count();
+    if same_ms < TEAM_CHAT_MAX_PAGE {
+        let limit = (same_ms + TEAM_CHAT_PAGE_SIZE).min(TEAM_CHAT_MAX_PAGE);
+        Some((oldest.saturating_add(1), limit))
+    } else {
+        Some((oldest, TEAM_CHAT_PAGE_SIZE))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AnchorStep {
+    Wait,
+    Apply,
+    GiveUp,
+}
+
+/// Decides when the sub-item anchor offset may be applied after older messages were
+/// prepended. GPUI runs `on_next_frame` callbacks before the frame's prepaint, where
+/// `scroll_to_top_of_item` overwrites the y offset; the offset is only applied once the
+/// handle reports the anchor item pinned to the top with the new layout. When the anchor
+/// moved (`target_ix != pinned_ix`) the pin is re-sent this frame, and the current top
+/// still reflects the old layout, so it waits at least one more frame.
+pub(crate) fn team_chat_anchor_step(
+    target_ix: usize,
+    pinned_ix: usize,
+    top: (usize, f32),
+    frames_waited: u8,
+) -> AnchorStep {
+    let repinned = target_ix != pinned_ix;
+    if !repinned && top.0 == target_ix && top.1.abs() < 1.0 {
+        AnchorStep::Apply
+    } else if frames_waited >= TEAM_CHAT_ANCHOR_MAX_FRAMES {
+        AnchorStep::GiveUp
+    } else {
+        AnchorStep::Wait
+    }
+}
+
+/// Each frame re-resolves the anchor by its stable id, so a message merged in while the
+/// layout settles (e.g. a late message of the same millisecond) cannot shift the pin.
+fn restore_team_chat_anchor_delta(
+    this: WeakEntity<TmateApp>,
+    handle: ScrollHandle,
+    anchor_id: String,
+    pinned_ix: usize,
+    delta: Pixels,
+    frames_waited: u8,
+    window: &mut Window,
+) {
+    window.on_next_frame(move |window, cx| {
+        // Leaving Team Chat abandons the pin: no scroll writes or redraws while hidden.
+        let Some(ix) = this.upgrade().and_then(|app| {
+            let app = app.read(cx);
+            (app.active_view == ActiveView::TeamChat)
+                .then(|| team_chat_anchor_index(&app.team_messages, &anchor_id))
+                .flatten()
+        }) else {
+            return;
+        };
+        if ix != pinned_ix {
+            handle.scroll_to_top_of_item(ix);
+        }
+        let (top_ix, top_delta) = handle.logical_scroll_top();
+        match team_chat_anchor_step(ix, pinned_ix, (top_ix, f32::from(top_delta)), frames_waited) {
+            AnchorStep::Apply => {
+                let offset = handle.offset();
+                handle.set_offset(point(offset.x, offset.y + delta));
+            }
+            AnchorStep::Wait => {
+                restore_team_chat_anchor_delta(
+                    this,
+                    handle,
+                    anchor_id,
+                    ix,
+                    delta,
+                    frames_waited + 1,
+                    window,
+                );
+            }
+            AnchorStep::GiveUp => return,
+        }
+        window.refresh();
+    });
+}
+
+/// `offset_y` is the (non-positive) scroll offset and `max_y` the maximum scroll distance.
+pub(crate) fn team_chat_near_bottom(offset_y: f32, max_y: f32) -> bool {
+    max_y + offset_y <= TEAM_CHAT_STICK_BOTTOM_PX
+}
 
 /// Which edge of the Team Chat stream a message is anchored to: the local user's own
 /// messages on the right, every other author (Members, System) on the left.
@@ -338,6 +655,7 @@ impl TmateApp {
         if self.active_team_id.is_some() {
             self.refresh_active_team_messages(cx);
         } else {
+            self.team_chat_history.switch_to(None);
             self.team_messages.clear();
         }
     }
@@ -504,56 +822,214 @@ impl TmateApp {
 
     pub(crate) fn refresh_active_team_messages(&mut self, cx: &mut Context<Self>) {
         let Some(team_id) = self.effective_team_id() else {
+            self.team_chat_history.switch_to(None);
             self.team_messages.clear();
             return;
         };
         if self.active_team_id.as_deref() != Some(team_id.as_str()) {
             self.active_team_id = Some(team_id.clone());
         }
+        if self.team_chat_history.switch_to(Some(&team_id)) {
+            self.team_messages.clear();
+        }
+        let generation = self.team_chat_history.generation;
         let client = self.client.clone();
         let runtime = self.runtime.clone();
         cx.spawn(async move |this, cx| {
+            let req_team = team_id.clone();
             let res = runtime
-                .spawn(async move { client.list_team_messages(team_id, Some(100), None).await })
+                .spawn(async move {
+                    client
+                        .list_team_messages(req_team, Some(TEAM_CHAT_PAGE_SIZE), None)
+                        .await
+                })
                 .await;
-            match res {
-                Ok(Ok(msgs)) => {
-                    let _ = this.update(cx, |this, cx| {
-                        let grew = msgs.len() > this.team_messages.len();
-                        for m in &msgs {
-                            for d in &m.dispatches {
-                                if let Some(slot) =
-                                    this.dispatches.iter_mut().find(|x| x.id == d.id)
-                                {
-                                    *slot = d.clone();
-                                } else {
-                                    this.dispatches.push(d.clone());
-                                }
-                            }
-                        }
-                        this.team_messages = msgs;
+            let _ = this.update(cx, |this, cx| {
+                if !this.team_chat_history.accepts(&team_id, generation) {
+                    return;
+                }
+                match res {
+                    Ok(Ok(msgs)) => {
+                        this.upsert_dispatches_from(&msgs);
+                        let handle = &this.team_chat_scroll_handle;
+                        let was_near_bottom = team_chat_near_bottom(
+                            handle.offset().y.into(),
+                            handle.max_offset().y.into(),
+                        );
+                        let first_page = !this.team_chat_history.initial_loaded;
+                        let page_len = msgs.len();
+                        let (new_tail, replaced) = merge_latest_team_messages(
+                            &mut this.team_messages,
+                            msgs,
+                            TEAM_CHAT_PAGE_SIZE,
+                        );
+                        this.team_chat_history
+                            .latest_page_applied(first_page, replaced, page_len);
                         this.ensure_dispatch_anim_loop(cx);
-                        if grew {
+                        if first_page || replaced || (new_tail && was_near_bottom) {
                             this.scroll_team_chat_to_bottom();
                         }
-                        cx.notify();
-                    });
-                }
-                Ok(Err(err)) => {
-                    let _ = this.update(cx, |this, cx| {
+                    }
+                    // A hidden Team Chat stays silent; the next refresh retries.
+                    Ok(Err(_)) | Err(_) if this.active_view != ActiveView::TeamChat => {
+                        return;
+                    }
+                    Ok(Err(err)) => {
                         this.banner_message = Some(format!("Team messages error: {err}"));
-                        cx.notify();
-                    });
-                }
-                Err(err) => {
-                    let _ = this.update(cx, |this, cx| {
+                    }
+                    Err(err) => {
                         this.banner_message = Some(format!("Team messages task failed: {err}"));
-                        cx.notify();
-                    });
+                    }
                 }
-            }
+                cx.notify();
+            });
         })
         .detach();
+    }
+
+    fn upsert_dispatches_from(&mut self, msgs: &[TeamMessage]) {
+        for d in msgs.iter().flat_map(|m| &m.dispatches) {
+            if let Some(slot) = self.dispatches.iter_mut().find(|x| x.id == d.id) {
+                *slot = d.clone();
+            } else {
+                self.dispatches.push(d.clone());
+            }
+        }
+    }
+
+    /// Fetches the page before the oldest loaded message on the background runtime,
+    /// prepends it, and keeps the message the reader was looking at in place.
+    pub(crate) fn load_older_team_messages(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_view != ActiveView::TeamChat {
+            return;
+        }
+        let Some(team_id) = self.team_chat_history.team_id.clone() else {
+            return;
+        };
+        let scroll_top = -f32::from(self.team_chat_scroll_handle.offset().y);
+        if !self
+            .team_chat_history
+            .should_prefetch_older(scroll_top, std::time::Instant::now())
+        {
+            return;
+        }
+        let Some((before_ms, limit)) = team_chat_older_request(&self.team_messages) else {
+            return;
+        };
+        self.team_chat_history.loading_older = true;
+        let generation = self.team_chat_history.generation;
+        let epoch = self.team_chat_history.older_epoch;
+        let client = self.client.clone();
+        let runtime = self.runtime.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let req_team = team_id.clone();
+            let res = runtime
+                .spawn(async move {
+                    client
+                        .list_team_messages(req_team, Some(limit), Some(before_ms))
+                        .await
+                })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if !this
+                    .team_chat_history
+                    .accepts_older(&team_id, generation, epoch)
+                {
+                    return;
+                }
+                let older = match res {
+                    Ok(Ok(_)) if this.active_view != ActiveView::TeamChat => {
+                        this.team_chat_history.older_page_discarded();
+                        return;
+                    }
+                    Ok(Ok(older)) => older,
+                    Ok(Err(err)) => {
+                        let err = format!("Team messages error: {err}");
+                        this.older_team_page_failed(err, team_id, generation, epoch, window, cx);
+                        return;
+                    }
+                    Err(err) => {
+                        let err = format!("Team messages task failed: {err}");
+                        this.older_team_page_failed(err, team_id, generation, epoch, window, cx);
+                        return;
+                    }
+                };
+                this.upsert_dispatches_from(&older);
+                let (anchor_ix, anchor_delta) = this.team_chat_scroll_handle.logical_scroll_top();
+                let anchor_id =
+                    team_chat_rendered_anchor(&this.team_chat_rendered_ids.borrow(), anchor_ix);
+                let (added, has_more) =
+                    prepend_older_team_messages(&mut this.team_messages, older, limit);
+                this.team_chat_history.older_page_loaded(has_more);
+                if added > 0 {
+                    if let Some(anchor_id) = anchor_id {
+                        this.keep_team_chat_anchor(anchor_id, anchor_delta, window, cx);
+                    }
+                    this.ensure_dispatch_anim_loop(cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Backs off after a failed older page and wakes the view once the backoff expires,
+    /// so an idle reader parked at the top is not stuck until the next scroll. Replacing
+    /// the task drops any earlier wake-up, so at most one timer is armed.
+    fn older_team_page_failed(
+        &mut self,
+        err: String,
+        team_id: String,
+        generation: u64,
+        epoch: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let delay = self
+            .team_chat_history
+            .older_page_failed(std::time::Instant::now());
+        let visible = self.active_view == ActiveView::TeamChat;
+        if visible {
+            self.banner_message = Some(err);
+        }
+        self.team_chat_older_retry_task = Some(cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(delay).await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                let scroll_top = -f32::from(this.team_chat_scroll_handle.offset().y);
+                if this.team_chat_history.older_retry_due(
+                    this.active_view == ActiveView::TeamChat,
+                    &team_id,
+                    generation,
+                    epoch,
+                    scroll_top,
+                    std::time::Instant::now(),
+                ) {
+                    this.load_older_team_messages(window, cx);
+                }
+            });
+        }));
+        if visible {
+            cx.notify();
+        }
+    }
+
+    /// Re-pins the stream so the message `anchor_id` sits `delta` px from the viewport
+    /// top after older messages were prepended: the next frame's prepaint scrolls it to
+    /// the top using its fresh layout, then the sub-item remainder is restored on a later
+    /// frame. The anchor is located by stable id, never by `old index + added`.
+    fn keep_team_chat_anchor(
+        &self,
+        anchor_id: String,
+        delta: Pixels,
+        window: &mut Window,
+        cx: &Context<Self>,
+    ) {
+        let Some(ix) = team_chat_anchor_index(&self.team_messages, &anchor_id) else {
+            return;
+        };
+        let handle = self.team_chat_scroll_handle.clone();
+        handle.scroll_to_top_of_item(ix);
+        restore_team_chat_anchor_delta(cx.weak_entity(), handle, anchor_id, ix, delta, 0, window);
     }
 
     pub(crate) fn send_team_chat_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -585,7 +1061,9 @@ impl TmateApp {
                 Ok(Ok(msg)) => {
                     let _ = this.update(cx, |this, cx| {
                         this.team_chat_error = None;
-                        if !this.team_messages.iter().any(|m| m.id == msg.id) {
+                        if this.team_chat_history.team_id.as_deref() == Some(msg.team_id.as_str())
+                            && !this.team_messages.iter().any(|m| m.id == msg.id)
+                        {
                             this.team_messages.push(msg);
                         }
                         this.scroll_team_chat_to_bottom();
@@ -1027,6 +1505,7 @@ impl TmateApp {
         self.snapshot.teams.retain(|t| t.id != team_id);
         if was_active {
             self.active_team_id = self.snapshot.teams.first().map(|t| t.id.clone());
+            self.team_chat_history.switch_to(None);
             self.team_messages.clear();
             self.team_add_member_picker_open = false;
         }
@@ -2807,7 +3286,11 @@ impl TmateApp {
         )
     }
 
-    pub(crate) fn render_team_chat_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(crate) fn render_team_chat_view(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let loc = self.locale;
         let team: Option<Team> = self
             .effective_team_id()
@@ -2874,9 +3357,47 @@ impl TmateApp {
             .py_3()
             .gap_3()
             .overflow_y_scroll()
-            .track_scroll(&self.team_chat_scroll_handle);
+            .track_scroll(&self.team_chat_scroll_handle)
+            .vertical_scrollbar(&self.team_chat_scroll_handle);
 
-        if self.team_messages.is_empty() {
+        // Scrolling re-renders this view; near the top, queue the older-page fetch
+        // outside render. `loading_older` is re-checked there so repeated frames
+        // never issue duplicate requests.
+        let history_matches = self.team_chat_history.team_id.as_deref() == Some(team.id.as_str());
+        let scroll_top = -f32::from(self.team_chat_scroll_handle.offset().y);
+        if history_matches
+            && self
+                .team_chat_history
+                .should_prefetch_older(scroll_top, std::time::Instant::now())
+        {
+            cx.defer_in(window, |this, window, cx| {
+                this.load_older_team_messages(window, cx);
+            });
+        }
+        let messages: &[TeamMessage] = if history_matches {
+            &self.team_messages
+        } else {
+            &[]
+        };
+        let show_messages =
+            !(messages.is_empty() && history_matches && self.team_chat_history.initial_loaded);
+        {
+            // Snapshot the ids laid out this frame so a later older-page response resolves
+            // the scroll handle's top index against what was actually painted.
+            let mut rendered = self.team_chat_rendered_ids.borrow_mut();
+            let painted = if show_messages { messages } else { &[] };
+            if !rendered
+                .iter()
+                .map(String::as_str)
+                .eq(painted.iter().map(|m| m.id.as_str()))
+            {
+                *rendered = painted.iter().map(|m| m.id.clone()).collect();
+            }
+        }
+
+        // While the first page is loading the stream stays blank instead of flashing the empty hint.
+        let show_empty_hint = !show_messages;
+        if show_empty_hint {
             let empty_hint = if team.members.is_empty() {
                 t(loc, TextKey::TeamChatEmptyNoMembers)
             } else {
@@ -2906,7 +3427,7 @@ impl TmateApp {
                     }),
             );
         } else {
-            for msg in &self.team_messages {
+            for msg in messages {
                 stream = stream.child(self.render_team_message_card(msg, cx));
             }
         }
@@ -3776,10 +4297,585 @@ impl TmateApp {
 #[cfg(test)]
 mod tests {
     use super::{
-        CHAT_AVATAR_PALETTE_LEN, ChatAvatar, ChatSide, atomic_mention_backspace_range,
-        avatar_initials, avatar_palette_index, team_message_avatar, team_message_side,
+        AnchorStep, CHAT_AVATAR_PALETTE_LEN, ChatAvatar, ChatSide, TEAM_CHAT_MAX_PAGE,
+        TEAM_CHAT_PAGE_SIZE, TeamChatHistory, atomic_mention_backspace_range, avatar_initials,
+        avatar_palette_index, merge_latest_team_messages, prepend_older_team_messages,
+        team_chat_anchor_index, team_chat_anchor_step, team_chat_near_bottom,
+        team_chat_older_request, team_chat_rendered_anchor, team_message_avatar, team_message_side,
     };
-    use tmate_domain::TeamMessageAuthor;
+    use std::time::{Duration, Instant};
+    use tmate_domain::{TeamMessage, TeamMessageAuthor};
+
+    fn msg(id: &str, at: i64) -> TeamMessage {
+        TeamMessage {
+            id: id.into(),
+            team_id: "team-a".into(),
+            created_at_ms: at,
+            ..Default::default()
+        }
+    }
+
+    fn ids(msgs: &[TeamMessage]) -> Vec<&str> {
+        msgs.iter().map(|m| m.id.as_str()).collect()
+    }
+
+    #[test]
+    fn switching_team_resets_paging_and_rejects_stale_responses() {
+        let mut h = TeamChatHistory::default();
+        assert!(h.switch_to(Some("team-a")));
+        let gen_a = h.generation;
+        h.initial_loaded = true;
+        h.has_more = true;
+        h.loading_older = true;
+        assert!(!h.switch_to(Some("team-a")), "same Team keeps its pages");
+        assert!(h.accepts("team-a", gen_a));
+
+        assert!(h.switch_to(Some("team-b")));
+        assert!(!h.accepts("team-a", gen_a));
+        assert!(!h.initial_loaded && !h.has_more && !h.loading_older);
+        // A -> B -> A: a response issued for the first visit of A is still stale.
+        assert!(h.switch_to(Some("team-a")));
+        assert!(!h.accepts("team-a", gen_a));
+        assert!(h.accepts("team-a", h.generation));
+    }
+
+    #[test]
+    fn older_pages_prefetch_only_near_top_once_and_while_history_remains() {
+        let now = Instant::now();
+        let mut h = TeamChatHistory::default();
+        h.switch_to(Some("team-a"));
+        assert!(
+            !h.should_prefetch_older(0.0, now),
+            "first page not loaded yet"
+        );
+        h.initial_loaded = true;
+        h.has_more = true;
+        assert!(h.should_prefetch_older(0.0, now));
+        assert!(h.should_prefetch_older(599.0, now));
+        assert!(!h.should_prefetch_older(10_000_000.0, now));
+        h.loading_older = true;
+        assert!(
+            !h.should_prefetch_older(0.0, now),
+            "never a second request in flight"
+        );
+        h.loading_older = false;
+        h.has_more = false;
+        assert!(
+            !h.should_prefetch_older(0.0, now),
+            "reached the oldest message"
+        );
+    }
+
+    #[test]
+    fn failed_older_page_backs_off_instead_of_retrying_every_frame() {
+        let t0 = Instant::now();
+        let mut h = TeamChatHistory::default();
+        h.switch_to(Some("team-a"));
+        h.latest_page_applied(true, false, TEAM_CHAT_PAGE_SIZE);
+        h.loading_older = true;
+        h.older_page_failed(t0);
+        assert!(!h.loading_older && h.has_more);
+        assert!(
+            !h.should_prefetch_older(0.0, t0),
+            "the next frame must not re-send the failed request"
+        );
+        assert!(!h.should_prefetch_older(0.0, t0 + Duration::from_millis(1_900)));
+        assert!(h.should_prefetch_older(0.0, t0 + Duration::from_secs(2)));
+        h.older_page_failed(t0);
+        assert!(
+            !h.should_prefetch_older(0.0, t0 + Duration::from_secs(3)),
+            "backoff doubles"
+        );
+        assert!(h.should_prefetch_older(0.0, t0 + Duration::from_secs(4)));
+        for _ in 0..20 {
+            h.older_page_failed(t0);
+        }
+        assert!(
+            h.should_prefetch_older(0.0, t0 + Duration::from_secs(60)),
+            "capped"
+        );
+        h.older_page_loaded(true);
+        assert!(
+            h.should_prefetch_older(0.0, t0),
+            "success clears the backoff"
+        );
+        h.older_page_failed(t0);
+        h.switch_to(Some("team-b"));
+        h.latest_page_applied(true, false, TEAM_CHAT_PAGE_SIZE);
+        assert!(
+            h.should_prefetch_older(0.0, t0),
+            "another Team starts without backoff"
+        );
+    }
+
+    /// Teams -> `jump_to_pane` (Sessions) while both pages are in flight: the Team and
+    /// generation are unchanged, so the responses are still accepted, but nothing may
+    /// surface while Team Chat is hidden.
+    #[test]
+    fn a_hidden_team_chat_stays_silent_for_late_responses() {
+        let now = Instant::now();
+        let mut h = TeamChatHistory::default();
+        h.switch_to(Some("team-a"));
+        h.latest_page_applied(true, false, TEAM_CHAT_PAGE_SIZE);
+        h.loading_older = true;
+        let before = h.clone();
+        assert!(h.accepts_older("team-a", before.generation, before.older_epoch));
+        h.older_page_discarded();
+        assert!(!h.loading_older, "the in-flight request is settled");
+        assert_eq!(
+            TeamChatHistory {
+                loading_older: true,
+                ..h.clone()
+            },
+            before,
+            "has_more, epoch and backoff are untouched by a discarded page"
+        );
+        assert!(
+            h.should_prefetch_older(0.0, now),
+            "paging resumes by itself once Team Chat is shown again"
+        );
+
+        let src: String = include_str!("team_chat.rs")
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        let prod = &src[..src.find("#[cfg(test)]modtests").unwrap_or(src.len())];
+        let body = |sig: &str| -> &str {
+            let start = prod.find(sig).expect("function exists") + sig.len();
+            let rest = &prod[start..];
+            let end = ["}pub(crate)fn", "}fn", "}///"]
+                .iter()
+                .filter_map(|k| rest.find(k))
+                .min()
+                .unwrap_or(rest.len());
+            &rest[..end]
+        };
+        let latest = body("fnrefresh_active_team_messages(");
+        let silent = latest
+            .find("Ok(Err(_))|Err(_)ifthis.active_view!=ActiveView::TeamChat=>{return;}")
+            .expect("a hidden Team Chat never raises the latest-page error banner");
+        assert!(silent < latest.find("this.banner_message=").unwrap());
+        let older = body("fnload_older_team_messages(");
+        let hidden = older
+            .find(
+                "Ok(Ok(_))ifthis.active_view!=ActiveView::TeamChat=>{\
+                 this.team_chat_history.older_page_discarded();return;}",
+            )
+            .expect("a hidden older page is settled and dropped");
+        for side_effect in [
+            ".older_page_loaded(",
+            "prepend_older_team_messages(",
+            ".keep_team_chat_anchor(",
+            "cx.notify()",
+        ] {
+            assert!(
+                hidden < older.find(side_effect).unwrap(),
+                "no `{side_effect}` before the hidden-view check"
+            );
+        }
+        let failed = body("fnolder_team_page_failed(");
+        assert!(
+            failed.contains("ifvisible{cx.notify();}") && !failed.contains("}));cx.notify();"),
+            "a hidden older-page failure does not redraw"
+        );
+        let restore = body("fnrestore_team_chat_anchor_delta(");
+        let check = restore
+            .find("(app.active_view==ActiveView::TeamChat).then(")
+            .expect("the pin frame callback checks visibility");
+        for side_effect in ["scroll_to_top_of_item(", "set_offset(", "window.refresh()"] {
+            assert!(check < restore.find(side_effect).unwrap());
+        }
+    }
+
+    #[test]
+    fn replacing_the_stream_drops_older_pages_in_flight() {
+        let mut h = TeamChatHistory::default();
+        h.switch_to(Some("team-a"));
+        let generation = h.generation;
+        h.latest_page_applied(true, false, TEAM_CHAT_PAGE_SIZE);
+        let epoch = h.older_epoch;
+        h.loading_older = true;
+        h.latest_page_applied(false, false, 3);
+        assert!(
+            h.accepts_older("team-a", generation, epoch),
+            "a stitched latest page keeps older pages valid"
+        );
+        h.latest_page_applied(false, true, TEAM_CHAT_PAGE_SIZE);
+        assert!(
+            !h.accepts_older("team-a", generation, epoch),
+            "an older page of the discarded stream must not be prepended"
+        );
+        assert!(h.accepts("team-a", generation), "latest pages stay valid");
+        assert!(!h.loading_older && h.has_more);
+        assert!(h.accepts_older("team-a", generation, h.older_epoch));
+    }
+
+    #[test]
+    fn latest_page_merges_without_dropping_loaded_older_pages() {
+        let mut loaded = vec![msg("m1", 10), msg("m2", 20), msg("m3", 30)];
+        let mut edited = msg("m3", 30);
+        edited.body = "edited".into();
+        let (new_tail, replaced) =
+            merge_latest_team_messages(&mut loaded, vec![msg("m2", 20), edited, msg("m4", 40)], 3);
+        assert!(new_tail && !replaced);
+        assert_eq!(ids(&loaded), ["m1", "m2", "m3", "m4"]);
+        assert_eq!(loaded[2].body, "edited");
+
+        let (new_tail, _) = merge_latest_team_messages(&mut loaded, vec![msg("m4", 40)], 3);
+        assert!(!new_tail, "nothing new: keep the reader's scroll position");
+    }
+
+    #[test]
+    fn latest_page_that_cannot_be_stitched_replaces_the_stream() {
+        let mut loaded = vec![msg("m1", 10), msg("m2", 20)];
+        let page = vec![msg("m7", 70), msg("m8", 80), msg("m9", 90)];
+        let (_, replaced) = merge_latest_team_messages(&mut loaded, page, 3);
+        assert!(
+            replaced,
+            "a full page newer than everything loaded leaves a gap"
+        );
+        assert_eq!(ids(&loaded), ["m7", "m8", "m9"]);
+    }
+
+    #[test]
+    fn older_page_prepends_dedups_and_reports_more_history() {
+        let mut loaded = vec![msg("m3", 30), msg("m4", 40)];
+        assert_eq!(
+            team_chat_older_request(&loaded),
+            Some((31, 1 + TEAM_CHAT_PAGE_SIZE))
+        );
+        // The inclusive cursor re-fetches the boundary message; it must not duplicate.
+        let (added, has_more) = prepend_older_team_messages(
+            &mut loaded,
+            vec![msg("m1", 10), msg("m2", 20), msg("m3", 30)],
+            3,
+        );
+        assert_eq!((added, has_more), (2, true));
+        assert_eq!(ids(&loaded), ["m1", "m2", "m3", "m4"]);
+
+        let (added, has_more) = prepend_older_team_messages(&mut loaded, vec![msg("m0", 5)], 3);
+        assert_eq!((added, has_more), (1, false), "short page: reached the top");
+        let (added, has_more) = prepend_older_team_messages(
+            &mut loaded,
+            vec![msg("m0", 5), msg("m1", 10), msg("m2", 20)],
+            3,
+        );
+        assert_eq!((added, has_more), (0, false), "all duplicates: stop paging");
+        assert_eq!(ids(&loaded), ["m0", "m1", "m2", "m3", "m4"]);
+    }
+
+    /// Mirrors `Store::list_team_messages`: `created_at < before`, newest
+    /// `(created_at, id)` first, capped at 500, returned oldest first.
+    fn daemon_page(all: &[TeamMessage], before: Option<i64>, limit: usize) -> Vec<TeamMessage> {
+        let mut rows: Vec<TeamMessage> = all
+            .iter()
+            .filter(|m| before.is_none_or(|b| m.created_at_ms < b))
+            .cloned()
+            .collect();
+        rows.sort_by(|a, b| (b.created_at_ms, &b.id).cmp(&(a.created_at_ms, &a.id)));
+        rows.truncate(limit.clamp(1, TEAM_CHAT_MAX_PAGE));
+        rows.reverse();
+        rows
+    }
+
+    fn page_to_the_top(all: &[TeamMessage]) -> Vec<TeamMessage> {
+        let mut loaded = daemon_page(all, None, TEAM_CHAT_PAGE_SIZE);
+        let mut has_more = loaded.len() >= TEAM_CHAT_PAGE_SIZE;
+        let mut requests = 0;
+        while has_more {
+            requests += 1;
+            assert!(requests < 100, "paging must terminate");
+            let (before, limit) = team_chat_older_request(&loaded).unwrap();
+            let page = daemon_page(all, Some(before), limit);
+            has_more = prepend_older_team_messages(&mut loaded, page, limit).1;
+        }
+        loaded
+    }
+
+    #[test]
+    fn paging_crosses_a_millisecond_holding_more_than_a_page() {
+        // 250 messages in one millisecond between older and newer ones.
+        let mut all: Vec<TeamMessage> = (0..5).map(|i| msg(&format!("a{i}"), 10 + i)).collect();
+        all.extend((0..250).map(|i| msg(&format!("b{i:03}"), 100)));
+        all.extend((0..3).map(|i| msg(&format!("c{i}"), 200 + i)));
+        let loaded = page_to_the_top(&all);
+        assert_eq!(loaded.len(), all.len(), "no message may be skipped");
+        let mut want = all.clone();
+        want.sort_by(|a, b| (a.created_at_ms, &a.id).cmp(&(b.created_at_ms, &b.id)));
+        assert_eq!(ids(&loaded), ids(&want));
+    }
+
+    #[test]
+    fn paging_steps_past_a_millisecond_beyond_the_daemon_page_cap() {
+        let mut all: Vec<TeamMessage> = (0..5).map(|i| msg(&format!("a{i}"), 10 + i)).collect();
+        all.extend((0..600).map(|i| msg(&format!("b{i:03}"), 100)));
+        let loaded = page_to_the_top(&all);
+        assert_eq!(
+            ids(&loaded[..5]),
+            ["a0", "a1", "a2", "a3", "a4"],
+            "earlier milliseconds stay reachable"
+        );
+        assert_eq!(loaded.len(), 5 + TEAM_CHAT_MAX_PAGE);
+    }
+
+    #[test]
+    fn backoff_expiry_retries_only_for_the_same_stream_still_at_the_top() {
+        let t0 = Instant::now();
+        let mut h = TeamChatHistory::default();
+        h.switch_to(Some("team-a"));
+        h.latest_page_applied(true, false, TEAM_CHAT_PAGE_SIZE);
+        let (generation, epoch) = (h.generation, h.older_epoch);
+        h.loading_older = true;
+        let delay = h.older_page_failed(t0);
+        assert_eq!(
+            delay,
+            Duration::from_secs(2),
+            "wake-up fires with the backoff"
+        );
+        assert!(!h.older_retry_due(true, "team-a", generation, epoch, 0.0, t0));
+        assert!(
+            h.older_retry_due(true, "team-a", generation, epoch, 0.0, t0 + delay),
+            "an idle reader at the top retries once the backoff expires"
+        );
+        assert!(
+            !h.older_retry_due(true, "team-a", generation, epoch, 10_000.0, t0 + delay),
+            "the reader scrolled away: wait for the next approach to the top"
+        );
+        assert!(
+            !h.older_retry_due(false, "team-a", generation, epoch, 0.0, t0 + delay),
+            "Team Chat hidden (Sessions / Settings): no background older-page request"
+        );
+        assert!(!h.older_retry_due(true, "team-b", generation, epoch, 0.0, t0 + delay));
+        h.loading_older = true;
+        assert!(
+            !h.older_retry_due(true, "team-a", generation, epoch, 0.0, t0 + delay),
+            "a request already in flight is never duplicated"
+        );
+        h.loading_older = false;
+        assert_eq!(h.older_page_failed(t0), Duration::from_secs(4));
+        h.latest_page_applied(false, true, TEAM_CHAT_PAGE_SIZE);
+        assert!(
+            !h.older_retry_due(true, "team-a", generation, epoch, 0.0, t0 + delay * 4),
+            "a replaced stream invalidates the armed wake-up"
+        );
+        h.switch_to(Some("team-b"));
+        assert!(!h.older_retry_due(
+            true,
+            "team-a",
+            generation,
+            h.older_epoch,
+            0.0,
+            t0 + delay * 4
+        ));
+    }
+
+    #[test]
+    fn same_millisecond_insertions_keep_the_anchor_by_stable_id() {
+        // Loaded `b, d` in one millisecond; the reader's top message is `b`.
+        let mut loaded = vec![msg("b", 100), msg("d", 100)];
+        let (anchor_ix, anchor_id) = (0, loaded[0].id.clone());
+        // The older page (`before = 101`) brings back a late `c` of the same
+        // millisecond together with `a`; `c` sorts after the anchor.
+        let (added, _) =
+            prepend_older_team_messages(&mut loaded, vec![msg("a", 100), msg("c", 100)], 101);
+        assert_eq!(ids(&loaded), ["a", "b", "c", "d"]);
+        assert_eq!(loaded[anchor_ix + added].id, "c", "index + added drifts");
+        let ix = team_chat_anchor_index(&loaded, &anchor_id).unwrap();
+        assert_eq!(loaded[ix].id, "b");
+
+        // While the layout settles, a latest page merges `c2` before the old pin.
+        let mut loaded = vec![msg("b", 100), msg("d", 100)];
+        let anchor_id = "d".to_string();
+        prepend_older_team_messages(&mut loaded, vec![msg("a", 90)], 101);
+        let pinned = team_chat_anchor_index(&loaded, &anchor_id).unwrap();
+        merge_latest_team_messages(&mut loaded, vec![msg("c2", 100), msg("d", 100)], 100);
+        assert_eq!(ids(&loaded), ["a", "b", "c2", "d"]);
+        let ix = team_chat_anchor_index(&loaded, &anchor_id).unwrap();
+        assert_ne!(ix, pinned, "the retry must re-resolve the anchor");
+        assert_eq!(loaded[ix].id, "d");
+        assert_eq!(team_chat_anchor_index(&loaded, "gone"), None);
+    }
+
+    #[test]
+    fn anchor_offset_waits_for_the_layout_that_pins_the_anchor_to_the_top() {
+        // Frame N+1 runs before prepaint: the handle still has the pre-prepend layout,
+        // and the same frame's `scroll_to_top_of_item` would overwrite any offset.
+        assert_eq!(
+            team_chat_anchor_step(12, 12, (2, -30.0), 0),
+            AnchorStep::Wait
+        );
+        assert_eq!(
+            team_chat_anchor_step(12, 12, (12, 0.0), 1),
+            AnchorStep::Apply
+        );
+        assert_eq!(
+            team_chat_anchor_step(12, 12, (12, -30.0), 1),
+            AnchorStep::Wait
+        );
+        assert_eq!(
+            team_chat_anchor_step(12, 12, (7, 0.0), 4),
+            AnchorStep::GiveUp
+        );
+    }
+
+    #[test]
+    fn a_re_sent_pin_waits_for_its_own_prepaint_before_applying() {
+        // The anchor moved from 11 to 12 and the pin is re-sent this frame. The handle
+        // still reports the old layout (which may coincidentally match), so applying
+        // now would be overwritten by the re-sent pin in this frame's prepaint.
+        assert_eq!(
+            team_chat_anchor_step(12, 11, (12, 0.0), 1),
+            AnchorStep::Wait
+        );
+        assert_eq!(
+            team_chat_anchor_step(12, 12, (12, 0.0), 2),
+            AnchorStep::Apply
+        );
+        assert_eq!(
+            team_chat_anchor_step(12, 11, (12, 0.0), 4),
+            AnchorStep::GiveUp
+        );
+    }
+
+    #[test]
+    fn older_page_anchors_on_the_last_painted_frame_not_the_unpainted_stream() {
+        // Last painted frame: `b, d`, the reader's top item is `d` (layout index 1).
+        let mut loaded = vec![msg("b", 100), msg("d", 100)];
+        let rendered: Vec<String> = loaded.iter().map(|m| m.id.clone()).collect();
+        let top_ix = 1;
+        // A latest page merges a late `c` before the next paint ...
+        merge_latest_team_messages(&mut loaded, vec![msg("c", 100), msg("d", 100)], 100);
+        assert_eq!(ids(&loaded), ["b", "c", "d"]);
+        assert_eq!(
+            loaded[top_ix].id, "c",
+            "the unpainted stream would mis-anchor"
+        );
+        // ... then the older page returns `a`.
+        let anchor_id = team_chat_rendered_anchor(&rendered, top_ix).unwrap();
+        assert_eq!(anchor_id, "d");
+        prepend_older_team_messages(&mut loaded, vec![msg("a", 90)], 101);
+        let ix = team_chat_anchor_index(&loaded, &anchor_id).unwrap();
+        assert_eq!(loaded[ix].id, "d");
+        assert_eq!(team_chat_rendered_anchor(&rendered, 5), None);
+    }
+
+    #[test]
+    fn new_messages_follow_the_bottom_only_when_the_reader_is_there() {
+        assert!(team_chat_near_bottom(-1000.0, 1000.0));
+        assert!(team_chat_near_bottom(-950.0, 1000.0));
+        assert!(!team_chat_near_bottom(-200.0, 1000.0));
+        assert!(
+            team_chat_near_bottom(0.0, 0.0),
+            "content shorter than the viewport"
+        );
+    }
+
+    #[test]
+    fn team_chat_paging_never_blocks_or_fetches_inside_render() {
+        let src: String = include_str!("team_chat.rs")
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        let prod = &src[..src.find("#[cfg(test)]modtests").unwrap_or(src.len())];
+        let body = |sig: &str| -> &str {
+            let start = prod.find(sig).expect("function exists") + sig.len();
+            let rest = &prod[start..];
+            let end = ["}pub(crate)fn", "}fn", "}///"]
+                .iter()
+                .filter_map(|k| rest.find(k))
+                .min()
+                .unwrap_or(rest.len());
+            &rest[..end]
+        };
+        let render = body("fnrender_team_chat_view(");
+        for banned in [
+            "block_on(",
+            "list_team_messages(",
+            ".spawn(",
+            "refresh_sync(",
+        ] {
+            assert!(
+                !render.contains(banned),
+                "render_team_chat_view must not call `{banned}`"
+            );
+        }
+        assert!(
+            render.contains("cx.defer_in("),
+            "older pages are requested outside render"
+        );
+        assert!(render.contains(".vertical_scrollbar(&self.team_chat_scroll_handle)"));
+        let latest = body("fnrefresh_active_team_messages(");
+        let guard = latest
+            .find(".accepts(&team_id,generation)")
+            .expect("latest page checks the Team");
+        assert!(
+            latest.find("matchres{").is_some_and(|m| guard < m),
+            "latest-page errors are also dropped for a stale Team"
+        );
+        let older = body("fnload_older_team_messages(");
+        assert!(older.contains(".accepts_older(&team_id,generation,epoch)"));
+        assert!(!older.contains("anchor_ix+added"), "anchor by stable id");
+        assert!(older.contains(
+            "team_chat_rendered_anchor(&this.team_chat_rendered_ids.borrow(),anchor_ix)"
+        ));
+        assert!(
+            !older.contains("team_messages.get(anchor_ix)"),
+            "layout indices refer to the painted frame"
+        );
+        assert!(
+            older.starts_with("&mutself,window:&mutWindow,cx:&mutContext<Self>){ifself.active_view!=ActiveView::TeamChat{return;}"),
+            "no older-page request while Team Chat is hidden"
+        );
+        assert!(render.contains("self.team_chat_rendered_ids.borrow_mut()"));
+        assert_eq!(
+            older.matches(".older_team_page_failed(").count(),
+            2,
+            "every older-page failure backs off"
+        );
+        let failed = body("fnolder_team_page_failed(");
+        assert!(failed.contains(".older_page_failed("));
+        assert!(
+            failed.contains("self.team_chat_older_retry_task=Some(cx.spawn_in(")
+                && failed.contains(".timer(delay).await"),
+            "the backoff expiry wakes an idle reader (one replaceable timer)"
+        );
+        assert!(failed.contains(
+            ".older_retry_due(this.active_view==ActiveView::TeamChat,&team_id,generation,epoch,"
+        ));
+        assert!(
+            failed.contains("letvisible=self.active_view==ActiveView::TeamChat;")
+                && failed.contains("ifvisible{self.banner_message=Some(err);}"),
+            "a hidden Team Chat never raises the global error banner"
+        );
+        let restore = body("fnrestore_team_chat_anchor_delta(");
+        assert!(restore.contains("team_chat_anchor_step("));
+        assert!(restore.contains("team_chat_anchor_index(&app.team_messages,&anchor_id)"));
+        assert!(
+            restore.contains("ifix!=pinned_ix{handle.scroll_to_top_of_item(ix);}"),
+            "a shifted anchor is re-pinned by id while the layout settles"
+        );
+        let keep = body("fnkeep_team_chat_anchor(");
+        assert!(!keep.contains("on_next_frame("));
+        assert!(keep.contains("team_chat_anchor_index(&self.team_messages,&anchor_id)"));
+        for f in [
+            "fnload_older_team_messages(",
+            "fnrefresh_active_team_messages(",
+        ] {
+            let body = body(f);
+            assert!(
+                !body.contains("block_on("),
+                "{f} must not block the UI thread"
+            );
+            assert!(
+                body.contains("runtime.spawn(asyncmove"),
+                "{f} fetches on the runtime"
+            );
+            assert!(
+                body.contains("(&team_id,generation"),
+                "{f} drops stale-Team replies"
+            );
+        }
+    }
 
     #[test]
     fn own_messages_sit_right_and_every_other_author_left() {

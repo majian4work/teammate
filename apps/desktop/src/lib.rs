@@ -1424,6 +1424,10 @@ pub struct TmateApp {
     pub(crate) team_context_menu: Option<TeamContextMenu>,
     pub(crate) row_overflow_menu: Option<RowOverflowMenu>,
     pub(crate) team_chat_scroll_handle: ScrollHandle,
+    pub(crate) team_chat_history: team_chat::TeamChatHistory,
+    pub(crate) team_chat_older_retry_task: Option<Task<()>>,
+    /// Message ids of the stream as last rendered (the layout `ScrollHandle` indexes).
+    pub(crate) team_chat_rendered_ids: std::cell::RefCell<Vec<String>>,
     pub(crate) tab_scroll_handle: ScrollHandle,
     pub(crate) team_ac_selected: usize,
     pub(crate) team_ac_dismissed: bool,
@@ -2281,6 +2285,9 @@ impl TmateApp {
             team_context_menu: None,
             row_overflow_menu: None,
             team_chat_scroll_handle: ScrollHandle::new(),
+            team_chat_history: team_chat::TeamChatHistory::default(),
+            team_chat_older_retry_task: None,
+            team_chat_rendered_ids: std::cell::RefCell::new(Vec::new()),
             tab_scroll_handle: ScrollHandle::new(),
             team_ac_selected: 0,
             team_ac_dismissed: false,
@@ -2439,7 +2446,7 @@ impl Render for TmateApp {
         }
         let main_body = match self.active_view {
             ActiveView::Sessions => self.render_panes_view(cx).into_any_element(),
-            ActiveView::TeamChat => self.render_team_chat_view(cx).into_any_element(),
+            ActiveView::TeamChat => self.render_team_chat_view(window, cx).into_any_element(),
             ActiveView::Bots if self.labs_bots_enabled => {
                 self.render_bots_view(cx).into_any_element()
             }

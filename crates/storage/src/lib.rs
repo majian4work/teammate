@@ -23,6 +23,26 @@ pub const SCHEMA_VERSION: i64 = 2;
 const TEAM_REPORT_META_PREFIX: &str = "team_report:";
 /// Causal event `entity_type` that replicates Team report deliveries between owners.
 pub const TEAM_REPORT_ENTITY_TYPE: &str = "team_report";
+/// Team Chat keeps this many most recent UTC days that have messages, per Team.
+pub const TEAM_MESSAGE_RETENTION_ACTIVE_DAYS: usize = 30;
+/// Hard cap of stored Team Chat messages per Team; the oldest are trimmed first.
+pub const TEAM_MESSAGE_MAX_PER_TEAM: usize = 100_000;
+/// Messages whose Team row is missing are kept this long before being treated as orphans.
+pub const TEAM_MESSAGE_ORPHAN_GRACE_MS: i64 = 24 * 60 * 60 * 1000;
+
+/// Rows removed by one [`Store::prune_team_messages`] pass.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct TeamMessagePrune {
+    pub orphaned: usize,
+    pub expired: usize,
+    pub over_cap: usize,
+}
+
+impl TeamMessagePrune {
+    pub fn total(&self) -> usize {
+        self.orphaned + self.expired + self.over_cap
+    }
+}
 
 /// Authoritative Epoch 1 baseline `v1` table/column contract.
 /// Pre-v0.4.0 dev tables retired before the Epoch 1 baseline tag.
@@ -3273,6 +3293,77 @@ impl Store {
         Ok(removed)
     }
 
+    /// Bounds Team Chat history (see [`TEAM_MESSAGE_RETENTION_ACTIVE_DAYS`] and
+    /// [`TEAM_MESSAGE_MAX_PER_TEAM`]):
+    /// - messages of Teams that no longer exist are dropped once older than
+    ///   [`TEAM_MESSAGE_ORPHAN_GRACE_MS`] (a Mesh-replicated message may land before its Team);
+    /// - each Team keeps its `active_days` most recent UTC days *that have messages*, so a
+    ///   Team that was idle for weeks keeps its history when it wakes up;
+    /// - each Team keeps at most `max_per_team` messages, trimming the oldest first.
+    ///
+    /// Freed pages are handed back with `PRAGMA incremental_vacuum` (a no-op unless the DB
+    /// uses `auto_vacuum = INCREMENTAL`; otherwise SQLite reuses them for new rows).
+    pub fn prune_team_messages(
+        &self,
+        now_ms: i64,
+        active_days: usize,
+        max_per_team: usize,
+    ) -> Result<TeamMessagePrune, StorageError> {
+        const DAY_MS: i64 = 86_400_000;
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut out = TeamMessagePrune {
+            orphaned: tx.execute(
+                "DELETE FROM team_messages
+                 WHERE created_at < ?1 AND team_id NOT IN (SELECT id FROM teams)",
+                params![now_ms.saturating_sub(TEAM_MESSAGE_ORPHAN_GRACE_MS)],
+            )?,
+            ..TeamMessagePrune::default()
+        };
+        let team_ids: Vec<String> = {
+            let mut stmt = tx.prepare("SELECT DISTINCT team_id FROM team_messages")?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            rows.collect::<Result<_, _>>()?
+        };
+        for team_id in &team_ids {
+            if active_days > 0 {
+                let oldest_kept_day: Option<i64> = tx
+                    .query_row(
+                        "SELECT DISTINCT created_at / ?2 AS day FROM team_messages
+                         WHERE team_id = ?1 ORDER BY day DESC LIMIT 1 OFFSET ?3",
+                        params![team_id, DAY_MS, (active_days - 1) as i64],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                if let Some(day) = oldest_kept_day {
+                    out.expired += tx.execute(
+                        "DELETE FROM team_messages WHERE team_id = ?1 AND created_at < ?2",
+                        params![team_id, day.saturating_mul(DAY_MS)],
+                    )?;
+                }
+            }
+            let count: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM team_messages WHERE team_id = ?1",
+                params![team_id],
+                |row| row.get(0),
+            )?;
+            let excess = count - max_per_team as i64;
+            if excess > 0 {
+                out.over_cap += tx.execute(
+                    "DELETE FROM team_messages WHERE id IN (
+                         SELECT id FROM team_messages WHERE team_id = ?1
+                         ORDER BY created_at ASC, id ASC LIMIT ?2)",
+                    params![team_id, excess],
+                )?;
+            }
+        }
+        tx.commit()?;
+        if out.total() > 0 {
+            conn.execute_batch("PRAGMA incremental_vacuum;")?;
+        }
+        Ok(out)
+    }
+
     /// Causal events of one `entity_type` with SQLite `rowid > after_rowid`, oldest first.
     pub fn list_causal_events_of_type_after(
         &self,
@@ -3314,6 +3405,8 @@ impl Store {
         Self::get_team_message_locked(&conn, message_id)
     }
 
+    /// Newest-first page (returned oldest-first) with a stable `(created_at, id)` order,
+    /// so same-millisecond messages page deterministically across requests.
     pub fn list_team_messages(
         &self,
         team_id: &str,
@@ -3327,7 +3420,7 @@ impl Store {
             let mut stmt = conn.prepare(
                 "SELECT payload_json FROM team_messages
                  WHERE team_id = ?1 AND created_at < ?2
-                 ORDER BY created_at DESC LIMIT ?3",
+                 ORDER BY created_at DESC, id DESC LIMIT ?3",
             )?;
             let rows =
                 stmt.query_map(params![team_id, before, cap], |row| row.get::<_, String>(0))?;
@@ -3338,7 +3431,7 @@ impl Store {
             let mut stmt = conn.prepare(
                 "SELECT payload_json FROM team_messages
                  WHERE team_id = ?1
-                 ORDER BY created_at DESC LIMIT ?2",
+                 ORDER BY created_at DESC, id DESC LIMIT ?2",
             )?;
             let rows = stmt.query_map(params![team_id, cap], |row| row.get::<_, String>(0))?;
             for row in rows {
@@ -5238,6 +5331,163 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    fn seed_team_messages(store: &Store, team_id: &str, stamps: &[i64]) {
+        for (i, at) in stamps.iter().enumerate() {
+            store
+                .upsert_team_message(&tmate_domain::TeamMessage {
+                    id: format!("{team_id}-m{i}"),
+                    team_id: team_id.into(),
+                    created_at_ms: *at,
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+    }
+
+    fn team_message_stamps(store: &Store, team_id: &str) -> Vec<i64> {
+        store
+            .list_team_messages(team_id, 500, None)
+            .unwrap()
+            .iter()
+            .map(|m| m.created_at_ms)
+            .collect()
+    }
+
+    #[test]
+    fn list_team_messages_orders_same_millisecond_messages_by_id() {
+        let store = Store::open_in_memory().unwrap();
+        // Inserted out of id order, all in one millisecond.
+        for id in ["m-c", "m-a", "m-d", "m-b"] {
+            store
+                .upsert_team_message(&tmate_domain::TeamMessage {
+                    id: id.into(),
+                    team_id: "team-ms".into(),
+                    created_at_ms: 5_000,
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        let ids = |page: Vec<tmate_domain::TeamMessage>| -> Vec<String> {
+            page.into_iter().map(|m| m.id).collect()
+        };
+        assert_eq!(
+            ids(store.list_team_messages("team-ms", 2, None).unwrap()),
+            ["m-c", "m-d"]
+        );
+        assert_eq!(
+            ids(store.list_team_messages("team-ms", 3, Some(5_001)).unwrap()),
+            ["m-b", "m-c", "m-d"]
+        );
+    }
+
+    #[test]
+    fn prune_team_messages_keeps_active_days_across_idle_gaps_and_evicts_the_31st() {
+        const DAY: i64 = 86_400_000;
+        let store = Store::open_in_memory().unwrap();
+        store
+            .upsert_team(&tmate_domain::Team {
+                id: "team-days".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        // 30 active days spread over ~6 months (idle gaps of 5 days), two messages each.
+        let base = 20_000 * DAY;
+        let mut stamps = Vec::new();
+        for d in 0..30 {
+            stamps.push(base + d * 5 * DAY + 1_000);
+            stamps.push(base + d * 5 * DAY + 2_000);
+        }
+        seed_team_messages(&store, "team-days", &stamps);
+        let now = base + 400 * DAY;
+        let pruned = store
+            .prune_team_messages(
+                now,
+                TEAM_MESSAGE_RETENTION_ACTIVE_DAYS,
+                TEAM_MESSAGE_MAX_PER_TEAM,
+            )
+            .unwrap();
+        assert_eq!(pruned, TeamMessagePrune::default());
+        assert_eq!(team_message_stamps(&store, "team-days"), stamps);
+
+        // Waking up weeks later creates the 31st active day: only the oldest day goes.
+        let wake = base + 300 * DAY;
+        store
+            .upsert_team_message(&tmate_domain::TeamMessage {
+                id: "team-days-wake".into(),
+                team_id: "team-days".into(),
+                created_at_ms: wake,
+                ..Default::default()
+            })
+            .unwrap();
+        let pruned = store
+            .prune_team_messages(
+                now,
+                TEAM_MESSAGE_RETENTION_ACTIVE_DAYS,
+                TEAM_MESSAGE_MAX_PER_TEAM,
+            )
+            .unwrap();
+        assert_eq!(pruned.expired, 2);
+        let mut expected = stamps[2..].to_vec();
+        expected.push(wake);
+        assert_eq!(team_message_stamps(&store, "team-days"), expected);
+    }
+
+    #[test]
+    fn prune_team_messages_caps_each_team_by_trimming_the_oldest() {
+        let store = Store::open_in_memory().unwrap();
+        for team in ["team-cap", "team-small"] {
+            store
+                .upsert_team(&tmate_domain::Team {
+                    id: team.into(),
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        let day0 = 20_000 * 86_400_000_i64;
+        let stamps: Vec<i64> = (0..8).map(|i| day0 + i * 1_000).collect();
+        seed_team_messages(&store, "team-cap", &stamps);
+        seed_team_messages(&store, "team-small", &stamps[..3]);
+        let pruned = store.prune_team_messages(day0, 30, 5).unwrap();
+        assert_eq!(pruned.over_cap, 3);
+        assert_eq!(
+            team_message_stamps(&store, "team-cap"),
+            stamps[3..].to_vec()
+        );
+        assert_eq!(
+            team_message_stamps(&store, "team-small"),
+            stamps[..3].to_vec()
+        );
+    }
+
+    #[test]
+    fn prune_team_messages_drops_orphans_after_the_grace_period_only() {
+        let store = Store::open_in_memory().unwrap();
+        store
+            .upsert_team(&tmate_domain::Team {
+                id: "team-live".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let now = 20_000 * 86_400_000_i64;
+        let old = now - TEAM_MESSAGE_ORPHAN_GRACE_MS - 1;
+        let fresh = now - 1_000;
+        seed_team_messages(&store, "team-live", &[old]);
+        seed_team_messages(&store, "team-gone", &[old]);
+        // Replicated before its Team row arrived: still inside the grace window.
+        seed_team_messages(&store, "team-pending", &[fresh]);
+        let pruned = store
+            .prune_team_messages(
+                now,
+                TEAM_MESSAGE_RETENTION_ACTIVE_DAYS,
+                TEAM_MESSAGE_MAX_PER_TEAM,
+            )
+            .unwrap();
+        assert_eq!(pruned.orphaned, 1);
+        assert!(team_message_stamps(&store, "team-gone").is_empty());
+        assert_eq!(team_message_stamps(&store, "team-live"), vec![old]);
+        assert_eq!(team_message_stamps(&store, "team-pending"), vec![fresh]);
     }
 
     #[test]
