@@ -1287,7 +1287,12 @@ mod tests {
         stop.store(true, std::sync::atomic::Ordering::SeqCst);
         let seen = launcher.join().unwrap();
         for s in &seen {
+            // Windows listens on a fresh per-activation pipe, never the base name; Unix listens
+            // on the fixed base socket itself.
+            #[cfg(windows)]
             assert_ne!(s, &base, "the never-listened base is never injected");
+            #[cfg(unix)]
+            assert_eq!(s, &base, "Unix injects the fixed listening socket");
             assert!(
                 endpoints.contains(s),
                 "{s} was not an activation's endpoint"
