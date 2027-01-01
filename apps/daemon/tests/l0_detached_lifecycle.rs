@@ -348,6 +348,72 @@ impl Drop for TestEnv {
     }
 }
 
+/// Change one digit that BUILD_VERSION (`<semver+sha> (<time>)`) and FULL_VERSION
+/// (`<semver+sha> (<profile>, <time>)`) share: the last digit of the build time, or of the
+/// semver/sha prefix when the time has none, never the profile that `--version` parsing strips.
+fn patch_version_pair(build: &str, full: &str) -> (String, String) {
+    let open = build
+        .rfind(" (")
+        .expect("BUILD_VERSION has a `(<time>)` suffix");
+    let (prefix, time) = (&build[..open], &build[open + 2..build.len() - 1]);
+    assert!(
+        build.ends_with(')') && full.starts_with(prefix) && full.ends_with(&format!(", {time})"))
+    );
+    let flip = |b: &mut u8| *b = if *b == b'9' { b'8' } else { b'9' };
+    let (mut b, mut f) = (build.as_bytes().to_vec(), full.as_bytes().to_vec());
+    if let Some(i) = time.bytes().rposition(|c| c.is_ascii_digit()) {
+        let from_end = time.len() + 1 - i;
+        let (bl, fl) = (b.len(), f.len());
+        flip(&mut b[bl - from_end]);
+        flip(&mut f[fl - from_end]);
+    } else {
+        let i = prefix
+            .bytes()
+            .rposition(|c| c.is_ascii_digit())
+            .expect("semver has a digit");
+        flip(&mut b[i]);
+        flip(&mut f[i]);
+    }
+    (String::from_utf8(b).unwrap(), String::from_utf8(f).unwrap())
+}
+
+/// Mirror of `release.rs` `parse_binary_version_output`'s profile strip
+/// (`<v> (<profile>, <time>)` -> `<v> (<time>)`).
+#[cfg(test)]
+fn strip_profile(full: &str) -> String {
+    match full.rfind(" (") {
+        Some(open) if full.ends_with(')') => {
+            match full[open + 2..full.len() - 1].split_once(", ") {
+                Some((_, time)) => format!("{} ({})", &full[..open], time.trim()),
+                None => full.to_string(),
+            }
+        }
+        _ => full.to_string(),
+    }
+}
+
+#[test]
+fn version_pair_patch_edits_only_the_shared_part() {
+    for (build, full) in [
+        ("0.4.0 (ci)", "0.4.0 (release2, ci)"),
+        ("0.4.0+abc1234 (ci)", "0.4.0+abc1234 (release2, ci)"),
+        (
+            "0.4.0 (2027-01-01 14:48Z)",
+            "0.4.0 (release2, 2027-01-01 14:48Z)",
+        ),
+        (
+            "0.4.9+61d9f68-dirty (2027-01-01 14:49Z)",
+            "0.4.9+61d9f68-dirty (debug, 2027-01-01 14:49Z)",
+        ),
+    ] {
+        assert_eq!(strip_profile(full), build);
+        let (b, f) = patch_version_pair(build, full);
+        assert_ne!(b, build, "{build}");
+        assert_eq!((b.len(), f.len()), (build.len(), full.len()));
+        assert_eq!(strip_profile(&f), b, "{build} / {full}");
+    }
+}
+
 fn make_version_patched_candidate_dir(
     root: &Path,
     src_tmated: &Path,
@@ -359,31 +425,47 @@ fn make_version_patched_candidate_dir(
     let dst = cand_dir.join(exe_name("tmated"));
     let mut bytes = std::fs::read(src_tmated).expect("read original tmated");
 
-    // Patch the embedded BUILD_VERSION string in-place (same exact byte length so PE/ELF
-    // layout and Rust &str slices stay valid without needing a second Cargo target dir).
-    let orig_ver = tmate_domain::BUILD_VERSION.as_bytes();
-    assert!(!orig_ver.is_empty(), "BUILD_VERSION must be non-empty");
-    let mut patched_ver = orig_ver.to_vec();
-    let last = patched_ver.last_mut().unwrap();
-    *last = if *last == b'9' { b'8' } else { b'9' };
-    let cand_ver = String::from_utf8(patched_ver.clone()).expect("valid UTF-8 version");
+    // Patch the embedded version strings in-place (same exact byte length so PE/ELF layout and
+    // Rust &str slices stay valid without needing a second Cargo target dir). Both the L0
+    // `app_version` (BUILD_VERSION) and `--version` (FULL_VERSION) get the same shared digit
+    // changed, so the upgrade's probed target version is exactly what the candidate reports even
+    // for a build without a `+<sha>` token to fall back on.
+    let (patched_build, patched_full) =
+        patch_version_pair(tmate_domain::BUILD_VERSION, tmate_domain::FULL_VERSION);
+    let (orig_ver, patched_ver) = (
+        tmate_domain::BUILD_VERSION.as_bytes(),
+        patched_build.as_bytes(),
+    );
+    let (orig_full, patched_full) = (
+        tmate_domain::FULL_VERSION.as_bytes(),
+        patched_full.as_bytes(),
+    );
+    let cand_ver = patched_build.clone();
     assert_ne!(cand_ver, tmate_domain::BUILD_VERSION);
 
-    let mut replacements = 0usize;
-    let mut i = 0usize;
-    while i + orig_ver.len() <= bytes.len() {
-        if &bytes[i..i + orig_ver.len()] == orig_ver {
-            bytes[i..i + orig_ver.len()].copy_from_slice(&patched_ver);
-            replacements += 1;
-            i += orig_ver.len();
-        } else {
-            i += 1;
+    let mut replace_all = |from: &[u8], to: &[u8]| {
+        let mut replacements = 0usize;
+        let mut i = 0usize;
+        while i + from.len() <= bytes.len() {
+            if &bytes[i..i + from.len()] == from {
+                bytes[i..i + from.len()].copy_from_slice(to);
+                replacements += 1;
+                i += from.len();
+            } else {
+                i += 1;
+            }
         }
-    }
+        replacements
+    };
     assert!(
-        replacements > 0,
+        replace_all(orig_ver, patched_ver) > 0,
         "expected embedded BUILD_VERSION '{}' in tmated binary",
         tmate_domain::BUILD_VERSION
+    );
+    assert!(
+        replace_all(orig_full, patched_full) > 0,
+        "expected embedded FULL_VERSION '{}' in tmated binary",
+        tmate_domain::FULL_VERSION
     );
 
     // Also append harmless trailing marker bytes for distinct size.

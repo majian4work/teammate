@@ -1,6 +1,6 @@
 use std::env;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -46,22 +46,55 @@ fn emit_git_rerun_hints() {
     println!("cargo:rerun-if-env-changed=TMATE_BUILD_PROFILE");
     println!("cargo:rerun-if-env-changed=TMATE_BUILD_TIME");
 
-    let Some(head_rel) = git_stdout(&["rev-parse", "--git-path", "HEAD"]) else {
-        return;
-    };
-    let head_path = PathBuf::from(&head_rel);
+    // Fall back to the filesystem when `git` itself fails: a build script that emits no
+    // `rerun-if-changed` is never re-run, which would freeze a one-off sha-less version forever.
+    let (head_path, common_dir) =
+        match git_stdout(&["rev-parse", "--git-path", "HEAD"]).map(PathBuf::from) {
+            Some(head) => (head, None),
+            None => match fs_git_dirs() {
+                Some((git_dir, common)) => (git_dir.join("HEAD"), Some(common)),
+                None => return,
+            },
+        };
     if head_path.exists() {
         println!("cargo:rerun-if-changed={}", head_path.display());
         if let Ok(head_contents) = fs::read_to_string(&head_path)
             && let Some(ref_name) = head_contents.trim().strip_prefix("ref: ")
-            && let Some(ref_rel) = git_stdout(&["rev-parse", "--git-path", ref_name.trim()])
         {
-            let ref_path = Path::new(&ref_rel);
-            if ref_path.exists() {
+            let ref_path = match &common_dir {
+                Some(common) => Some(common.join(ref_name.trim())),
+                None => {
+                    git_stdout(&["rev-parse", "--git-path", ref_name.trim()]).map(PathBuf::from)
+                }
+            };
+            if let Some(ref_path) = ref_path
+                && ref_path.exists()
+            {
                 println!("cargo:rerun-if-changed={}", ref_path.display());
             }
         }
     }
+}
+
+/// `(git_dir, common_dir)` of the checkout containing this crate, found without running `git`
+/// (a linked worktree's `.git` file points at its git dir, whose `commondir` holds the refs).
+fn fs_git_dirs() -> Option<(PathBuf, PathBuf)> {
+    let manifest = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR")?);
+    for dir in manifest.ancestors() {
+        let dot_git = dir.join(".git");
+        if dot_git.is_dir() {
+            return Some((dot_git.clone(), dot_git));
+        }
+        if dot_git.is_file() {
+            let raw = fs::read_to_string(&dot_git).ok()?;
+            let git_dir = dir.join(raw.trim().strip_prefix("gitdir:")?.trim());
+            let common = fs::read_to_string(git_dir.join("commondir"))
+                .map(|c| git_dir.join(c.trim()))
+                .unwrap_or_else(|_| git_dir.clone());
+            return Some((git_dir, common));
+        }
+    }
+    None
 }
 
 fn main() {
