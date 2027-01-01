@@ -2198,20 +2198,22 @@ mod tests {
         );
 
         // Flipping the ELF/PE architecture field must be rejected without executing.
-        let mut wrong_arch_bytes = std::fs::read(&valid_desktop).expect("read desktop bytes");
-        #[cfg(all(unix, not(target_os = "macos")))]
-        {
-            // Flip e_machine (offset 18..20) to an incompatible architecture (EM_SPARC = 2).
-            wrong_arch_bytes[18..20].copy_from_slice(&2u16.to_le_bytes());
-        }
-        #[cfg(windows)]
-        {
-            let e_lfanew =
-                u32::from_le_bytes(wrong_arch_bytes[60..64].try_into().unwrap()) as usize;
-            wrong_arch_bytes[e_lfanew + 4..e_lfanew + 6].copy_from_slice(&0x014cu16.to_le_bytes());
-        }
+        // Mach-O candidates are only header-checked, so macOS has no architecture case.
         #[cfg(any(windows, all(unix, not(target_os = "macos"))))]
         {
+            let mut wrong_arch_bytes = std::fs::read(&valid_desktop).expect("read desktop bytes");
+            #[cfg(all(unix, not(target_os = "macos")))]
+            {
+                // Flip e_machine (offset 18..20) to an incompatible architecture (EM_SPARC = 2).
+                wrong_arch_bytes[18..20].copy_from_slice(&2u16.to_le_bytes());
+            }
+            #[cfg(windows)]
+            {
+                let e_lfanew =
+                    u32::from_le_bytes(wrong_arch_bytes[60..64].try_into().unwrap()) as usize;
+                wrong_arch_bytes[e_lfanew + 4..e_lfanew + 6]
+                    .copy_from_slice(&0x014cu16.to_le_bytes());
+            }
             let wrong_arch = tmp.path().join("wrong-arch-desktop");
             std::fs::write(&wrong_arch, &wrong_arch_bytes).expect("write wrong arch");
             let err = verify_candidate_binary(desktop_name, &wrong_arch)
