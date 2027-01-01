@@ -1083,6 +1083,21 @@ impl TermGrid {
             if right_len > scan_cols / 2 {
                 continue;
             }
+            // A TUI frame's right border (alone or next to status text, e.g. Copilot / Claude
+            // input boxes) is not a prompt: moving it strands a copy the app never erases.
+            // Judge only the right segment so a box-drawn *left* prompt keeps its RPROMPT.
+            // Styled (e.g. background-filled) spaces after an ASCII `|` border still end at it.
+            let ends_with_pipe = (right_start..=last_non_empty)
+                .rev()
+                .map(|c| row[Column(c)].c)
+                .find(|&ch| ch != ' ' && ch != '\0')
+                == Some('|');
+            let seg_chars: Vec<char> = (right_start..=last_non_empty)
+                .map(|c| row[Column(c)].c)
+                .collect();
+            if right_segment_has_frame_border(&seg_chars) || ends_with_pipe {
+                continue;
+            }
 
             // Find the end of left-side content before the gap.
             let left_end = (0..right_start)
@@ -1563,6 +1578,57 @@ fn extract_last_osc7_path(bytes: &[u8]) -> Option<String> {
     last
 }
 
+/// Whether a right segment (its cell characters) draws a frame border rather than a prompt.
+/// Any Box Drawing character (U+2500–U+257F) is a border. A run of Block Elements
+/// (U+2580–U+259F) holding a half block TUIs use as a thick frame edge (`▀` `▄` `▌` `▐`) is a
+/// border unless it is a gauge: a run followed (spaces allowed) by a digit (`▄50%`, `▄ 50%`,
+/// `▄▄50%`) or preceded by `%` (`50%▌`). Half-block runs at both ends wrapping other content
+/// (`▌ok▐`, `▌50%▐`) frame it. Other Block Elements alone are gauges (`▇83%`), and so is a
+/// run mixing a half block with eighth-level samples (`▁▃▄▅▇`, `▊▌▎`): a level bar whose
+/// half-height sample is just one of its levels.
+fn right_segment_has_frame_border(seg: &[char]) -> bool {
+    let is_block = |ch: char| ('\u{2580}'..='\u{259f}').contains(&ch);
+    let is_half = |ch: char| matches!(ch, '▀' | '▄' | '▌' | '▐');
+    let is_space = |ch: char| ch == ' ' || ch == '\0';
+    // Lower / left eighth blocks other than the half blocks themselves.
+    let is_level = |ch: char| {
+        (('\u{2581}'..='\u{2587}').contains(&ch) || ('\u{2589}'..='\u{258f}').contains(&ch))
+            && !is_half(ch)
+    };
+    if seg.iter().any(|ch| ('\u{2500}'..='\u{257f}').contains(ch)) {
+        return true;
+    }
+    let Some(first) = seg.iter().position(|&ch| !is_space(ch)) else {
+        return false;
+    };
+    let last = seg.iter().rposition(|&ch| !is_space(ch)).unwrap_or(first);
+    let mut runs = Vec::new();
+    let mut i = first;
+    while i <= last {
+        if is_block(seg[i]) {
+            let start = i;
+            while i <= last && is_block(seg[i]) {
+                i += 1;
+            }
+            let run = &seg[start..i];
+            if run.iter().any(|&ch| is_half(ch)) && !run.iter().any(|&ch| is_level(ch)) {
+                runs.push(start..i);
+            }
+        } else {
+            i += 1;
+        }
+    }
+    let wraps = runs.len() >= 2
+        && runs.first().is_some_and(|r| r.start == first)
+        && runs.last().is_some_and(|r| r.end == last + 1);
+    wraps
+        || runs.iter().any(|run| {
+            let after = seg[run.end..=last].iter().find(|&&ch| !is_space(ch));
+            let before = seg[first..run.start].iter().rfind(|&&ch| !is_space(ch));
+            !(after.is_some_and(|ch| ch.is_ascii_digit()) || before == Some(&'%'))
+        })
+}
+
 fn is_blank_default_cell(cell: &Cell) -> bool {
     (cell.c == ' ' || cell.c == '\0')
         && cell.bg == Color::Named(NamedColor::Background)
@@ -1745,6 +1811,203 @@ mod tests {
                 && !narrow1.contains('\u{e0b2}')
                 && !narrow1.contains('\u{e0b4}'),
             "orphaned Powerline glyph leaked after extreme shrink: row0={narrow0:?}, row1={narrow1:?}"
+        );
+    }
+
+    fn row_text(grid: &TermGrid, row: usize) -> String {
+        let (rows, _) = grid.snapshot_rows();
+        rows[row].runs.iter().map(|r| r.text.as_str()).collect()
+    }
+
+    #[test]
+    fn resize_never_moves_box_borders_like_a_right_prompt() {
+        let mut grid = TermGrid::new(60, 8);
+        let inner = 58;
+        grid.feed(format!("╭{}╮\r\n", "─".repeat(inner)).as_bytes());
+        grid.feed(format!("│ > ask{}│\r\n", " ".repeat(inner - 6)).as_bytes());
+        grid.feed(format!("| ascii{}|\r\n", " ".repeat(inner - 6)).as_bytes());
+        grid.feed(format!("╰{}╯\r\n", "─".repeat(inner)).as_bytes());
+        for cols in [80, 60] {
+            grid.resize(cols, 8);
+            for row in 0..4 {
+                let text = row_text(&grid, row);
+                assert_eq!(
+                    text.trim_end().chars().count(),
+                    60,
+                    "border moved at {cols} cols, row {row}: {text:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn resize_keeps_right_prompt_after_box_drawn_left_prompt() {
+        let mut grid = TermGrid::new(120, 12);
+        grid.feed(
+            "┌─ git st\x1b[110G\x1b[34m\u{e0b2}\x1b[44;37m 0s \x1b[0;34m\u{e0b4}\x1b[0m\r\n"
+                .as_bytes(),
+        );
+        grid.feed(b"On branch main\r\n");
+        grid.resize(80, 12);
+        let row0 = row_text(&grid, 0);
+        assert!(
+            row0.starts_with("┌─ git st") && row0.contains("\u{e0b2} 0s \u{e0b4}"),
+            "right prompt split from a box-drawn left prompt: {row0:?}"
+        );
+        assert!(row_text(&grid, 1).starts_with("On branch main"));
+    }
+
+    #[test]
+    fn resize_realigns_right_prompt_with_block_element_gauge() {
+        let mut grid = TermGrid::new(120, 12);
+        grid.feed("~/repo ❯\x1b[112G\x1b[32m▇83%\x1b[0m\r\n".as_bytes());
+        grid.feed(b"On branch main\r\n");
+        grid.resize(80, 12);
+        let row0 = row_text(&grid, 0);
+        assert!(
+            row0.starts_with("~/repo ❯") && row0.trim_end().ends_with("▇83%"),
+            "Block Elements gauge RPROMPT treated as a box border: {row0:?}"
+        );
+        assert!(row_text(&grid, 1).starts_with("On branch main"));
+    }
+
+    #[test]
+    fn resize_realigns_right_prompt_with_half_block_gauge() {
+        // Drawn from col 112 of 120: its right pad is kept on resize.
+        for gauge in [
+            "▄50%",
+            "▀12%",
+            "▐7%",
+            "50%▌",
+            "▇83%",
+            "▄ 50%",
+            "▄▄50%",
+            "50% ▌",
+            "▁▃▅▇",
+            "▁▃▄▅▇",
+            "▇▅▄▃▁",
+            "▄▆▄▂",
+            "▊▌▎",
+        ] {
+            let mut grid = TermGrid::new(120, 12);
+            grid.feed(format!("~/repo ❯\x1b[112G\x1b[32m{gauge}\x1b[0m\r\n").as_bytes());
+            grid.feed(b"On branch main\r\n");
+            let end = 111 + gauge.chars().count();
+            grid.resize(80, 12);
+            let row0 = row_text(&grid, 0);
+            assert!(
+                row0.starts_with("~/repo ❯")
+                    && row0.trim_end().ends_with(gauge)
+                    && row0.trim_end().chars().count() == end - 40,
+                "{gauge:?} gauge RPROMPT not realigned on shrink: {row0:?}"
+            );
+            assert!(row_text(&grid, 1).starts_with("On branch main"));
+            grid.resize(120, 12);
+            let wide = row_text(&grid, 0);
+            assert!(
+                wide.trim_end().ends_with(gauge) && wide.trim_end().chars().count() == end,
+                "{gauge:?} gauge RPROMPT not right-aligned after widening: {wide:?}"
+            );
+
+            let mut grid = TermGrid::new(120, 12);
+            grid.feed(format!("~/repo ❯\x1b[112G\x1b[32m{gauge}\x1b[0m\r\n").as_bytes());
+            grid.resize(140, 12);
+            let wide = row_text(&grid, 0);
+            assert!(
+                wide.starts_with("~/repo ❯")
+                    && wide.trim_end().ends_with(gauge)
+                    && wide.trim_end().chars().count() == end + 20,
+                "{gauge:?} gauge RPROMPT not right-aligned on direct widening: {wide:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn resize_keeps_half_block_frame_runs_in_place() {
+        // Half-block frame edges: a bare run (top/bottom edge) and a side edge beside text
+        // separated by a space, drawn at 60 cols.
+        for seg in ["▀▀▀▀▀▀", "▄▄▄▄▄▄", "▌ ok ▐", "▐▀▀▀▌", "▌ok▐", "▌50%▐"]
+        {
+            let mut grid = TermGrid::new(60, 6);
+            grid.feed(format!("left panel\x1b[53G{seg}").as_bytes());
+            grid.resize(80, 6);
+            grid.feed(b"\x1b[1;60H\x1b[1K");
+            let row0 = row_text(&grid, 0);
+            assert!(
+                row0.trim().is_empty(),
+                "stale {seg:?} half-block frame left after 60->80: {row0:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn resize_tells_mixed_height_bars_from_pure_half_block_runs_at_60_to_80() {
+        // Drawn from col 53 of 60: a height bar mixing eighth-level blocks with a half-height
+        // sample keeps its right pad like an RPROMPT, while a pure half-block run of the same
+        // width is a frame edge and stays in place.
+        for (seg, frame) in [
+            ("▁▃▄▅▇", false),
+            ("▄▆▄▂", false),
+            ("▀▀▀▀▀▀", true),
+            ("▄▄▄▄▄▄", true),
+        ] {
+            let mut grid = TermGrid::new(60, 6);
+            grid.feed(format!("~/repo ❯\x1b[53G{seg}").as_bytes());
+            let end = 52 + seg.chars().count();
+            grid.resize(80, 6);
+            let row0 = row_text(&grid, 0);
+            let want = if frame { end } else { end + 20 };
+            assert!(
+                row0.starts_with("~/repo ❯")
+                    && row0.trim_end().ends_with(seg)
+                    && row0.trim_end().chars().count() == want,
+                "{seg:?} (frame: {frame}) misplaced after 60->80: {row0:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn resize_keeps_pipe_border_before_styled_spaces_in_place() {
+        // An ASCII `|` right border followed by background-filled padding, drawn at 60 cols.
+        let mut grid = TermGrid::new(60, 6);
+        grid.feed(b"left panel\x1b[50Gstatus |\x1b[44m  \x1b[0m");
+        grid.resize(80, 6);
+        grid.feed(b"\x1b[1;60H\x1b[1K");
+        let row0 = row_text(&grid, 0);
+        assert!(
+            row0.trim().is_empty(),
+            "stale `|` border left after the app erased its old area: {row0:?}"
+        );
+    }
+
+    #[test]
+    fn resize_keeps_half_block_borders_in_place() {
+        // Half-block frame edges drawn at 60 cols must not be realigned like an RPROMPT.
+        for border in ['▐', '▌', '▀', '▄'] {
+            let mut grid = TermGrid::new(60, 6);
+            grid.feed(format!("left panel\x1b[53Gstatus {border}").as_bytes());
+            grid.resize(80, 6);
+            grid.feed(b"\x1b[1;60H\x1b[1K");
+            let row0 = row_text(&grid, 0);
+            assert!(
+                row0.trim().is_empty(),
+                "stale {border:?} half-block border left after 60->80: {row0:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn resize_keeps_status_text_with_right_border_in_place() {
+        // A TUI row whose right segment mixes status text and a border, drawn at 60 cols.
+        let mut grid = TermGrid::new(60, 6);
+        grid.feed("left panel\x1b[53G状态 ┃".as_bytes());
+        grid.resize(80, 6);
+        // The app repaints for the old geometry: erase columns 1..=60 of that row.
+        grid.feed(b"\x1b[1;60H\x1b[1K");
+        let row0 = row_text(&grid, 0);
+        assert!(
+            row0.trim().is_empty(),
+            "stale status/border left after the app erased its old area: {row0:?}"
         );
     }
 
