@@ -562,17 +562,27 @@ async fn consumer_merges_two_providers_routes_by_key_and_fails_fast_when_one_dro
     let from_c = agent_request(&mut stream, &sign_request(K_C)).await;
     assert!(from_c.windows(10).any(|w| w == b"sig-from-c"), "{from_c:?}");
 
-    // C becomes unreachable (address no longer answers) while still marked online.
-    let mut rec_c = pair
+    // C's address stops answering while B may still list it as online. C must really go away:
+    // merely rewriting B's stored address is healed by C's next heartbeat/gossip.
+    let addr_c = pair
         .engine_b
         .store
         .list_servers()
         .unwrap()
         .into_iter()
         .find(|s| s.node_id.as_deref() == Some(engine_c.node_id.as_str()))
+        .and_then(|s| s.mesh_addr)
         .unwrap();
-    rec_c.mesh_addr = Some("127.0.0.1:1".into());
-    pair.engine_b.store.upsert_server(&rec_c).unwrap();
+    client_c.shutdown_daemon().await.unwrap();
+    let mut gone = false;
+    for _ in 0..100 {
+        if tokio::net::TcpStream::connect(&addr_c).await.is_err() {
+            gone = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(gone, "provider C's mesh listener must close on shutdown");
 
     let started = std::time::Instant::now();
     let failed = agent_request(&mut stream, &sign_request(K_C)).await;

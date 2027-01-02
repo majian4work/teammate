@@ -2207,22 +2207,26 @@ mod tests {
         let (_, _, d_total, _) = read(&mut d, a_off2).await;
         assert_eq!(d_total, None, "nothing changed since the live offset");
 
-        // A trailing probe consumed by reader A is still delivered once to reader B.
+        // A trailing probe consumed by reader A is still delivered once to reader B. macOS has
+        // no process-tree agent scan, so a scan never completes there.
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
         {
-            let mut st = host.state.lock().unwrap();
-            let now = std::time::Instant::now();
-            st.last_os_probe = Some(now - Duration::from_secs(1));
-            st.trailing_probe_due = Some(now - Duration::from_millis(1));
+            {
+                let mut st = host.state.lock().unwrap();
+                let now = std::time::Instant::now();
+                st.last_os_probe = Some(now - Duration::from_secs(1));
+                st.trailing_probe_due = Some(now - Duration::from_millis(1));
+            }
+            let (_, _, _, a_checked) = read(&mut a, a_off2).await;
+            assert!(a_checked, "reader A ran the trailing agent scan");
+            let (_, _, _, b_checked) = read(&mut b, a_off2).await;
+            assert!(
+                b_checked,
+                "reader B missed the agent scan reader A triggered"
+            );
+            let (_, _, _, b_again) = read(&mut b, a_off2).await;
+            assert!(!b_again, "an agent scan is delivered to a reader only once");
         }
-        let (_, _, _, a_checked) = read(&mut a, a_off2).await;
-        assert!(a_checked, "reader A ran the trailing agent scan");
-        let (_, _, _, b_checked) = read(&mut b, a_off2).await;
-        assert!(
-            b_checked,
-            "reader B missed the agent scan reader A triggered"
-        );
-        let (_, _, _, b_again) = read(&mut b, a_off2).await;
-        assert!(!b_again, "an agent scan is delivered to a reader only once");
         host.terminate();
     }
 
@@ -2314,14 +2318,24 @@ mod tests {
             st.trailing_probe_due = Some(now - Duration::from_millis(1));
         }
         let mut first = connect_l2(&host).await;
-        match timed_read(&mut first, end, None).await.0 {
-            RunnerResponse::Output {
-                detected_agent_checked,
-                ..
-            } => assert!(detected_agent_checked, "trailing probe ran a complete scan"),
-            other => panic!("unexpected response: {other:?}"),
+        let (first_resp, _) = timed_read(&mut first, end, None).await;
+        // macOS has no process-tree agent scan, so the trailing probe never completes there.
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        {
+            match first_resp {
+                RunnerResponse::Output {
+                    detected_agent_checked,
+                    ..
+                } => assert!(detected_agent_checked, "trailing probe ran a complete scan"),
+                other => panic!("unexpected response: {other:?}"),
+            }
+            assert!(host.state.lock().unwrap().last_agent_probe.is_some());
         }
-        assert!(host.state.lock().unwrap().last_agent_probe.is_some());
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        assert!(
+            matches!(first_resp, RunnerResponse::Output { .. }),
+            "unexpected response: {first_resp:?}"
+        );
         for i in 0..3 {
             let mut conn = connect_l2(&host).await;
             let (resp, elapsed) = timed_read(&mut conn, end, Some(300)).await;
