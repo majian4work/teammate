@@ -424,6 +424,17 @@ impl TlsMeshTransport {
         }
     }
 
+    /// Opens a fresh mTLS stream (never pooled) without sending anything, returning it with
+    /// the verified server `NodeId`. Used by the Epoch 2 first-frame exchange
+    /// (`docs/design/EPOCH2.md` §8), which writes its own Hello.
+    pub async fn connect_stream(
+        &self,
+        peer_addr: &str,
+        expected_node_id: Option<&str>,
+    ) -> Result<(ClientTlsStream<TcpStream>, String), MeshTransportError> {
+        self.connect_fresh(peer_addr, expected_node_id).await
+    }
+
     async fn connect_fresh(
         &self,
         peer_addr: &str,

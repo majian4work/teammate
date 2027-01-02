@@ -698,7 +698,11 @@ const FRAME_FORBIDDEN: &[&str] = &["generated", "prost"];
 #[test]
 fn epoch2_hello_and_frame_never_reference_business_layers() {
     let dir = crate_dir().join("src").join("epoch2");
-    for (file, forbidden) in [("hello.rs", HELLO_FORBIDDEN), ("frame.rs", FRAME_FORBIDDEN)] {
+    for (file, forbidden) in [
+        ("hello.rs", HELLO_FORBIDDEN),
+        ("cross_epoch.rs", HELLO_FORBIDDEN),
+        ("frame.rs", FRAME_FORBIDDEN),
+    ] {
         let source = fs::read_to_string(dir.join(file)).unwrap();
         let found = epoch2_plane_references(&source, forbidden);
         assert!(found.is_empty(), "src/epoch2/{file}: {found:?}");

@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Run the Epoch 1 cross-version compatibility matrix (`apps/daemon/tests/compat_matrix.rs`)
-# against every baseline listed in `.github/ci/compat-baselines.toml` (or a specific baseline id).
+# against every baseline listed in `.github/ci/compat-baselines.toml` (or a specific baseline id),
+# followed by the Epoch 2 cross-epoch handshake (`apps/daemon/tests/cross_epoch.rs`).
+# Extra cargo test args apply to `compat_matrix` only.
 #
 # Usage:
 #   .github/ci/run-compat-matrix.sh [--baseline <id>] [-- <extra cargo test args>]
@@ -98,5 +100,9 @@ while IFS=$'\t' read -r BASELINE_ID GIT_REF RELEASE_TAG; do
     TMATE_COMPAT_OLD_BIN_DIR="$OLD_BIN_DIR" \
     TMATE_COMPAT_NEW_BIN_DIR="$NEW_BIN_DIR" \
       cargo test -p tmated --test compat_matrix -- --ignored --nocapture --test-threads=1 ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
+    # Epoch 2 first-frame handshake against the same Epoch 1 binaries (EPOCH2.md §8).
+    TMATE_COMPAT_BASELINE_ID="$BASELINE_ID" \
+    TMATE_COMPAT_OLD_BIN_DIR="$OLD_BIN_DIR" \
+      cargo test -p tmated --test cross_epoch -- --ignored --nocapture --test-threads=1
   )
 done <<< "$BASELINES"

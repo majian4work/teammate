@@ -459,6 +459,9 @@ a short deadline. Then:
 - Mesh records the peer as `ServerStatus::Foreign` with the reported version when
   available. The only offered action is **Reinstall via SSH** (§6). Mesh never tries to
   upgrade a Foreign peer.
+- Released Epoch 1 nodes keep probing a paired peer they mark Foreign on their fixed 15 s
+  anti-entropy tick (a few dials per tick) so they notice a reinstall. Each probe gets one
+  rejection; the Epoch 2 side adds no retries of its own.
 - Epoch 2 `tmated` refuses Epoch 1 runners (§6 step 2) with the same rule. It never
   kills the old runner.
 - A cross-epoch probe never carries a join token and never changes pairing or trust
@@ -657,14 +660,14 @@ handling.
 | E2-02 | **`proto/` schema skeleton** (§5): `crates/protocol/proto/teammate/{l1,l2,l3}/v1/` with envelopes, open enums, reserved-number policy and committed `src/generated/`; L0 stays in `src/l0.rs` | Linux | E2-01 | `buf lint`, accepted initial schemas as the `buf breaking` baseline, L0/L2 isolation guards ported to generated code |
 | E2-03 | **Frames** (§2, §8 Hello shape): (a) minimal JSON L0 Hello/Ack carrying `epoch = 2` in the frozen Epoch-1-readable shape; (b) layered frame codec where L1/L2/L3 bodies are pure Protobuf, with Hello and body limits; (c) Windows named pipe ACL and Hello limits on the new codec (Windows owner) | Linux (a, b), Windows (c) | E2-02 | golden Hello/Ack JSON, golden frame bytes, split/oversize/truncated tests and fuzz corpus, Windows IPC tests with a foreign pipe client |
 | E2-04 | **L1 native Delta Push and on-demand panels** (§9, §10): (a) `teammate.l1.v1` delta catalog, revision and count- and byte-bounded history in `apps/daemon`; (b) `crates/client` typed subscription, snapshot-then-tail, Resync; (c) Desktop delta apply, removing event→snapshot and action `refresh_async`; (d) Desktop on-demand low-frequency panels (Windows owner); (e) CLI waits and `tmate watch` on typed deltas | Linux (a, b, c, e), Windows (d) | E2-03 | §9.5 and §10 tests, static no-snapshot and UI-thread guards, Computer Use on Linux (c) and Windows (d) |
-| E2-05 | **Cross-epoch rejection and SSH reinstall** (§8): Epoch 2 daemon, client, Mesh and runner classify Epoch 1 peers as Foreign from the first frame, reply once with the Epoch-1-readable rejection, never auto-spawn or pair, and offer only **Reinstall via SSH** | Linux | E2-03 | §8 tests in both directions against real Epoch 1 binaries from `.github/ci/compat-baselines.toml` (the `v0.5.0` entry included), first-frame fuzzing |
+| E2-05 | **Cross-epoch rejection and SSH reinstall** (§8): Epoch 2 daemon, client, Mesh and runner classify Epoch 1 peers as Foreign from the first frame, reply once with the Epoch-1-readable rejection, never auto-spawn or pair, and offer only **Reinstall via SSH** | Linux | E2-03 | §8 tests in both directions against real Epoch 1 binaries from `.github/ci/compat-baselines.toml` (the `v0.5.0` entry included), first-frame fuzzing. E2-05 ships the reusable first-frame module (`tmate_protocol::epoch2::cross_epoch`: `accept_first_frame` / `dial_first_frame`, `Refusal`, `Recovery`) with those real-binary tests; production listeners and dialers stay on Epoch 1 until the cutover, and wiring them through this module is a mandatory gate of E2-40 |
 
 ### Milestone 2 — remaining layers and cutover
 
 | ID | Scope (crates, sections) | Owner | Depends on | Acceptance |
 |---|---|---|---|---|
 | E2-21 | Mesh replication emits per-entity deltas (`crates/mesh-sync`, `apps/daemon`) | Linux | E2-04 | remote-owner convergence test, no snapshot fan-out |
-| E2-40 | L2 runner on Buffa with reattach and hook drain (§1.2) | Linux | E2-05 | §7 Continuity and Host boundary on both OSes |
+| E2-40 | L2 runner on Buffa with reattach and hook drain (§1.2); switches the production IPC server/client and runner attach from Epoch 1 to the E2-05 first frame (Mesh listener/dialer with E2-41) | Linux | E2-05 | §7 Continuity and Host boundary on both OSes. **Mandatory gate:** every production listener and dialer starts with `accept_first_frame` / `dial_first_frame` and follows its `Recovery`; the E2-05 real-binary tests run against the wired production entry points instead of in-test helpers |
 | E2-41 | L3 Mesh data plane and opaque forwarding (§3) | Linux | E2-21 | §7 Mixed versions |
 | E2-50 | Storage conversion and cutover tooling (§4, §6) | Linux | E2-40, E2-41 | failed-conversion and restore rehearsal |
 | E2-51 | Cross-platform cutover rehearsal and cost comparison against E2-00 | Windows + Linux | all | §7 Recovery and Cost on both OSes |
