@@ -15,7 +15,7 @@ use tokio::io::DuplexStream;
 use super::l1_server::{CoreSnapshotSource, L1ServerIdentity, serve_l1_connection};
 use crate::{DaemonConfig, TmatedEngine, new_id};
 
-async fn engine(tag: &str) -> (Arc<TmatedEngine>, tempfile::TempDir) {
+pub(super) async fn engine(tag: &str) -> (Arc<TmatedEngine>, tempfile::TempDir) {
     let dir = tempfile::tempdir().expect("tempdir");
     let cfg = DaemonConfig {
         data_dir: dir.path().join("data"),
@@ -43,7 +43,7 @@ async fn engine(tag: &str) -> (Arc<TmatedEngine>, tempfile::TempDir) {
     (eng, dir)
 }
 
-async fn call(engine: &TmatedEngine, request: ClientRequest) -> ClientResponse {
+pub(super) async fn call(engine: &TmatedEngine, request: ClientRequest) -> ClientResponse {
     engine
         .handle_request(ClientEnvelope {
             protocol_version: PROTOCOL_VERSION,
@@ -59,10 +59,10 @@ fn offer() -> Offer {
 }
 
 /// An Epoch 2 client following the engine's stream from a snapshot.
-struct Probe {
+pub(super) struct Probe {
     engine: Arc<TmatedEngine>,
     client: L1Client<DuplexStream>,
-    mirror: CoreMirror,
+    pub(super) mirror: CoreMirror,
 }
 
 /// A client connected to the engine's Epoch 2 L1 server.
@@ -80,7 +80,7 @@ async fn connect(engine: &Arc<TmatedEngine>) -> L1Client<DuplexStream> {
 }
 
 impl Probe {
-    async fn attach(engine: &Arc<TmatedEngine>) -> Self {
+    pub(super) async fn attach(engine: &Arc<TmatedEngine>) -> Self {
         let mut client = connect(engine).await;
         let snapshot = client.get_core_snapshot().await.expect("snapshot");
         client
@@ -95,7 +95,7 @@ impl Probe {
     }
 
     /// Publishes everything committed so far and returns the deltas it produced.
-    async fn drain(&mut self) -> Vec<Event> {
+    pub(super) async fn drain(&mut self) -> Vec<Event> {
         self.engine.epoch2.flush(&self.engine);
         let target = self.engine.epoch2.hub().current_revision();
         let mut events = Vec::new();
@@ -117,20 +117,20 @@ impl Probe {
     }
 
     /// The owner's state as a fresh snapshot would show it.
-    fn owner(&self) -> CoreMirror {
+    pub(super) fn owner(&self) -> CoreMirror {
         CoreMirror::from_snapshot(&self.engine.epoch2.snapshot(&self.engine).snapshot)
     }
 }
 
 /// Deltas other than the daemon status, which a core change may legitimately move too.
-fn entity_deltas(events: &[Event]) -> Vec<&Event> {
+pub(super) fn entity_deltas(events: &[Event]) -> Vec<&Event> {
     events
         .iter()
         .filter(|e| !matches!(e, Event::DaemonStatusUpserted(_)))
         .collect()
 }
 
-fn local_pane(id: &str, workspace_id: &str) -> PaneRecord {
+pub(super) fn local_pane(id: &str, workspace_id: &str) -> PaneRecord {
     PaneRecord {
         id: id.into(),
         title: "shell".into(),
@@ -147,7 +147,7 @@ fn local_pane(id: &str, workspace_id: &str) -> PaneRecord {
     }
 }
 
-async fn scan_workspace(engine: &TmatedEngine, root: &std::path::Path) -> String {
+pub(super) async fn scan_workspace(engine: &TmatedEngine, root: &std::path::Path) -> String {
     let resp = call(
         engine,
         ClientRequest::ScanWorkspace {

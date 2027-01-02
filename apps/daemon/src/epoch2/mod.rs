@@ -11,6 +11,8 @@ pub mod publisher;
 #[cfg(all(test, unix))]
 mod ipc_e2e_tests;
 #[cfg(test)]
+mod mesh_tests;
+#[cfg(test)]
 mod publisher_tests;
 #[cfg(test)]
 mod tests;

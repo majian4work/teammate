@@ -87,8 +87,11 @@ struct Queue {
 enum Work {
     Commit(ObservedCommit),
     Signal(PendingSignal),
-    /// Mesh or server state outside the tables changed: re-project everything.
+    /// Server state outside the tables changed: re-project everything.
     Refresh,
+    /// Mesh replication ran. Its rows arrive as commits; only in-memory peer state is
+    /// re-read (§9.2 item 6).
+    Mesh,
     /// Runner state of one pane changed.
     Pane(String),
     Status,
@@ -147,6 +150,8 @@ struct PublishedState {
     /// Server reference → correlation ID of its running bootstrap.
     bootstrap_runs: HashMap<String, String>,
     bootstrap_order: VecDeque<String>,
+    /// Full re-projections run so far (tests guard the Mesh path against them).
+    reprojections: u64,
 }
 
 /// Bounded `key -> content hash` memory of published non-core entities.
@@ -285,6 +290,12 @@ impl Epoch2Publisher {
         if st.loaded {
             self.inner.drain(engine, &mut st);
         }
+    }
+
+    /// Full re-projections run so far (tests).
+    #[cfg(test)]
+    pub(super) fn reprojections(&self) -> u64 {
+        self.inner.lock_state().reprojections
     }
 
     /// Keeps the worker from publishing until released (tests).
@@ -456,12 +467,8 @@ fn classify(event_type: &str, id: &str, payload: &serde_json::Value) -> Vec<Work
         "daemon.status" => vec![Work::Status],
         // Runner compatibility isolates a pane without writing its row.
         t if t.starts_with("pane.") || t.starts_with("runner.") => vec![Work::Pane(id)],
-        t if t.starts_with("server.")
-            || t.starts_with("mesh.")
-            || t.starts_with("self_evolve.") =>
-        {
-            vec![Work::Refresh]
-        }
+        t if t.starts_with("mesh.") => vec![Work::Mesh],
+        t if t.starts_with("server.") || t.starts_with("self_evolve.") => vec![Work::Refresh],
         _ => Vec::new(),
     }
 }
@@ -579,6 +586,12 @@ impl Inner {
             }
             Work::Signal(signal) => self.publish_signal(st, signal),
             Work::Refresh => self.reproject_all(engine, st, true),
+            Work::Mesh => {
+                if !self.refresh_view(engine, st) {
+                    self.refresh_incompatible(engine, st);
+                    self.refresh_status(engine, st, true);
+                }
+            }
             Work::Pane(id) => {
                 let fresh = st
                     .records
@@ -698,21 +711,34 @@ impl Inner {
         }
     }
 
-    /// Recomputes the server view after a server row changed. Node IDs or isolation
-    /// changing re-projects every entity; otherwise only the server list is diffed.
-    fn refresh_view(&self, engine: &TmatedEngine, st: &mut PublishedState) {
+    /// Recomputes the server view after a server row or Mesh peer state changed. Node IDs
+    /// or isolation changing re-projects every entity and returns true; otherwise only the
+    /// server list is diffed.
+    fn refresh_view(&self, engine: &TmatedEngine, st: &mut PublishedState) -> bool {
         let view = engine.epoch2_server_view_from(st.records.servers.values().cloned().collect());
-        if view.node_ids != st.view.node_ids || view.isolated != st.view.isolated {
+        if !view.projects_like(&st.view) {
             self.reproject_all(engine, st, true);
-            return;
+            return true;
         }
         let fresh = view.servers.clone();
         st.view = view;
         self.diff_servers(st, fresh);
+        false
+    }
+
+    fn refresh_incompatible(&self, engine: &TmatedEngine, st: &mut PublishedState) {
+        let (incompatible, count, ignore) = engine.epoch2_incompatible_peers();
+        st.incompatible_count = count;
+        st.ignore_incompatible = ignore;
+        if st.incompatible != incompatible {
+            st.incompatible = incompatible.clone();
+            self.emit(Event::IncompatiblePeersUpserted(Box::new(incompatible)));
+        }
     }
 
     /// Re-projects every record against the current server, Mesh and runner state.
     fn reproject_all(&self, engine: &TmatedEngine, st: &mut PublishedState, publish: bool) {
+        st.reprojections += 1;
         let view = engine.epoch2_server_view_from(st.records.servers.values().cloned().collect());
         let workspaces: BTreeMap<_, _> = st
             .records
@@ -740,13 +766,12 @@ impl Inner {
             .values()
             .map(|a| (a.id.clone(), approval_to_proto(a, &view.node_ids)))
             .collect();
-        let (incompatible, incompatible_count, ignore_incompatible) =
-            engine.epoch2_incompatible_peers();
         let servers = view.servers.clone();
         st.view = view;
-        st.incompatible_count = incompatible_count;
-        st.ignore_incompatible = ignore_incompatible;
         if !publish {
+            let (incompatible, count, ignore) = engine.epoch2_incompatible_peers();
+            st.incompatible_count = count;
+            st.ignore_incompatible = ignore;
             st.servers = servers
                 .into_iter()
                 .map(|s| (s.node_id.clone(), s))
@@ -776,10 +801,7 @@ impl Inner {
                 self.diff_approval(st, &id, Some(a.clone()));
             }
         }
-        if st.incompatible != incompatible {
-            st.incompatible = incompatible.clone();
-            self.emit(Event::IncompatiblePeersUpserted(Box::new(incompatible)));
-        }
+        self.refresh_incompatible(engine, st);
         self.refresh_status(engine, st, true);
     }
 
@@ -1119,5 +1141,18 @@ mod tests {
             .as_slice(),
             [Work::Signal(PendingSignal::Bootstrap { .. }), Work::Refresh]
         ));
+    }
+
+    /// Replicated rows are published from their commits; a Mesh event never re-projects
+    /// every entity (E2-21).
+    #[test]
+    fn mesh_events_never_request_a_full_reprojection() {
+        let none = serde_json::Value::Null;
+        for event in ["mesh.synced", "mesh.mirror_reconciled", "mesh.peer_joined"] {
+            assert!(
+                matches!(classify(event, "peer", &none).as_slice(), [Work::Mesh]),
+                "{event}"
+            );
+        }
     }
 }

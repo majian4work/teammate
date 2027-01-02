@@ -75,6 +75,18 @@ pub(crate) struct ServerView {
     pub isolated: HashSet<String>,
     /// `(online, total, ssh_candidates)` as in Epoch 1 `GetStatus`.
     pub counts: (u32, u32, u32),
+    /// `(server_id, node_id)` of the peers Mesh holds incompatible in memory, sorted: they
+    /// hide their workspaces and panes like a stored Foreign status does.
+    pub incompatible_peers: Vec<(String, String)>,
+}
+
+impl ServerView {
+    /// Whether every workspace, pane, team and approval projects the same under both views.
+    pub(crate) fn projects_like(&self, other: &Self) -> bool {
+        self.node_ids == other.node_ids
+            && self.isolated == other.isolated
+            && self.incompatible_peers == other.incompatible_peers
+    }
 }
 
 fn ms(t: DateTime<Utc>) -> i64 {
@@ -122,11 +134,20 @@ impl TmatedEngine {
                 Some(server_to_proto(node_id, &s))
             })
             .collect();
+        let mut incompatible_peers: Vec<_> = self
+            .mesh
+            .list_incompatible_peers()
+            .into_iter()
+            .map(|p| (p.server_id, p.node_id))
+            .collect();
+        incompatible_peers.sort();
+        incompatible_peers.dedup();
         ServerView {
             servers,
             node_ids,
             isolated,
             counts: (count(online), count(total), count(ssh)),
+            incompatible_peers,
         }
     }
 

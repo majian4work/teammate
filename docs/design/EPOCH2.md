@@ -531,7 +531,10 @@ a short deadline. Then:
    version negotiation failure, not a Resync loop.
 6. **Remote entities use the same path.** Records replicated over L3 are persisted by
    the receiving owner or mirror and emitted as the same local deltas. `mesh.synced`
-   and `mesh.mirror_reconciled` no longer mean "refetch everything".
+   and `mesh.mirror_reconciled` no longer mean "refetch everything": a `mesh.*` event
+   re-reads only in-memory Mesh peer state (incompatible peers). Only a change to which
+   servers are visible triggers a re-projection, which publishes deltas for just the
+   entities whose projection changed.
 
 ### 9.3 Delta catalog
 
