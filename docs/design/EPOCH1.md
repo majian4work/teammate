@@ -268,15 +268,15 @@ Real-binary cross-version verification prevents wire regressions from slipping p
 - **Static Isolation & Golden Snapshots** (always run in `cargo test` and CI `l0-cross-version`):
   - `l0_module_never_references_l1_or_l2_business_types` + `crates/protocol/tests/l0_golden_snapshots.rs` (`crates/protocol/snapshots/l0/*.json`)
   - `l2_module_never_references_l1_or_l3_types` + `crates/protocol/tests/l2_golden_snapshots.rs` (`crates/protocol/snapshots/l2/*.json`)
-- **Baseline Manifest (`ci/compat-baselines.toml`)**: lists every active Epoch 1 baseline (`id`, `git_ref`, `release_tag`, `sunset`).
+- **Baseline Manifest (`.github/ci/compat-baselines.toml`)**: lists every active Epoch 1 baseline (`id`, `git_ref`, `release_tag`, `sunset`).
 - **Running Locally**:
   ```bash
   # Full L0/L1/L2/L3 bidirectional matrix against all active baselines
-  ./scripts/run-compat-matrix.sh
+  ./.github/ci/run-compat-matrix.sh
   # Single baseline or layer subset (e.g. L0 + L2 only)
-  ./scripts/run-compat-matrix.sh --baseline epoch1-pre-v0.4.0 -- l0_ l2_
+  ./.github/ci/run-compat-matrix.sh --baseline epoch1-pre-v0.4.0 -- l0_ l2_
   ```
-  `scripts/compat-fetch-baseline.sh` caches binaries by resolved commit SHA under `~/.cache/tmate-compat` (or `TMATE_COMPAT_CACHE_DIR`), preferring GitHub Release assets when `release_tag` is set and falling back to an isolated `git worktree` release build.
-- **Adding a Baseline on Release**: right after tagging a new Epoch 1 release (starting with `v0.4.0`), append a `[[baseline]]` entry with its commit SHA and `release_tag` to `ci/compat-baselines.toml` (and replace the pre-release `epoch1-pre-v0.4.0` seed once `v0.4.0` is published).
+  `.github/ci/compat-fetch-baseline.sh` caches binaries by resolved commit SHA under `~/.cache/tmate-compat` (or `TMATE_COMPAT_CACHE_DIR`), preferring GitHub Release assets when `release_tag` is set and falling back to an isolated `git worktree` release build.
+- **Adding a Baseline on Release**: right after tagging a new Epoch 1 release (starting with `v0.4.0`), append a `[[baseline]]` entry with its commit SHA and `release_tag` to `.github/ci/compat-baselines.toml` (and replace the pre-release `epoch1-pre-v0.4.0` seed once `v0.4.0` is published).
 - **Retiring Expired Baselines**: once a baseline ages past the compatibility window (L0: ≥ 12 months / ≥ 2 minor releases; L1/L3: `N`/`N-1`) and its corresponding `COMPAT(sunset: ...)` shims are removed, delete its `[[baseline]]` entry in the same sunset cleanup commit.
 

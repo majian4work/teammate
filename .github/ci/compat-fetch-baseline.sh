@@ -3,7 +3,7 @@
 # Epoch 1 git ref. Prints the resolved binary directory path on the final stdout line.
 #
 # Usage:
-#   scripts/compat-fetch-baseline.sh <git_ref> [release_tag] [cache_root]
+#   .github/ci/compat-fetch-baseline.sh <git_ref> [release_tag] [cache_root]
 #
 # Resolution order:
 #   1. Local cache hit: <cache_root>/<commit_sha>/<os>-<arch>/{tmated,tmate,tmate-runner}
@@ -23,7 +23,7 @@ CACHE_ROOT="${3:-${TMATE_COMPAT_CACHE_DIR:-$HOME/.cache/tmate-compat}}"
 REPO_SLUG="${TMATE_COMPAT_REPO:-majian4work/teammate}"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 
 uname_s="$(uname -s | tr '[:upper:]' '[:lower:]')"
 uname_m="$(uname -m | tr '[:upper:]' '[:lower:]')"

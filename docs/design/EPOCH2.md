@@ -468,7 +468,7 @@ a short deadline. Then:
   proves the expected `NodeId`; otherwise it refuses and never falls back to an
   unpinned path.
 
-**Tests** (both directions, real binaries from `ci/compat-baselines.toml` for Epoch 1):
+**Tests** (both directions, real binaries from `.github/ci/compat-baselines.toml` for Epoch 1):
 
 - Golden JSON for every Epoch 2 Hello/Ack and each Foreign rejection frame, pinned per
   path (IPC, Mesh, runner) next to the existing Epoch 1 snapshots, and each decoded by
@@ -657,7 +657,7 @@ handling.
 | E2-02 | **`proto/` schema skeleton** (§5): `crates/protocol/proto/teammate/{l1,l2,l3}/v1/` with envelopes, open enums, reserved-number policy and committed `src/generated/`; L0 stays in `src/l0.rs` | Linux | E2-01 | `buf lint`, accepted initial schemas as the `buf breaking` baseline, L0/L2 isolation guards ported to generated code |
 | E2-03 | **Frames** (§2, §8 Hello shape): (a) minimal JSON L0 Hello/Ack carrying `epoch = 2` in the frozen Epoch-1-readable shape; (b) layered frame codec where L1/L2/L3 bodies are pure Protobuf, with Hello and body limits; (c) Windows named pipe ACL and Hello limits on the new codec (Windows owner) | Linux (a, b), Windows (c) | E2-02 | golden Hello/Ack JSON, golden frame bytes, split/oversize/truncated tests and fuzz corpus, Windows IPC tests with a foreign pipe client |
 | E2-04 | **L1 native Delta Push and on-demand panels** (§9, §10): (a) `teammate.l1.v1` delta catalog, revision and count- and byte-bounded history in `apps/daemon`; (b) `crates/client` typed subscription, snapshot-then-tail, Resync; (c) Desktop delta apply, removing event→snapshot and action `refresh_async`; (d) Desktop on-demand low-frequency panels (Windows owner); (e) CLI waits and `tmate watch` on typed deltas | Linux (a, b, c, e), Windows (d) | E2-03 | §9.5 and §10 tests, static no-snapshot and UI-thread guards, Computer Use on Linux (c) and Windows (d) |
-| E2-05 | **Cross-epoch rejection and SSH reinstall** (§8): Epoch 2 daemon, client, Mesh and runner classify Epoch 1 peers as Foreign from the first frame, reply once with the Epoch-1-readable rejection, never auto-spawn or pair, and offer only **Reinstall via SSH** | Linux | E2-03 | §8 tests in both directions against real Epoch 1 binaries from `ci/compat-baselines.toml` (the `v0.5.0` entry included), first-frame fuzzing |
+| E2-05 | **Cross-epoch rejection and SSH reinstall** (§8): Epoch 2 daemon, client, Mesh and runner classify Epoch 1 peers as Foreign from the first frame, reply once with the Epoch-1-readable rejection, never auto-spawn or pair, and offer only **Reinstall via SSH** | Linux | E2-03 | §8 tests in both directions against real Epoch 1 binaries from `.github/ci/compat-baselines.toml` (the `v0.5.0` entry included), first-frame fuzzing |
 
 ### Milestone 2 — remaining layers and cutover
 

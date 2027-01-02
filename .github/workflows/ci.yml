@@ -119,7 +119,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/tmate-compat-cache
-          key: compat-baselines-${{ runner.os }}-${{ hashFiles('ci/compat-baselines.toml') }}
+          key: compat-baselines-${{ runner.os }}-${{ hashFiles('.github/ci/compat-baselines.toml') }}
       - name: Verify L0 & L2 static isolation from other protocol layers
         run: |
           cargo test -p tmate-protocol l0_module_never_references_l1_or_l2_business_types
@@ -141,7 +141,7 @@ jobs:
         env:
           TMATE_COMPAT_CACHE_DIR: ${{ runner.temp }}/tmate-compat-cache
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: bash scripts/run-compat-matrix.sh ${{ matrix.matrix_args }}
+        run: bash .github/ci/run-compat-matrix.sh ${{ matrix.matrix_args }}
 
   linux-full:
     name: Linux Full Workspace (incl. GPUI Desktop)

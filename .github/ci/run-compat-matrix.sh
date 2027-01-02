@@ -1,19 +1,19 @@
 #!/usr/bin/env bash
 # Run the Epoch 1 cross-version compatibility matrix (`apps/daemon/tests/compat_matrix.rs`)
-# against every baseline listed in `ci/compat-baselines.toml` (or a specific baseline id).
+# against every baseline listed in `.github/ci/compat-baselines.toml` (or a specific baseline id).
 #
 # Usage:
-#   scripts/run-compat-matrix.sh [--baseline <id>] [-- <extra cargo test args>]
+#   .github/ci/run-compat-matrix.sh [--baseline <id>] [-- <extra cargo test args>]
 #
 # Examples:
-#   scripts/run-compat-matrix.sh
-#   scripts/run-compat-matrix.sh --baseline epoch1-pre-v0.4.0 -- l0_
+#   .github/ci/run-compat-matrix.sh
+#   .github/ci/run-compat-matrix.sh --baseline epoch1-pre-v0.4.0 -- l0_
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-MANIFEST="$REPO_ROOT/ci/compat-baselines.toml"
+REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+MANIFEST="$REPO_ROOT/.github/ci/compat-baselines.toml"
 PROFILE="${TMATE_COMPAT_PROFILE:-release}"
 FILTER_BASELINE=""
 EXTRA_ARGS=()
@@ -47,7 +47,7 @@ else
   NEW_BIN_DIR="${CARGO_TARGET_DIR:-$REPO_ROOT/target}/debug"
 fi
 
-# Parse [[baseline]] entries from ci/compat-baselines.toml without requiring Python 3.11+.
+# Parse [[baseline]] entries from .github/ci/compat-baselines.toml without requiring Python 3.11+.
 if command -v python3 >/dev/null 2>&1 && python3 --version >/dev/null 2>&1; then
   PYTHON_BIN="python3"
 else

@@ -4,7 +4,7 @@
 //! (`TMATE_COMPAT_OLD_BIN_DIR`) and the current HEAD build (`TMATE_COMPAT_NEW_BIN_DIR`).
 //!
 //! Every test is `#[ignore]` so regular `cargo test` stays fast. Invoke via:
-//!   scripts/run-compat-matrix.sh
+//!   .github/ci/run-compat-matrix.sh
 //! or directly:
 //!   TMATE_COMPAT_OLD_BIN_DIR=<old> TMATE_COMPAT_NEW_BIN_DIR=<new> \
 //!     cargo test -p tmated --test compat_matrix -- --ignored --nocapture --test-threads=1
@@ -565,7 +565,7 @@ async fn wait_pane_output_contains(
 // ============================================================================
 
 #[tokio::test]
-#[ignore = "cross-version compat matrix; run via scripts/run-compat-matrix.sh"]
+#[ignore = "cross-version compat matrix; run via .github/ci/run-compat-matrix.sh"]
 async fn l0_hello_opstatus_restart_bidirectional() {
     let started = Instant::now();
     let (old_dir, new_dir) = resolve_bin_dirs();
@@ -675,7 +675,7 @@ async fn l0_hello_opstatus_restart_bidirectional() {
 // ============================================================================
 
 #[tokio::test]
-#[ignore = "cross-version compat matrix; run via scripts/run-compat-matrix.sh"]
+#[ignore = "cross-version compat matrix; run via .github/ci/run-compat-matrix.sh"]
 async fn l0_stage_activate_upgrade_and_rollback_old_to_new() {
     let started = Instant::now();
     let (old_dir, new_dir) = resolve_bin_dirs();
@@ -775,7 +775,7 @@ async fn l0_stage_activate_upgrade_and_rollback_old_to_new() {
 // ============================================================================
 
 #[tokio::test]
-#[ignore = "cross-version compat matrix; run via scripts/run-compat-matrix.sh"]
+#[ignore = "cross-version compat matrix; run via .github/ci/run-compat-matrix.sh"]
 async fn l0_stage_activate_upgrade_and_rollback_new_to_old() {
     let started = Instant::now();
     let (old_dir, new_dir) = resolve_bin_dirs();
@@ -946,7 +946,7 @@ async fn l0_stage_activate_upgrade_and_rollback_new_to_old() {
 // ============================================================================
 
 #[tokio::test]
-#[ignore = "cross-version compat matrix; run via scripts/run-compat-matrix.sh"]
+#[ignore = "cross-version compat matrix; run via .github/ci/run-compat-matrix.sh"]
 async fn l1_cli_daemon_bidirectional_status_and_panes() {
     let started = Instant::now();
     let (old_dir, new_dir) = resolve_bin_dirs();
@@ -1032,7 +1032,7 @@ async fn l1_cli_daemon_bidirectional_status_and_panes() {
 // ============================================================================
 
 #[tokio::test]
-#[ignore = "cross-version compat matrix; run via scripts/run-compat-matrix.sh"]
+#[ignore = "cross-version compat matrix; run via .github/ci/run-compat-matrix.sh"]
 async fn l2_new_daemon_reattaches_live_old_runner_zero_loss() {
     let started = Instant::now();
     let (old_dir, new_dir) = resolve_bin_dirs();
@@ -1145,7 +1145,7 @@ async fn l2_new_daemon_reattaches_live_old_runner_zero_loss() {
 // ============================================================================
 
 #[tokio::test]
-#[ignore = "cross-version compat matrix; run via scripts/run-compat-matrix.sh"]
+#[ignore = "cross-version compat matrix; run via .github/ci/run-compat-matrix.sh"]
 async fn l3_mesh_bidirectional_sync_and_unknown_field_relay() {
     let started = Instant::now();
     let (old_dir, new_dir) = resolve_bin_dirs();
@@ -1452,7 +1452,7 @@ async fn l3_mesh_bidirectional_sync_and_unknown_field_relay() {
 // ============================================================================
 
 #[tokio::test]
-#[ignore = "cross-version compat matrix; run via scripts/run-compat-matrix.sh"]
+#[ignore = "cross-version compat matrix; run via .github/ci/run-compat-matrix.sh"]
 async fn l3_server_tombstone_prevents_resurrection_across_versions() {
     let started = Instant::now();
     let (old_dir, new_dir) = resolve_bin_dirs();
