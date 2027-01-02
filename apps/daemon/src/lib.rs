@@ -5459,7 +5459,18 @@ pub(crate) mod env_sync_tests {
         sub.set_visible_panes(vec!["p-os".into()])
             .await
             .expect("set_visible_panes");
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        // Neither `Subscribe` nor `UpdateSubscription` is acked, and a chunk broadcast before
+        // the daemon applies them is dropped or downgraded to `PaneOutputAvailable`. Wait until
+        // the serving task has published `p-os` as visible (it updates its local set first).
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !engine1.is_pane_viewed_by_any_subscriber("p-os") {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "daemon never applied set_visible_panes(p-os)"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
 
         engine1.broadcast_pane_output_for_test(TerminalChunk {
             pane_id: "p-os".into(),
@@ -5472,14 +5483,26 @@ pub(crate) mod env_sync_tests {
             history_oldest_seq: None,
             history_generation: None,
         });
-        let msg = tokio::time::timeout(std::time::Duration::from_secs(3), sub.next())
-            .await
-            .expect("timeout waiting for PaneOutput")
-            .expect("stream closed early");
-        assert!(matches!(
-            msg,
-            tmate_client::SubscriptionMessage::PaneOutput(ref c) if c.pane_id == "p-os" && c.data == b"ping"
-        ));
+        // Background frames (e.g. `server.probed`) may interleave; skip them.
+        let mut seen = Vec::new();
+        loop {
+            let msg = tokio::time::timeout_at(deadline, sub.next())
+                .await
+                .unwrap_or_else(|_| panic!("timeout waiting for PaneOutput; saw {seen:?}"))
+                .unwrap_or_else(|| panic!("stream closed early; saw {seen:?}"));
+            match msg {
+                tmate_client::SubscriptionMessage::PaneOutput(ref c)
+                    if c.pane_id == "p-os" && c.data == b"ping" =>
+                {
+                    break;
+                }
+                tmate_client::SubscriptionMessage::PaneOutput(_)
+                | tmate_client::SubscriptionMessage::PaneOutputAvailable { .. } => {
+                    panic!("unexpected pane frame {msg:?}; saw {seen:?}")
+                }
+                other => seen.push(other),
+            }
+        }
 
         // Emit one event and record its revision.
         engine1.emit_event(
@@ -5488,24 +5511,33 @@ pub(crate) mod env_sync_tests {
             "created",
             serde_json::json!({}),
         );
-        let ev_msg = tokio::time::timeout(std::time::Duration::from_secs(3), sub.next())
-            .await
-            .expect("timeout waiting for Event")
-            .expect("stream closed early");
-        let last_rev = match ev_msg {
-            tmate_client::SubscriptionMessage::Event(ev) => ev.seq,
-            other => panic!("expected Event, got {other:?}"),
+        let mut seen = Vec::new();
+        let last_rev = loop {
+            let msg = tokio::time::timeout(std::time::Duration::from_secs(5), sub.next())
+                .await
+                .unwrap_or_else(|_| panic!("timeout waiting for Event; saw {seen:?}"))
+                .unwrap_or_else(|| panic!("stream closed early; saw {seen:?}"));
+            match msg {
+                tmate_client::SubscriptionMessage::Event(ref ev)
+                    if ev.event_type == "workspace.created" && ev.entity_id == "ws-os" =>
+                {
+                    break ev.seq;
+                }
+                other => seen.push(other),
+            }
         };
 
-        // Simulate tmated restart: shut down engine1 -> subscriber must see immediate EOF!
+        // Simulate tmated restart: shut down engine1 -> subscriber must see EOF promptly
+        // (frames already in flight may be drained first).
         let _ = engine1.shutdown_tx.send(true);
-        let eof = tokio::time::timeout(std::time::Duration::from_secs(3), sub.next())
+        let eof_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut seen = Vec::new();
+        while let Some(msg) = tokio::time::timeout_at(eof_deadline, sub.next())
             .await
-            .expect("timeout waiting for EOF on daemon shutdown");
-        assert!(
-            eof.is_none(),
-            "subscriber must observe EOF on tmated restart"
-        );
+            .unwrap_or_else(|_| panic!("timeout waiting for EOF on daemon shutdown; saw {seen:?}"))
+        {
+            seen.push(msg);
+        }
         let _ = tokio::time::timeout(std::time::Duration::from_secs(3), srv1_handle).await;
         drop(engine1);
 
