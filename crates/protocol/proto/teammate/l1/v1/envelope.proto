@@ -37,6 +37,11 @@ enum Kind {
 // is answered with `ERROR_CODE_UNSUPPORTED`, never mapped to a known operation.
 enum Operation {
   OPERATION_UNSPECIFIED = 0;
+  // `GetCoreSnapshotRequest` -> `CoreSnapshot` (core.proto).
+  OPERATION_GET_CORE_SNAPSHOT = 1;
+  // `SubscribeRequest` -> `SubscribeResponse`, then `SubscriptionEvent` events.
+  // Cancelling the request ends the subscription.
+  OPERATION_SUBSCRIBE = 2;
 }
 
 message Error {

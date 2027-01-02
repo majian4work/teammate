@@ -33,6 +33,19 @@ pub const HELLO_MAX_LEN: u32 = 64 * 1024;
 pub const L0_MIN_HEADER_LEN: u32 = 4 * 1024;
 /// Smallest L0 frame limit an offer may carry: room for an [`L0_MIN_HEADER_LEN`] header.
 pub const L0_MIN_FRAME_LEN: u32 = FIXED_LEN + L0_MIN_HEADER_LEN;
+/// Smallest header limit an offer may carry for a business layer (L1–L3): room for a
+/// standard envelope (request id, kind, operation, revision and an instance id of at
+/// most [`MAX_INSTANCE_ID_LEN`] bytes), with margin.
+pub const BUSINESS_MIN_HEADER_LEN: u32 = 256;
+/// Smallest frame limit an offer may carry for a business layer: room for every standard
+/// reply a peer must always be able to send (an error such as `TOO_LARGE`, a Subscribe
+/// response, a `ResyncRequired` event or a cancel), whatever the negotiated limits.
+pub const BUSINESS_MIN_FRAME_LEN: u32 = 1024;
+/// Longest instance id a business envelope carries; keeps standard replies under
+/// [`BUSINESS_MIN_HEADER_LEN`].
+pub const MAX_INSTANCE_ID_LEN: usize = 128;
+/// How long either side waits for the peer's Hello or Ack before closing (§8).
+pub const HELLO_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
 /// Bytes of the Hello length prefix.
 pub const HELLO_LEN_PREFIX: usize = 4;
 /// First Epoch 2 version of every layer.
@@ -165,13 +178,19 @@ impl Offer {
                 ));
             };
             // Both sides meet the floor, so the negotiated minimum does too.
-            if offer.layer == Layer::L0.as_byte()
-                && (limits.max_frame_len < L0_MIN_FRAME_LEN
-                    || limits.max_header_len < L0_MIN_HEADER_LEN)
-            {
+            let (min_frame, min_header, what) = if offer.layer == Layer::L0.as_byte() {
+                (L0_MIN_FRAME_LEN, L0_MIN_HEADER_LEN, "an L0 control header")
+            } else {
+                (
+                    BUSINESS_MIN_FRAME_LEN,
+                    BUSINESS_MIN_HEADER_LEN,
+                    "a standard reply",
+                )
+            };
+            if limits.max_frame_len < min_frame || limits.max_header_len < min_header {
                 return Err(format!(
-                    "L0 limits {}/{} cannot hold an L0 control header (need {L0_MIN_FRAME_LEN}/{L0_MIN_HEADER_LEN})",
-                    limits.max_frame_len, limits.max_header_len
+                    "layer {} limits {}/{} cannot hold {what} (need {min_frame}/{min_header})",
+                    offer.layer, limits.max_frame_len, limits.max_header_len
                 ));
             }
         }

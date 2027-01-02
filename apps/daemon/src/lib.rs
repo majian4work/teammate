@@ -13,6 +13,7 @@ pub mod boot_guard;
 mod client_stream;
 pub(crate) mod delegation;
 pub(crate) mod dispatch;
+pub mod epoch2;
 pub(crate) mod file_watcher;
 mod handlers;
 mod idle_wakeup;

@@ -7204,6 +7204,8 @@ version = "0.5.0"
 name = "tmate-client"
 version = "0.5.0"
 dependencies = [
+ "buffa",
+ "bytes",
  "dirs 6.0.0",
  "serde_json",
  "thiserror 2.0.21",
@@ -7411,6 +7413,8 @@ name = "tmated"
 version = "0.5.0"
 dependencies = [
  "anyhow",
+ "buffa",
+ "bytes",
  "chrono",
  "clap",
  "dirs 6.0.0",

@@ -19,9 +19,10 @@ use tmate_protocol::epoch2::frame::{
     MAX_HEADER_LEN, PREFIX_LEN, ReadFrameError,
 };
 use tmate_protocol::epoch2::hello::{
-    self, BuildIdentity, ForeignReason, HELLO_MAX_LEN, HelloError, HelloMessage, HelloPath,
-    IpcHello, IpcHelloAck, L0_MIN_FRAME_LEN, L0_MIN_HEADER_LEN, LayerOffer, MeshHello,
-    MeshHelloAck, Offer, RunnerHello, RunnerHelloAck, Session,
+    self, BUSINESS_MIN_FRAME_LEN, BUSINESS_MIN_HEADER_LEN, BuildIdentity, ForeignReason,
+    HELLO_MAX_LEN, HelloError, HelloMessage, HelloPath, IpcHello, IpcHelloAck, L0_MIN_FRAME_LEN,
+    L0_MIN_HEADER_LEN, LayerOffer, MeshHello, MeshHelloAck, Offer, RunnerHello, RunnerHelloAck,
+    Session,
 };
 use tmate_protocol::epoch2::l1;
 use tmate_protocol::l0::{L0Envelope, L0Request, L0Response};
@@ -726,7 +727,7 @@ fn negotiation_uses_the_smaller_clamped_limits() {
         vec![
             ranged(Layer::L0, 1, 1),
             LayerOffer {
-                max_frame_len: 64,
+                max_frame_len: BUSINESS_MIN_FRAME_LEN,
                 ..ranged(Layer::L1, 1, 1)
             },
         ],
@@ -736,7 +737,10 @@ fn negotiation_uses_the_smaller_clamped_limits() {
         .unwrap()
         .business
         .unwrap();
-    assert_eq!((business.max_frame_len, business.max_header_len), (64, 59));
+    assert_eq!(
+        (business.max_frame_len, business.max_header_len),
+        (BUSINESS_MIN_FRAME_LEN, BUSINESS_MIN_FRAME_LEN - 5)
+    );
 }
 
 #[test]
@@ -1415,6 +1419,68 @@ fn l0_limits_below_the_control_floor_never_negotiate() {
             (session.l0.max_frame_len, session.l0.max_header_len),
             (L0_MIN_FRAME_LEN, L0_MIN_HEADER_LEN)
         );
+    }
+}
+
+#[test]
+fn business_limits_below_the_standard_reply_floor_never_negotiate() {
+    let normal = offer_with(
+        vec![
+            ranged(Layer::L0, 1, 1),
+            ranged(Layer::L1, 1, 1),
+            ranged(Layer::L2, 1, 1),
+            ranged(Layer::L3, 1, 1),
+        ],
+        &[],
+    );
+    let limited = |layer: Layer, max_frame_len, max_header_len| {
+        offer_with(
+            vec![
+                ranged(Layer::L0, 1, 1),
+                LayerOffer {
+                    max_frame_len,
+                    max_header_len,
+                    ..ranged(layer, 1, 1)
+                },
+            ],
+            &[],
+        )
+    };
+    let paths = [
+        (Layer::L1, HelloPath::Ipc),
+        (Layer::L2, HelloPath::Runner),
+        (Layer::L3, HelloPath::Mesh),
+    ];
+    for (layer, path) in paths {
+        for (frame, header) in [
+            (5, 0),
+            (5, u32::MAX),
+            (u32::MAX, BUSINESS_MIN_HEADER_LEN - 1),
+            (BUSINESS_MIN_FRAME_LEN - 1, u32::MAX),
+        ] {
+            let small = limited(layer, frame, header);
+            for (local, peer) in [(&normal, &small), (&small, &normal)] {
+                assert!(
+                    matches!(
+                        hello::negotiate(path, local, peer),
+                        Err(HelloError::Invalid { .. })
+                    ),
+                    "{layer:?} {frame}/{header}"
+                );
+            }
+        }
+        let floor = limited(layer, BUSINESS_MIN_FRAME_LEN, BUSINESS_MIN_HEADER_LEN);
+        for (local, peer) in [(&normal, &floor), (&floor, &normal)] {
+            let business = hello::negotiate(path, local, peer)
+                .unwrap()
+                .business
+                .unwrap();
+            assert_eq!(
+                (business.max_frame_len, business.max_header_len),
+                (BUSINESS_MIN_FRAME_LEN, BUSINESS_MIN_HEADER_LEN),
+                "{layer:?}"
+            );
+        }
     }
 }
 

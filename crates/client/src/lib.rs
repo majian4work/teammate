@@ -4,6 +4,8 @@
 //! `tmated` over Local IPC (Linux UDS / Windows Named Pipe), including automatic detached
 //! daemon spawning and protocol version handshake.
 
+pub mod epoch2;
+
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::OnceLock;

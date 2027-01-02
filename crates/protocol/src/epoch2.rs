@@ -6,10 +6,12 @@
 //! on any wire yet. L0 stays JSON and never uses them.
 //!
 //! [`hello`] is the Epoch 2 L0 Hello/Ack and cross-epoch classification; [`frame`] is the
-//! layered frame codec used after the Hello. Neither is wired into a connection yet.
+//! layered frame codec used after the Hello; [`io`] reads both from an async stream.
+//! None of them is wired into a default connection yet.
 
 pub mod frame;
 pub mod hello;
+pub mod io;
 
 /// L1: Desktop/CLI <-> local `tmated`.
 #[allow(clippy::all, clippy::pedantic, missing_docs)]

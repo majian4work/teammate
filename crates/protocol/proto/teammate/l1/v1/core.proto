@@ -1,0 +1,272 @@
+// L1 core state and Delta Push (docs/design/EPOCH2.md §9).
+//
+// A client loads `CoreSnapshot` (`OPERATION_GET_CORE_SNAPSHOT`), then subscribes from
+// the revision its Envelope carries (`OPERATION_SUBSCRIBE`). Every delta is one
+// `SubscriptionEvent` whose Envelope carries exactly one daemon revision. Records are
+// whole entities keyed by stable ID; removals carry only the ID; there are no field
+// patches. Records are extended additively; a client ignores fields it does not know.
+syntax = "proto3";
+
+package teammate.l1.v1;
+
+// Body of the `OPERATION_GET_CORE_SNAPSHOT` request.
+message GetCoreSnapshotRequest {}
+
+// Body of the `OPERATION_GET_CORE_SNAPSHOT` response. The Envelope's `revision` and
+// `instance_id` are the point this snapshot reflects.
+message CoreSnapshot {
+  repeated Server servers = 1;
+  repeated Workspace workspaces = 2;
+  repeated Pane panes = 3;
+  repeated Team teams = 4;
+}
+
+// Body of the `OPERATION_SUBSCRIBE` request.
+message SubscribeRequest {
+  // Replay every delta after this revision. Absent: live deltas only.
+  optional uint64 since_revision = 1;
+  // `instance_id` the client's cursor came from; a different daemon instance answers
+  // with `RESYNC_REASON_DAEMON_RESTARTED`.
+  optional string expected_instance_id = 2;
+}
+
+// Body of the `OPERATION_SUBSCRIBE` response. Replayed and live events follow as
+// `KIND_EVENT` frames with `request_id = 0`.
+message SubscribeResponse {}
+
+// Body of a `KIND_EVENT` frame on a subscription. An N-1 client that finds no known
+// variant skips the event and still advances its cursor to the Envelope revision.
+message SubscriptionEvent {
+  oneof event {
+    Server server_upserted = 1;
+    ServerRemoved server_removed = 2;
+    Workspace workspace_upserted = 3;
+    WorkspaceRemoved workspace_removed = 4;
+    Pane pane_upserted = 5;
+    PaneRemoved pane_removed = 6;
+    Team team_upserted = 7;
+    TeamRemoved team_removed = 8;
+    TeamMessage team_message_appended = 9;
+    // Carries no revision of its own. The subscription ends; the client refetches the
+    // core snapshot and subscribes again from its revision.
+    ResyncRequired resync_required = 10;
+  }
+}
+
+message ResyncRequired {
+  ResyncReason reason = 1;
+}
+
+enum ResyncReason {
+  RESYNC_REASON_UNSPECIFIED = 0;
+  RESYNC_REASON_DAEMON_RESTARTED = 1;
+  RESYNC_REASON_REVISION_AHEAD_OF_DAEMON = 2;
+  RESYNC_REASON_REVISION_EVICTED_FROM_BUFFER = 3;
+  // Detected by the client: a revision that is not exactly the next one.
+  RESYNC_REASON_REVISION_GAP_DETECTED = 4;
+  RESYNC_REASON_EVENT_STREAM_LAGGED = 5;
+}
+
+message ServerRemoved {
+  string node_id = 1;
+}
+
+message WorkspaceRemoved {
+  string workspace_id = 1;
+}
+
+message PaneRemoved {
+  string pane_id = 1;
+}
+
+message TeamRemoved {
+  string team_id = 1;
+}
+
+// A machine running `tmated`, keyed by its Mesh `NodeId`.
+message Server {
+  string node_id = 1;
+  // Canonical Mesh-wide server slug; display only.
+  string slug = 2;
+  string display_name = 3;
+  ServerSource source = 4;
+  ServerStatus status = 5;
+  optional string daemon_version = 6;
+  optional int64 last_seen_at_ms = 7;
+  // A newer node took over this server's slug.
+  bool superseded = 8;
+}
+
+enum ServerSource {
+  SERVER_SOURCE_UNSPECIFIED = 0;
+  SERVER_SOURCE_LOCAL = 1;
+  SERVER_SOURCE_SSH_CONFIG = 2;
+  SERVER_SOURCE_CUSTOM = 3;
+  SERVER_SOURCE_MESH_PEER = 4;
+}
+
+enum ServerStatus {
+  SERVER_STATUS_UNSPECIFIED = 0;
+  SERVER_STATUS_ONLINE = 1;
+  SERVER_STATUS_NOT_INITIALIZED = 2;
+  SERVER_STATUS_OFFLINE = 3;
+  SERVER_STATUS_UPGRADING = 4;
+  SERVER_STATUS_FOREIGN = 5;
+}
+
+// A Workspace with its shared tab layouts and Lead Pane, decided by the owner.
+message Workspace {
+  string workspace_id = 1;
+  string owner_node_id = 2;
+  // Display only; may repeat across workspaces and change on `cd`.
+  string name = 3;
+  bool name_pinned = 4;
+  string root_path = 5;
+  optional string lead_pane_id = 6;
+  // The `wN` number shown in the UI; display only, never a reference.
+  uint32 number = 7;
+  repeated TabLayout tabs = 8;
+  bool auto_checkpoint_enabled = 9;
+  int64 updated_at_ms = 10;
+}
+
+// Split layout of one tab, owned by the workspace record that contains it.
+message TabLayout {
+  // The `tN` number shown in the UI, unique inside this workspace.
+  uint32 number = 1;
+  LayoutNode root = 2;
+  uint64 layout_revision = 3;
+}
+
+message LayoutNode {
+  oneof node {
+    LayoutLeaf leaf = 1;
+    LayoutSplit split = 2;
+  }
+}
+
+message LayoutLeaf {
+  string pane_id = 1;
+}
+
+message LayoutSplit {
+  SplitDirection direction = 1;
+  // Share of `first` in permille.
+  uint32 ratio_milli = 2;
+  LayoutNode first = 3;
+  LayoutNode second = 4;
+}
+
+enum SplitDirection {
+  SPLIT_DIRECTION_UNSPECIFIED = 0;
+  SPLIT_DIRECTION_ROW = 1;
+  SPLIT_DIRECTION_COLUMN = 2;
+}
+
+// A pane with its working state. `tab_number` and `pane_number` are the `tN`/`pN`
+// shown in the UI; display only, never references.
+message Pane {
+  string pane_id = 1;
+  string workspace_id = 2;
+  string owner_node_id = 3;
+  string title = 4;
+  uint32 tab_number = 5;
+  uint32 pane_number = 6;
+  string working_dir = 7;
+  Runtime runtime = 8;
+  PaneStatus status = 9;
+  optional string detected_agent = 10;
+  // An agent in this pane is handling a request (owner-authoritative).
+  bool agent_turn_active = 11;
+  optional string active_tool = 12;
+  bool unread_completed = 13;
+  // Owner record version; newer wins.
+  uint64 version = 14;
+  int64 updated_at_ms = 15;
+}
+
+enum Runtime {
+  RUNTIME_UNSPECIFIED = 0;
+  RUNTIME_LOGIN_SHELL = 1;
+  RUNTIME_COPILOT_CLI = 2;
+  RUNTIME_OPEN_CODE = 3;
+  RUNTIME_CLAUDE_CODE = 4;
+  RUNTIME_CODEX_CLI = 5;
+  RUNTIME_GEMINI_CLI = 6;
+  RUNTIME_DEV_CONTAINER = 7;
+}
+
+enum PaneStatus {
+  PANE_STATUS_UNSPECIFIED = 0;
+  PANE_STATUS_STARTING = 1;
+  PANE_STATUS_RUNNING = 2;
+  PANE_STATUS_IDLE = 3;
+  PANE_STATUS_NEEDS_APPROVAL = 4;
+  PANE_STATUS_WAITING_CREDENTIAL = 5;
+  PANE_STATUS_COMPLETED = 6;
+  PANE_STATUS_FAILED = 7;
+  PANE_STATUS_UNKNOWN_OFFLINE = 8;
+}
+
+// A Team with its members.
+message Team {
+  string team_id = 1;
+  string name = 2;
+  string description = 3;
+  TeamKind kind = 4;
+  repeated TeamMember members = 5;
+  bool require_chain_approval = 6;
+  int64 updated_at_ms = 7;
+}
+
+enum TeamKind {
+  TEAM_KIND_UNSPECIFIED = 0;
+  TEAM_KIND_AGENT = 1;
+  TEAM_KIND_SHELL = 2;
+}
+
+message TeamMember {
+  // Member ID, unique inside its team.
+  string id = 1;
+  string node_id = 2;
+  string workspace_id = 3;
+  optional string pane_id = 4;
+  // `@mention` handle; display only.
+  string alias = 5;
+  string role = 6;
+}
+
+// A Team Chat message. Appended once; applied only to loaded history.
+message TeamMessage {
+  string message_id = 1;
+  string team_id = 2;
+  TeamMessageAuthor author = 3;
+  string body = 4;
+  optional string reply_to_message_id = 5;
+  uint32 hop_depth = 6;
+  TeamPostIntent intent = 7;
+  int64 created_at_ms = 8;
+}
+
+message TeamMessageAuthor {
+  TeamMessageAuthorKind kind = 1;
+  // Set for `TEAM_MESSAGE_AUTHOR_KIND_MEMBER`.
+  optional string node_id = 2;
+  optional string pane_id = 3;
+  string label = 4;
+}
+
+enum TeamMessageAuthorKind {
+  TEAM_MESSAGE_AUTHOR_KIND_UNSPECIFIED = 0;
+  TEAM_MESSAGE_AUTHOR_KIND_USER = 1;
+  TEAM_MESSAGE_AUTHOR_KIND_MEMBER = 2;
+  TEAM_MESSAGE_AUTHOR_KIND_SYSTEM = 3;
+}
+
+// Unspecified is a legacy post that may dispatch `@mentions`.
+enum TeamPostIntent {
+  TEAM_POST_INTENT_UNSPECIFIED = 0;
+  TEAM_POST_INTENT_DISPATCH = 1;
+  TEAM_POST_INTENT_REPORT = 2;
+  TEAM_POST_INTENT_DECISION = 3;
+}
