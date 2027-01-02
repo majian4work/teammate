@@ -153,7 +153,6 @@ impl TmateApp {
                                 if this.self_improve_tab == SelfImproveSubTab::SelfImprove {
                                     this.maybe_auto_launch_self_evolve(window, cx);
                                 } else {
-                                    this.refresh_async(cx);
                                     this.refresh_agent_diagnostics(cx);
                                 }
                                 cx.notify();

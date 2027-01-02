@@ -511,6 +511,28 @@ impl TodoPanelState {
             TodoFetchNext::Idle
         })
     }
+
+    /// What actually follows a landed list: nothing while the Todo tool is hidden. Its debt
+    /// stays owed and the next open edge lists again with a fresh budget.
+    pub(crate) fn follow_up(&mut self, next: TodoFetchNext, shown: bool) -> TodoFetchNext {
+        if shown {
+            return next;
+        }
+        self.retry_armed = false;
+        TodoFetchNext::Idle
+    }
+
+    /// A backoff timer armed after the failed list `generation` fired: retry only if no fetch
+    /// superseded it and the Todo tool is still shown; a hidden tool disarms it.
+    pub(crate) fn retry_due(&mut self, generation: u64, shown: bool) -> bool {
+        if self.fetch_gen != generation || self.fetch_in_flight || !self.retry_armed {
+            return false;
+        }
+        if !shown {
+            self.retry_armed = false;
+        }
+        shown
+    }
 }
 
 /// What follows a landed `ListTodos`.
@@ -727,8 +749,9 @@ impl TmateApp {
         )))
     }
 
-    /// Full `ListTodos` seed. Called at startup, on L1 resync, when the Todo tool opens, and to
-    /// confirm live values that arrived after the last list (`confirm_todos_async`); never polled.
+    /// Full `ListTodos` seed. Called when the Todo tool opens, on L1 resync while it is shown,
+    /// and to confirm live values that arrived after the last list (`confirm_todos_async`); never
+    /// at startup and never polled.
     /// Every entry shares one in-flight slot (`begin_fetch`) and a fresh trigger restarts the
     /// bounded failure backoff.
     pub(crate) fn refresh_todos_async(&mut self, cx: &mut Context<Self>) {
@@ -755,7 +778,8 @@ impl TmateApp {
                 let Some(next) = this.todo_panel.land_fetch(generation, list) else {
                     return;
                 };
-                match next {
+                let shown = this.shown_right_tool() == Some(RightInspectorTab::Todo);
+                match this.todo_panel.follow_up(next, shown) {
                     TodoFetchNext::Idle => {}
                     TodoFetchNext::Refetch => this.issue_todo_list(cx),
                     TodoFetchNext::RetryAfter(delay) => this.retry_todo_list_after(delay, cx),
@@ -772,7 +796,8 @@ impl TmateApp {
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(delay).await;
             let _ = this.update(cx, |this, cx| {
-                if this.todo_panel.fetch_gen == generation && !this.todo_panel.fetch_in_flight {
+                let shown = this.shown_right_tool() == Some(RightInspectorTab::Todo);
+                if this.todo_panel.retry_due(generation, shown) {
                     this.issue_todo_list(cx);
                 }
             });
@@ -781,9 +806,12 @@ impl TmateApp {
     }
 
     /// Event-driven (never polled): one confirming `ListTodos` per burst of live values, and
-    /// none while a list is in flight (its landing re-checks).
+    /// none while a list is in flight (its landing re-checks) or the Todo tool is hidden (its
+    /// next open edge lists anyway).
     pub(crate) fn confirm_todos_async(&mut self, cx: &mut Context<Self>) {
-        if self.todo_panel.needs_confirm() {
+        if self.todo_panel.needs_confirm()
+            && self.shown_right_tool() == Some(RightInspectorTab::Todo)
+        {
             self.refresh_todos_async(cx);
         }
     }
@@ -2146,11 +2174,47 @@ mod tests {
         let src = include_str!("todo_panel.rs");
         for wired in [
             "TodoFetchNext::RetryAfter(delay) => this.retry_todo_list_after(delay, cx),",
-            "if this.todo_panel.fetch_gen == generation && !this.todo_panel.fetch_in_flight {",
+            "if this.todo_panel.retry_due(generation, shown) {",
+            "match this.todo_panel.follow_up(next, shown) {",
             "pub(crate) fn refresh_todos_async(&mut self, cx: &mut Context<Self>) {\n        self.todo_panel.fetch_failures = 0;",
         ] {
             assert!(src.contains(wired), "retry wiring: {wired}");
         }
+    }
+
+    #[test]
+    fn a_hidden_todo_tool_never_refetches_or_retries_and_reopening_lists_again() {
+        use std::time::Duration;
+        let mut st = TodoPanelState::default();
+        // A reply owed a refetch, but the drawer closed while it was in flight.
+        let (g, _) = st.begin_fetch().unwrap();
+        st.owe_refresh();
+        assert_eq!(st.begin_fetch(), None, "second trigger coalesces");
+        let next = st.land_fetch(g, Some(Vec::new())).unwrap();
+        assert_eq!(next, TodoFetchNext::Refetch);
+        assert_eq!(st.follow_up(next, false), TodoFetchNext::Idle);
+        assert_eq!(st.follow_up(next, true), TodoFetchNext::Refetch);
+
+        // A failed list arms a retry; closing the drawer disarms it at landing...
+        st.apply_push(todo("ghost", TodoStatus::Pending, None, 1));
+        let (g, _) = st.begin_fetch().unwrap();
+        let next = st.land_fetch(g, None).unwrap();
+        assert_eq!(next, TodoFetchNext::RetryAfter(Duration::from_secs(1)));
+        assert_eq!(st.follow_up(next, false), TodoFetchNext::Idle);
+        assert!(!st.retry_armed);
+        assert!(!st.retry_due(g, true), "no timer was armed");
+
+        // ...or when its timer fires after the drawer closed.
+        let (g, _) = st.begin_fetch().unwrap();
+        let next = st.land_fetch(g, None).unwrap();
+        assert_eq!(st.follow_up(next, true), next);
+        assert!(!st.retry_due(g, false), "hidden: the timer does not resend");
+        assert!(!st.retry_armed, "and disarms itself");
+        assert!(!st.retry_due(g, true), "a later fire is a no-op too");
+
+        // The debt stays owed: the next open edge lists again.
+        assert!(st.needs_confirm());
+        assert!(st.begin_fetch().is_some());
     }
 
     #[test]

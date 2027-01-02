@@ -180,7 +180,6 @@ impl TmateApp {
                     this.self_improve_tab = SelfImproveSubTab::Debug;
                     this.self_improve_switcher_open = false;
                     this.self_improve_confirm_delete_ws_id = None;
-                    this.refresh_async(cx);
                     this.refresh_agent_diagnostics(cx);
                     cx.notify();
                 }),
@@ -1423,15 +1422,26 @@ impl TmateApp {
                     .child(t(loc, TextKey::DebugAuditTitle)),
             );
 
-        if self.snapshot.audit_log.is_empty() {
+        if self.on_demand.audit_log.is_empty() {
+            let loading = self
+                .on_demand
+                .slot(crate::app::on_demand::OnDemandPanel::AuditLog)
+                .loading();
             audit_card = audit_card.child(
                 div()
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
-                    .child(t(loc, TextKey::EmptyNoAuditLog)),
+                    .child(t(
+                        loc,
+                        if loading {
+                            TextKey::PanelLoading
+                        } else {
+                            TextKey::EmptyNoAuditLog
+                        },
+                    )),
             );
         } else {
-            for entry in self.snapshot.audit_log.iter().take(20) {
+            for entry in self.on_demand.audit_log.iter().take(20) {
                 audit_card = audit_card.child(
                     h_flex()
                         .justify_between()

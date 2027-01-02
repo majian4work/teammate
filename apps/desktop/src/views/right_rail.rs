@@ -785,8 +785,8 @@ mod tests {
         assert_eq!(
             callers,
             vec![
-                ("lib.rs", 1),              // startup seed
-                ("app/panes.rs", 1),        // L1 reconnect / resync seed
+                ("lib.rs", 0),              // no startup seed (EPOCH2 §10)
+                ("app/panes.rs", 1),        // reconnect / resync, only while Todo is shown
                 ("app/workspaces.rs", 0),   // Quick Switcher routes through the rail
                 ("views/right_rail.rs", 1), // Todo tool becomes visible
             ]

@@ -3,7 +3,7 @@ use super::*;
 impl TmateApp {
     pub(crate) fn render_bots_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let loc = self.locale;
-        let header_actions = if self.snapshot.bot_rules.is_empty() {
+        let header_actions = if self.on_demand.bot_rules.is_empty() {
             Vec::new()
         } else {
             vec![
@@ -32,7 +32,20 @@ impl TmateApp {
             .gap_3()
             .overflow_y_scrollbar();
 
-        if self.snapshot.bot_rules.is_empty() {
+        if self
+            .on_demand
+            .slot(crate::app::on_demand::OnDemandPanel::Automation)
+            .loading()
+        {
+            col = col.child(
+                div()
+                    .py_8()
+                    .text_xs()
+                    .text_center()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(t(loc, TextKey::PanelLoading)),
+            );
+        } else if self.on_demand.bot_rules.is_empty() {
             col = col.child(
                 v_flex()
                     .py_8()
@@ -54,8 +67,8 @@ impl TmateApp {
                     ),
             );
         } else {
-            let mut rows: Vec<AnyElement> = Vec::with_capacity(self.snapshot.bot_rules.len());
-            for (idx, rule) in self.snapshot.bot_rules.iter().enumerate() {
+            let mut rows: Vec<AnyElement> = Vec::with_capacity(self.on_demand.bot_rules.len());
+            for (idx, rule) in self.on_demand.bot_rules.iter().enumerate() {
                 let rid = rule.id.clone();
                 let rid_del = rule.id.clone();
                 let rule_toggle = rule.clone();
@@ -170,7 +183,7 @@ impl TmateApp {
             col = col.child(Self::section_group(rows, cx));
         }
 
-        if !self.snapshot.bot_runs.is_empty() {
+        if !self.on_demand.bot_runs.is_empty() {
             col = col.child(
                 div()
                     .pt_1()
@@ -180,7 +193,7 @@ impl TmateApp {
                     .child(t(loc, TextKey::RecentRunsTitle)),
             );
             let run_rows: Vec<AnyElement> = self
-                .snapshot
+                .on_demand
                 .bot_runs
                 .iter()
                 .take(15)

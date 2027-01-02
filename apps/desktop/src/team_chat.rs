@@ -1606,7 +1606,9 @@ impl TmateApp {
     /// Reloads the recent Dispatch list, then re-reads by id (off the UI thread) the launch
     /// Dispatches of live delegated children that fell off its cap, so long-lived children keep
     /// their terminal status after a restart or resync (`docs/design/DELEGATION.md` §7).
-    pub(crate) fn refresh_dispatches_async(&mut self, cx: &mut Context<Self>) {
+    /// On-demand Dispatch list load `generation` (see `app::on_demand`): a reply for a view that
+    /// was hidden or superseded meanwhile is dropped.
+    pub(crate) fn refresh_dispatches_async(&mut self, generation: u64, cx: &mut Context<Self>) {
         let client = self.client.clone();
         let runtime = self.runtime.clone();
         cx.spawn(async move |this, cx| {
@@ -1614,10 +1616,18 @@ impl TmateApp {
             let res = runtime
                 .spawn(async move { list_client.list_dispatches(None, None).await })
                 .await;
-            let Ok(Ok(list)) = res else {
-                return;
+            let list = match res {
+                Ok(Ok(list)) => Some(list),
+                _ => None,
             };
-            let Ok(missing) = this.update(cx, |this, cx| {
+            let Ok((missing, baseline)) = this.update(cx, |this, cx| {
+                if !this.dispatch_load_current(generation) {
+                    return (Vec::new(), Vec::new());
+                }
+                let Some(list) = list else {
+                    this.land_dispatch_load(generation, false, cx);
+                    return (Vec::new(), Vec::new());
+                };
                 let live = crate::views::delegation::live_launch_dispatch_ids(
                     this.snapshot.sessions.iter(),
                 );
@@ -1626,25 +1636,35 @@ impl TmateApp {
                     list,
                     &live,
                 );
+                let baseline =
+                    crate::views::delegation::launch_backfill_baseline(&this.dispatches, &missing);
                 this.ensure_dispatch_anim_loop(cx);
+                this.land_dispatch_load(generation, true, cx);
                 cx.notify();
-                missing
+                (missing, baseline)
             }) else {
                 return;
             };
             if missing.is_empty() {
                 return;
             }
-            let ids = missing.clone();
             let res = runtime
-                .spawn(async move { client.get_dispatches(ids).await })
+                .spawn(async move { client.get_dispatches(missing).await })
                 .await;
             if let Ok(Ok(found)) = res {
                 let _ = this.update(cx, |this, cx| {
+                    // Hidden, reopened or reloaded meanwhile: a newer load owns the rows.
+                    if !this.dispatch_load_current(generation) {
+                        return;
+                    }
+                    let live = crate::views::delegation::live_launch_dispatch_ids(
+                        this.snapshot.sessions.iter(),
+                    );
                     crate::views::delegation::backfill_launch_dispatches(
                         &mut this.dispatches,
                         found,
-                        &missing,
+                        &baseline,
+                        &live,
                     );
                     this.ensure_dispatch_anim_loop(cx);
                     cx.notify();

@@ -1246,7 +1246,7 @@ impl TmateApp {
         let loc = self.locale;
         let title = format!("{display_name} — {}", t(loc, TextKey::ServerCustomEnvTitle));
 
-        let dotenv = &self.snapshot.dotenv_config;
+        let dotenv = &self.on_demand.dotenv_config;
         let global_vars = tmate_domain::parse_dotenv(&dotenv.raw_dotenv);
         let override_vars = dotenv
             .server_overrides

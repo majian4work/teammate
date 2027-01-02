@@ -238,16 +238,40 @@ pub(crate) fn apply_recent_dispatches(
     fetch
 }
 
+/// The cached row of each id about to be re-read by id, as it was when the read was issued.
+pub(crate) fn launch_backfill_baseline(
+    cache: &[Dispatch],
+    requested: &[String],
+) -> Vec<(String, Option<Dispatch>)> {
+    requested
+        .iter()
+        .map(|id| (id.clone(), cache.iter().find(|d| &d.id == id).cloned()))
+        .collect()
+}
+
 /// Applies a by-id launch Dispatch read. Only requested ids are taken (an N-1 daemon ignores the
-/// ids and answers with its recent list), and a cached terminal status is never rolled back.
+/// ids and answers with its recent list), only for children that are still live, and only while
+/// the cached row is exactly what it was when the read was issued: a `dispatch.updated` delta
+/// or a removal that landed meanwhile is newer than the reply and wins.
 pub(crate) fn backfill_launch_dispatches(
     cache: &mut Vec<Dispatch>,
     fetched: Vec<Dispatch>,
-    requested: &[String],
+    baseline: &[(String, Option<Dispatch>)],
+    live_launch_ids: &[String],
 ) {
-    for d in fetched.into_iter().filter(|d| requested.contains(&d.id)) {
-        match cache.iter_mut().find(|c| c.id == d.id) {
-            Some(slot) if !slot.status.is_terminal() => *slot = d,
+    for d in fetched {
+        let Some((_, before)) = baseline.iter().find(|(id, _)| *id == d.id) else {
+            continue;
+        };
+        if !live_launch_ids.contains(&d.id) {
+            continue;
+        }
+        let pos = cache.iter().position(|c| c.id == d.id);
+        if pos.map(|i| &cache[i]) != before.as_ref() {
+            continue;
+        }
+        match pos {
+            Some(i) if !cache[i].status.is_terminal() => cache[i] = d,
             Some(_) => {}
             None => cache.push(d),
         }
@@ -540,7 +564,8 @@ mod tests {
         // requested id is taken.
         let mut answer = vec![dsp("dsp-unrelated", DispatchStatus::Running)];
         answer.push(dsp("dsp-pane-old", DispatchStatus::Done));
-        backfill_launch_dispatches(&mut cache, answer, &missing);
+        let baseline = launch_backfill_baseline(&cache, &missing);
+        backfill_launch_dispatches(&mut cache, answer, &baseline, &live);
         assert_eq!(cache.len(), 201);
         let launch = cache.iter().find(|d| d.id == "dsp-pane-old");
         assert_eq!(
@@ -555,10 +580,13 @@ mod tests {
         assert!(cache.iter().any(|d| d.id == "dsp-pane-old"));
 
         // A cached terminal status is never rolled back by a late by-id answer.
+        let requested = ["dsp-pane-old".to_string()];
+        let baseline = launch_backfill_baseline(&cache, &requested);
         backfill_launch_dispatches(
             &mut cache,
             vec![dsp("dsp-pane-old", DispatchStatus::Running)],
-            &["dsp-pane-old".to_string()],
+            &baseline,
+            &live,
         );
         let launch = cache.iter().find(|d| d.id == "dsp-pane-old").unwrap();
         assert_eq!(launch.status, DispatchStatus::Done);
@@ -569,6 +597,51 @@ mod tests {
         assert_eq!(cache.len(), 200);
         assert!(cache.iter().any(|d| d.id == "dsp-pane-old"));
         assert!(cache.iter().any(|d| d.id == "dsp-new"));
+    }
+
+    #[test]
+    fn late_by_id_reply_never_overwrites_a_newer_delta_or_revives_a_removed_row() {
+        let live = vec![
+            "dsp-a".to_string(),
+            "dsp-b".to_string(),
+            "dsp-c".to_string(),
+        ];
+        let mut cache = vec![dsp("dsp-a", DispatchStatus::Queued)];
+        let requested = live.clone();
+        let baseline = launch_backfill_baseline(&cache, &requested);
+        // While the read is in flight: `dsp-a` gets a newer non-terminal delta, `dsp-b` arrives
+        // by delta, and the child of `dsp-c` exits.
+        cache[0].status = DispatchStatus::Running;
+        cache[0].last_activity_ms = Some(2);
+        cache.insert(0, dsp("dsp-b", DispatchStatus::Sent));
+        let live_now = vec!["dsp-a".to_string(), "dsp-b".to_string()];
+        backfill_launch_dispatches(
+            &mut cache,
+            vec![
+                dsp("dsp-a", DispatchStatus::Queued),
+                dsp("dsp-b", DispatchStatus::Queued),
+                dsp("dsp-c", DispatchStatus::Running),
+            ],
+            &baseline,
+            &live_now,
+        );
+        let status = |id: &str| cache.iter().find(|d| d.id == id).map(|d| d.status);
+        assert_eq!(status("dsp-a"), Some(DispatchStatus::Running));
+        assert_eq!(status("dsp-b"), Some(DispatchStatus::Sent));
+        assert_eq!(status("dsp-c"), None, "removed child is not written back");
+
+        // Nothing changed meanwhile: the reply is applied.
+        let baseline = launch_backfill_baseline(&cache, &requested);
+        backfill_launch_dispatches(
+            &mut cache,
+            vec![dsp("dsp-a", DispatchStatus::Done)],
+            &baseline,
+            &live_now,
+        );
+        assert_eq!(
+            cache.iter().find(|d| d.id == "dsp-a").map(|d| d.status),
+            Some(DispatchStatus::Done)
+        );
     }
 
     #[test]
@@ -583,9 +656,22 @@ mod tests {
         let body = &src[start..];
         let body = &body[..body.find(".detach();").unwrap()];
         assert!(body.contains("delegation::apply_recent_dispatches("));
-        assert!(body.contains("runtime.spawn(asyncmove{client.get_dispatches(ids).await})"));
+        assert!(body.contains("runtime.spawn(asyncmove{client.get_dispatches(missing).await})"));
         assert!(body.contains("ifmissing.is_empty(){return;}"));
-        assert!(body.contains("delegation::backfill_launch_dispatches("));
+        assert!(body.contains("delegation::launch_backfill_baseline(&this.dispatches,&missing)"));
+        // The by-id reply lands only for the load that issued it, against the live set of now.
+        let backfill = &body[body.find("client.get_dispatches(").unwrap()..];
+        let guard = backfill
+            .find("if!this.dispatch_load_current(generation){return;}")
+            .expect("by-id reply is generation-guarded");
+        assert!(
+            guard
+                < backfill
+                    .find("delegation::backfill_launch_dispatches(")
+                    .unwrap()
+        );
+        assert!(backfill.contains("&baseline,&live,"));
+        assert!(backfill.contains("delegation::live_launch_dispatch_ids("));
         assert!(!body.contains("block_on("));
         assert!(!body.contains("this.dispatches=list"));
         assert!(!src.contains("self.dispatches.truncate("));

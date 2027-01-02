@@ -1483,15 +1483,9 @@ pub struct WorkbenchSnapshot {
     pub workspaces: Vec<WorkspaceRecord>,
     pub sessions: Vec<PaneRecord>,
     pub teams: Vec<tmate_domain::Team>,
-    pub credentials: Option<CredentialCatalogView>,
-    pub dotenv_config: tmate_domain::DotenvConfig,
-    pub shared_user_settings: Option<tmate_domain::SharedUserSettingsView>,
-    pub bot_rules: Vec<BotRule>,
-    pub bot_runs: Vec<BotRun>,
     pub approvals: Vec<ApprovalItem>,
     /// When `approvals` was fetched (`0` = never); guards against out-of-order replies.
     pub approvals_gen: u64,
-    pub audit_log: Vec<AuditEntry>,
     pub incompatible: tmate_protocol::IncompatibleEntitiesReport,
     pub last_error: Option<String>,
 }
@@ -1704,6 +1698,7 @@ pub struct TmateApp {
     pub(crate) team_chat_error: Option<String>,
     pub(crate) labs_bots_enabled: bool,
     pub(crate) agent_diagnostics: Option<tmate_protocol::AgentDiagnosticsSnapshot>,
+    pub(crate) on_demand: crate::app::on_demand::OnDemandData,
     pub(crate) dynamic_creds_probing: bool,
     pub(crate) rename_session_input: Entity<InputState>,
     pub(crate) rename_server_input: Entity<InputState>,
@@ -2607,6 +2602,7 @@ impl TmateApp {
             team_chat_error: None,
             labs_bots_enabled: ui_prefs.labs_bots_enabled,
             agent_diagnostics: None,
+            on_demand: Default::default(),
             dynamic_creds_probing: false,
             rename_session_input,
             rename_server_input,
@@ -2794,12 +2790,10 @@ impl TmateApp {
         if app.local_protocol_mismatch.is_none() {
             // Start single long-lived L1 push subscription stream seeded from Stage-1 snapshot revision.
             app.start_l1_subscription(cx);
-            app.refresh_dispatches_async(cx);
-            // Seed the Todo cache (rail badge); `todo.updated` pushes keep it current.
-            app.refresh_todos_async(cx);
 
-            // Stage 2 (async background): hydrate secondary panels (credentials, bots,
-            // audit log) right after first paint without slowing down window open.
+            // Stage 2 (async background): the rest of the core snapshot (approvals, incompatible
+            // peers) right after first paint. Low-frequency panels, the dispatch list and Todo
+            // load only when their view becomes visible (`app::on_demand`).
             let init_client = Arc::clone(&app.client);
             let init_rt = Arc::clone(&app.runtime);
             cx.spawn(async move |weak, cx| {
@@ -2864,6 +2858,7 @@ impl Render for TmateApp {
         self.sync_visible_panes_if_changed(cx);
         self.reconcile_todo_transient();
         self.sync_right_drawer_edge(cx);
+        self.sync_on_demand_visibility(cx);
         self.sync_workspace_file_watch_if_changed(cx);
         if !window.is_window_hovered()
             && self
@@ -2982,15 +2977,10 @@ async fn fetch_snapshot(
     let workspaces = client.list_workspaces().await.unwrap_or_default();
     let sessions = client.list_panes().await.unwrap_or_default();
     let teams = client.list_teams().await.unwrap_or_default();
-    let credentials = client.list_credentials().await.ok();
-    let dotenv_config = client.get_dotenv_config().await.unwrap_or_default();
-    let shared_user_settings = client.get_shared_user_settings().await.ok();
-    let (bot_rules, bot_runs) = client.list_bots().await.unwrap_or_default();
     // A failed fetch fails the refresh instead of faking "no approvals": an empty list would
     // hide live in-pane cards and drop their decided-version floors.
     let approvals_gen = crate::views::pane_needs_you::next_approval_fetch_gen();
     let approvals = client.list_approvals().await?;
-    let audit_log = client.list_audit_log(60).await.unwrap_or_default();
     let incompatible = client
         .list_incompatible_entities()
         .await
@@ -3001,14 +2991,8 @@ async fn fetch_snapshot(
         workspaces,
         sessions,
         teams,
-        credentials,
-        dotenv_config,
-        shared_user_settings,
-        bot_rules,
-        bot_runs,
         approvals,
         approvals_gen,
-        audit_log,
         incompatible,
         last_error: None,
     })
@@ -3402,11 +3386,9 @@ mod tests {
         compute_outdated_dev_sync_targets, compute_outdated_release_targets, parse_ssh_command,
     };
     use tmate_domain::{
-        DynamicCredentialKind, DynamicCredentialState, PaneRecord, PaneStatus, RuntimeKind,
-        ServerRecord, ServerSource, ServerStatus,
+        PaneRecord, PaneStatus, RuntimeKind, ServerRecord, ServerSource, ServerStatus,
     };
     use tmate_i18n::{Locale, TextKey, t};
-    use tmate_protocol::CredentialCatalogView;
 
     #[test]
     fn r5_foreign_known_platform_skips_desktop_ssh_probe() {
@@ -3555,29 +3537,14 @@ mod tests {
                 ..Default::default()
             }],
             teams: Vec::new(),
-            dotenv_config: Default::default(),
-            shared_user_settings: None,
-            credentials: Some(CredentialCatalogView {
-                dynamic: vec![DynamicCredentialState {
-                    id: "dyn-ssh-agent".into(),
-                    kind: DynamicCredentialKind::SshAgent,
-                    display_name: "Local SSH Agent".into(),
-                    enabled: true,
-                    detected_locally: true,
-                    provider_clients: vec!["local".into()],
-                }],
-            }),
-            bot_rules: Vec::new(),
-            bot_runs: Vec::new(),
             approvals: Vec::new(),
             approvals_gen: 0,
-            audit_log: Vec::new(),
             incompatible: Default::default(),
             last_error: None,
         };
 
         assert_eq!(snap.servers.len(), 2);
-        assert_eq!(snap.credentials.as_ref().unwrap().dynamic.len(), 1);
+        assert_eq!(snap.sessions.len(), 1);
         assert_eq!(t(Locale::En, TextKey::NavWorkspaces), "Workspaces");
         assert_eq!(t(Locale::ZhCn, TextKey::NavWorkspaces), "工作区");
     }

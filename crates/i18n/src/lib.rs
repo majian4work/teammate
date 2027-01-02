@@ -570,6 +570,7 @@ pub enum TextKey {
     TodoErrDaemonUnavailable,
     TodoLoading,
     TodoLoadFailed,
+    PanelLoading,
 }
 
 pub fn t(locale: Locale, key: TextKey) -> &'static str {
@@ -2311,6 +2312,8 @@ pub fn t(locale: Locale, key: TextKey) -> &'static str {
         (Locale::ZhCn, TextKey::TodoErrDaemonUnavailable) => "无法连接 Teammate 服务",
         (Locale::En, TextKey::TodoLoading) => "Loading todos…",
         (Locale::ZhCn, TextKey::TodoLoading) => "正在加载待办…",
+        (Locale::En, TextKey::PanelLoading) => "Loading…",
+        (Locale::ZhCn, TextKey::PanelLoading) => "正在加载…",
         (Locale::En, TextKey::TodoLoadFailed) => "Couldn't load todos",
         (Locale::ZhCn, TextKey::TodoLoadFailed) => "待办加载失败",
     }

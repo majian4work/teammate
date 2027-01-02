@@ -8,8 +8,8 @@ impl TmateApp {
     ) -> impl IntoElement {
         self.sync_global_env_row_inputs(window, cx);
         let loc = self.locale;
-        let dotenv_enabled = self.snapshot.dotenv_config.enabled;
-        let shared_view = self.snapshot.shared_user_settings.clone();
+        let dotenv_enabled = self.on_demand.dotenv_config.enabled;
+        let shared_view = self.on_demand.shared_user_settings.clone();
         let local_node_id = self
             .snapshot
             .status
@@ -198,7 +198,7 @@ impl TmateApp {
             .overflow_y_scrollbar()
             .child(dotenv_card);
 
-        if let Some(catalog) = &self.snapshot.credentials {
+        if let Some(catalog) = &self.on_demand.credentials {
             let mut dyn_rows: Vec<AnyElement> = Vec::with_capacity(catalog.dynamic.len() + 1);
             dyn_rows.push(
                 h_flex()

@@ -1,3 +1,4 @@
+use crate::app::on_demand::OnDemandPanel;
 use crate::*;
 
 /// The newest submitted `(generation, value)` awaiting the writer thread, and its wakeup.
@@ -175,25 +176,6 @@ impl TmateApp {
         ui_prefs_writer().submit(self.ui_prefs_snapshot());
     }
 
-    /// On-demand async fetch of local, metadata-only Hook & MCP diagnostics when Debug view is visible.
-    pub(crate) fn refresh_agent_diagnostics(&mut self, cx: &mut Context<Self>) {
-        let client = Arc::clone(&self.client);
-        let rt = Arc::clone(&self.runtime);
-        cx.spawn(async move |weak, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move { rt.block_on(client.get_agent_diagnostics()) })
-                .await;
-            let _ = weak.update(cx, |this, cx| {
-                if let Ok(snap) = res {
-                    this.agent_diagnostics = Some(snap);
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
-    }
-
     pub(crate) fn toggle_dynamic_cred(
         &mut self,
         kind: DynamicCredentialKind,
@@ -244,7 +226,7 @@ impl TmateApp {
             let _ = this.update(cx, |this, cx| {
                 this.dynamic_creds_probing = false;
                 if let Ok(catalog) = res {
-                    this.snapshot.credentials = Some(catalog);
+                    this.on_demand.credentials = Some(catalog);
                 }
                 cx.notify();
             });
@@ -258,11 +240,11 @@ impl TmateApp {
         cx: &mut Context<Self>,
     ) {
         if self.env_rows_synced_raw.as_deref()
-            == Some(self.snapshot.dotenv_config.raw_dotenv.as_str())
+            == Some(self.on_demand.dotenv_config.raw_dotenv.as_str())
         {
             return;
         }
-        let vars = tmate_domain::parse_dotenv(&self.snapshot.dotenv_config.raw_dotenv);
+        let vars = tmate_domain::parse_dotenv(&self.on_demand.dotenv_config.raw_dotenv);
         let mut rows = Vec::with_capacity(vars.len());
         for (key, val) in vars {
             let key_input = cx.new(|cx| {
@@ -301,7 +283,7 @@ impl TmateApp {
             });
         }
         self.env_row_inputs = rows;
-        self.env_rows_synced_raw = Some(self.snapshot.dotenv_config.raw_dotenv.clone());
+        self.env_rows_synced_raw = Some(self.on_demand.dotenv_config.raw_dotenv.clone());
     }
 
     pub(crate) fn commit_global_env_row(
@@ -336,7 +318,7 @@ impl TmateApp {
             return;
         }
 
-        let mut config = self.snapshot.dotenv_config.clone();
+        let mut config = self.on_demand.dotenv_config.clone();
         let mut vars = tmate_domain::parse_dotenv(&config.raw_dotenv);
         if new_key == old_key && vars.get(&old_key).map(String::as_str) == Some(new_val.as_str()) {
             return;
@@ -351,7 +333,7 @@ impl TmateApp {
         self.env_row_inputs[idx].original_key = new_key;
         self.apply_dotenv_config(config, cx);
         if !key_changed {
-            self.env_rows_synced_raw = Some(self.snapshot.dotenv_config.raw_dotenv.clone());
+            self.env_rows_synced_raw = Some(self.on_demand.dotenv_config.raw_dotenv.clone());
         }
     }
 
@@ -363,7 +345,7 @@ impl TmateApp {
             cx.notify();
             return;
         }
-        let mut config = self.snapshot.dotenv_config.clone();
+        let mut config = self.on_demand.dotenv_config.clone();
         let mut vars = tmate_domain::parse_dotenv(&config.raw_dotenv);
         vars.insert(key, val);
         config.raw_dotenv = tmate_domain::format_dotenv(&vars);
@@ -384,7 +366,7 @@ impl TmateApp {
                 .await;
             let _ = weak.update(cx, |this, cx| match res {
                 Ok(view) => {
-                    this.snapshot.shared_user_settings = Some(view);
+                    this.on_demand.shared_user_settings = Some(view);
                     this.refresh_async(cx);
                 }
                 Err(e) => {
@@ -433,7 +415,7 @@ impl TmateApp {
                 .await;
             let _ = weak.update(cx, |this, cx| match res {
                 Ok(view) => {
-                    this.snapshot.shared_user_settings = Some(view);
+                    this.on_demand.shared_user_settings = Some(view);
                     this.refresh_async(cx);
                 }
                 Err(e) => {
@@ -446,7 +428,7 @@ impl TmateApp {
     }
 
     pub(crate) fn remove_global_env_var(&mut self, key: String, cx: &mut Context<Self>) {
-        let mut config = self.snapshot.dotenv_config.clone();
+        let mut config = self.on_demand.dotenv_config.clone();
         let mut vars = tmate_domain::parse_dotenv(&config.raw_dotenv);
         vars.remove(&key);
         config.raw_dotenv = tmate_domain::format_dotenv(&vars);
@@ -454,13 +436,13 @@ impl TmateApp {
     }
 
     pub(crate) fn toggle_dotenv_global(&mut self, enabled: bool, cx: &mut Context<Self>) {
-        let mut config = self.snapshot.dotenv_config.clone();
+        let mut config = self.on_demand.dotenv_config.clone();
         config.enabled = enabled;
         self.apply_dotenv_config(config, cx);
     }
 
     pub(crate) fn toggle_dotenv_server(&mut self, server_id: String, cx: &mut Context<Self>) {
-        let mut config = self.snapshot.dotenv_config.clone();
+        let mut config = self.on_demand.dotenv_config.clone();
         if let Some(pos) = config
             .disabled_servers
             .iter()
@@ -528,7 +510,7 @@ impl TmateApp {
             cx.notify();
             return;
         }
-        let mut config = self.snapshot.dotenv_config.clone();
+        let mut config = self.on_demand.dotenv_config.clone();
         let global_vars = tmate_domain::parse_dotenv(&config.raw_dotenv);
         let mut overrides = config
             .server_overrides
@@ -567,7 +549,7 @@ impl TmateApp {
         key: String,
         cx: &mut Context<Self>,
     ) {
-        let mut config = self.snapshot.dotenv_config.clone();
+        let mut config = self.on_demand.dotenv_config.clone();
         let is_global = tmate_domain::parse_dotenv(&config.raw_dotenv).contains_key(&key);
         let mut overrides = config
             .server_overrides
@@ -597,7 +579,7 @@ impl TmateApp {
         key: String,
         cx: &mut Context<Self>,
     ) {
-        let mut config = self.snapshot.dotenv_config.clone();
+        let mut config = self.on_demand.dotenv_config.clone();
         let entry = config
             .server_disabled_keys
             .entry(server_id.clone())
@@ -620,6 +602,11 @@ impl TmateApp {
         config: tmate_domain::DotenvConfig,
         cx: &mut Context<Self>,
     ) {
+        // Every edit starts from the owner's config; before it has loaded the local value is a
+        // placeholder default and saving it would wipe the owner's variables.
+        if !self.on_demand.slot(OnDemandPanel::EnvConfig).loaded() {
+            return;
+        }
         let client = Arc::clone(&self.client);
         let rt = Arc::clone(&self.runtime);
         cx.spawn(async move |weak, cx| {
@@ -632,7 +619,10 @@ impl TmateApp {
             let _ = weak.update(cx, |this, cx| {
                 match res {
                     Ok(saved) => {
-                        this.snapshot.dotenv_config = saved;
+                        this.on_demand.dotenv_config = saved;
+                        this.on_demand
+                            .slot_mut(OnDemandPanel::EnvConfig)
+                            .supersede();
                         this.snapshot.last_error = None;
                     }
                     Err(err) => {

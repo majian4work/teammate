@@ -213,15 +213,29 @@ impl TmateApp {
             });
 
         if is_env {
-            return v_flex()
+            use crate::app::on_demand::OnDemandPanel;
+            let loading = self.on_demand.slot(OnDemandPanel::EnvConfig).loading()
+                || self.on_demand.slot(OnDemandPanel::Credentials).loading();
+            let page = v_flex()
                 .flex_1()
                 .size_full()
                 .min_w_0()
                 .min_h_0()
                 .overflow_hidden()
                 .bg(cx.theme().background)
-                .child(tab_bar)
-                .child(self.render_credentials_view(window, cx));
+                .child(tab_bar);
+            // Env rows are built from the owner's config: never from the placeholder default.
+            return if loading {
+                page.child(
+                    div()
+                        .p_4()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(t(self.locale, TextKey::PanelLoading)),
+                )
+            } else {
+                page.child(self.render_credentials_view(window, cx))
+            };
         }
 
         let mut col = v_flex()
@@ -471,9 +485,9 @@ impl TmateApp {
                         let sid = srv.id.clone();
                         let sid_rm = srv.id.clone();
                         let sid_custom = srv.id.clone();
-                        let env_hook_on = self.snapshot.dotenv_config.enabled
+                        let env_hook_on = self.on_demand.dotenv_config.enabled
                             && !self
-                                .snapshot
+                                .on_demand
                                 .dotenv_config
                                 .disabled_servers
                                 .iter()

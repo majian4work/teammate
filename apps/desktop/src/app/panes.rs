@@ -1,6 +1,7 @@
 use super::catchup::{
     CatchupReply, DeferredLive, LiveChunkAction, RetryTicket, classify_live_chunk, runner_replaced,
 };
+use crate::app::on_demand::OnDemandPanel;
 use crate::*;
 
 /// Returns `true` when `sess.title` was explicitly provided by the user (e.g.
@@ -1240,6 +1241,7 @@ impl TmateApp {
                 let mut files_changed_events: Vec<(String, String)> = Vec::new();
                 let mut dispatch_updates: Vec<tmate_domain::Dispatch> = Vec::new();
                 let mut todo_updates: Vec<tmate_domain::TodoItem> = Vec::new();
+                let mut invalidated_panels: Vec<OnDemandPanel> = Vec::new();
                 let mut latest_banner: Option<String> = None;
                 let mut need_snapshot_refresh = false;
                 let mut need_resync_catchup = false;
@@ -1310,6 +1312,16 @@ impl TmateApp {
                                     serde_json::from_value::<tmate_domain::TodoItem>(v.clone()).ok()
                                 }) {
                                     todo_updates.push(item);
+                                }
+                            } else if let panels @ [_, ..] =
+                                crate::app::on_demand::panels_for_event(&ev.event_type)
+                            {
+                                // Low-frequency data lives outside the core snapshot: invalidate
+                                // only its own panels (refetched only while visible).
+                                for panel in panels {
+                                    if !invalidated_panels.contains(panel) {
+                                        invalidated_panels.push(*panel);
+                                    }
                                 }
                             } else {
                                 if ev.event_type == "server.bootstrap" {
@@ -1447,12 +1459,17 @@ impl TmateApp {
                         reconnected_from_drop,
                         this.snapshot.status.is_some(),
                     );
-                    if connect_needs_snapshot {
-                        this.refresh_dispatches_async(cx);
-                    }
                     if connect_needs_snapshot || need_resync_catchup {
-                        // `todo.updated` pushes may have been missed: reseed the Todo cache once.
-                        this.refresh_todos_async(cx);
+                        // Deltas may have been missed: reload the on-demand lists that are on
+                        // screen; hidden ones load on their next visible edge.
+                        this.invalidate_all_on_demand(cx);
+                        if this.shown_right_tool() == Some(RightInspectorTab::Todo) {
+                            this.refresh_todos_async(cx);
+                        }
+                    } else {
+                        for panel in invalidated_panels {
+                            this.invalidate_on_demand_panel(panel, cx);
+                        }
                     }
                     if changed {
                         this.sync_status_notice_timer(cx);
