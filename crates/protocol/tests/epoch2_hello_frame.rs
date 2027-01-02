@@ -38,6 +38,10 @@ fn snapshot_path(name: &str) -> PathBuf {
     crate_dir().join("snapshots").join("epoch2").join(name)
 }
 
+/// Golden check of the exact pretty JSON. Typed messages keep their struct field order in
+/// every build; a `serde_json::Value` must go through [`SortedKeys`] instead, because its
+/// object key order follows whether Cargo feature unification enabled
+/// `serde_json/preserve_order` (it does under `cargo test --workspace`, not under `-p`).
 fn assert_golden_json<T: Serialize>(name: &str, value: &T) -> String {
     let path = snapshot_path(&format!("{name}.json"));
     let actual = format!("{}\n", serde_json::to_string_pretty(value).unwrap());
@@ -50,6 +54,55 @@ fn assert_golden_json<T: Serialize>(name: &str, value: &T) -> String {
         .replace("\r\n", "\n");
     assert_eq!(actual, expected, "snapshot {name}.json changed. {HINT}");
     expected
+}
+
+/// Serializes a `serde_json::Value` with every object's keys in sorted order, whatever map
+/// type `serde_json::Map` is in this build, so its golden bytes are build-independent.
+struct SortedKeys<'a>(&'a serde_json::Value);
+
+impl Serialize for SortedKeys<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::{SerializeMap, SerializeSeq};
+        match self.0 {
+            serde_json::Value::Object(map) => {
+                let mut entries: Vec<_> = map.iter().collect();
+                entries.sort_by(|a, b| a.0.cmp(b.0));
+                let mut out = serializer.serialize_map(Some(entries.len()))?;
+                for (key, value) in entries {
+                    out.serialize_entry(key, &SortedKeys(value))?;
+                }
+                out.end()
+            }
+            serde_json::Value::Array(items) => {
+                let mut out = serializer.serialize_seq(Some(items.len()))?;
+                for item in items {
+                    out.serialize_element(&SortedKeys(item))?;
+                }
+                out.end()
+            }
+            scalar => scalar.serialize(serializer),
+        }
+    }
+}
+
+/// Regression guard: `SortedKeys` output never depends on insertion order, so a Value-backed
+/// golden passes identically with and without `serde_json/preserve_order`.
+#[test]
+fn value_goldens_are_independent_of_serde_json_key_order() {
+    let reversed: serde_json::Value =
+        serde_json::from_str(r#"{"z":1,"b":{"y":[{"k":1,"a":2}],"a":null},"a":"x"}"#).unwrap();
+    assert_eq!(
+        serde_json::to_string(&SortedKeys(&reversed)).unwrap(),
+        r#"{"a":"x","b":{"a":null,"y":[{"a":2,"k":1}]},"z":1}"#
+    );
+    let mut built = serde_json::Map::new();
+    built.insert("message".into(), "m".into());
+    built.insert("kind".into(), "unsupported".into());
+    let built = serde_json::Value::Object(built);
+    assert_eq!(
+        serde_json::to_string(&SortedKeys(&built)).unwrap(),
+        r#"{"kind":"unsupported","message":"m"}"#
+    );
 }
 
 fn offer(business: Layer) -> Offer {
@@ -201,7 +254,7 @@ fn foreign_rejections_are_golden_and_read_as_epoch1_unsupported() {
         (HelloPath::Runner, "runner_foreign_rejection"),
     ] {
         let value = hello::rejection(path, "0.6.0", &message);
-        let json = assert_golden_json(name, &value);
+        let json = assert_golden_json(name, &SortedKeys(&value));
         let read_message = match path {
             HelloPath::Ipc => match epoch1::<L0Response>(&json) {
                 L0Response::Unsupported { message } => message,
