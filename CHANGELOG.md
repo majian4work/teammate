@@ -1,5 +1,18 @@
 # Changelog
 
+## v0.5.1
+
+> **Epoch 1 stability & polish release**: stays on `EPOCH = 1` (`L0`/`L1`/`L2`/`L3` = `1`, `storage_schema = 2`), fully rolling-compatible with `0.5.0` and `0.4.0` peers and live `tmate-runner` processes.
+
+### Features
+- **Bundled tiered agent skills**: ships the built-in `teammate` skill to every launched agent pane (plus `self-evolve` and `ui-craft` in Self-Improve sessions) strictly per-launch via safe directory materialization without writing user-global agent configs.
+- **Agent MCP parity**: added read-only `tmate_team_list` and `tmate_team_messages` MCP tools, added `workspace_id` filtering to `tmate_todo_list`, and updated the bundled `teammate` skill so agents default to MCP collaboration tools (with a static tool-name guard).
+
+### Performance & Reliability
+- **On-demand Desktop low-frequency panels**: removed `credentials`, `dotenv_config`, `shared_user_settings`, `bot_rules`/`bot_runs`, and `audit_log` from core snapshots and `Resync`, eliminated startup dispatch/todo prefetches, added category-scoped invalidation and generation guards on panel/dispatch/todo/diagnostic loads, and added localized loading states.
+- **Epoch 2 internal groundwork (opt-in / inactive by default)**: landed pinned Buf + Buffa codegen (`cargo xtask protocol`), L0/L1/L2/L3 proto skeletons, L1 Delta Hub/Publisher/Client/CLI opt-in paths, and cross-epoch Foreign refusal tests without changing Epoch 1 default entry points.
+- **CI & repository hygiene**: moved compatibility matrix manifest and scripts under `.github/ci/` and stabilized cross-platform CI across Windows and Linux.
+
 ## v0.5.0
 
 > **Epoch 1 rolling release**: stays on `EPOCH = 1` (`L0`/`L1`/`L2`/`L3` = `1`, `storage_schema = 2`) with backward/forward rolling compatibility against Epoch 1 `0.4.0` peers and live `tmate-runner` processes. (The historical pre-Epoch-1 `v0.4.0` notes below describe the earlier Session→Pane transition and do not apply to rolling upgrades from Epoch 1 `0.4.0` to `0.5.0`.)
