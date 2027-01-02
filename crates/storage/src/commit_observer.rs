@@ -238,18 +238,19 @@ impl Store {
     /// Opens the observer's gate and returns every observed row as stored now (`meta`: the
     /// Team report rows). Taken under the connection lock, so each later write is delivered
     /// with a `seq` above [`ObservedLoad::last_seq`] and every earlier one is in the rows.
+    /// The gate opens only when the whole load succeeds; a failed load can be retried.
     pub fn load_observed(&self) -> Result<ObservedLoad, StorageError> {
         let conn = self.conn.lock().expect("store mutex poisoned");
         let Some(capture) = conn.capture else {
             return Ok(ObservedLoad::default());
         };
-        if !capture.gate.load(Ordering::Relaxed) {
+        let opening = !capture.gate.load(Ordering::Relaxed);
+        if opening {
             install_triggers(&conn)?;
             conn.execute(&format!("DELETE FROM temp.{CHANGELOG}"), [])?;
             capture
                 .drained_at
                 .store(conn.total_changes(), Ordering::Relaxed);
-            capture.gate.store(true, Ordering::Relaxed);
         }
         let mut rows = Vec::new();
         for &(table, key_col, value_col) in OBSERVED_TABLES {
@@ -279,6 +280,9 @@ impl Store {
                     .collect::<Result<_, _>>()?
             };
             rows.extend(found);
+        }
+        if opening {
+            capture.gate.store(true, Ordering::Relaxed);
         }
         let last_seq = capture.next_seq.load(Ordering::Relaxed);
         Ok(ObservedLoad { last_seq, rows })

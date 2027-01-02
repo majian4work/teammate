@@ -329,6 +329,19 @@ pub(crate) fn pane_to_proto(p: &dom::PaneRecord, ids: &NodeIds) -> l1::Pane {
         unread_completed: p.unread_completed,
         version: p.version,
         updated_at_ms: ms(p.updated_at),
+        spawn: p
+            .spawn
+            .as_deref()
+            .map(|s| l1::PaneSpawn {
+                parent_pane_id: s.parent_pane_id.clone(),
+                parent_node_id: ids.resolve(&s.parent_node_id),
+                launch_dispatch_id: s.launch_dispatch_id.clone(),
+                launch_dispatch_title: s.task_title.clone(),
+                close_when_done: s.close_when_done,
+                depth: u32::from(s.depth),
+                ..Default::default()
+            })
+            .into(),
         ..Default::default()
     }
 }

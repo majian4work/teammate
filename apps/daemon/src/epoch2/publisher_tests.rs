@@ -880,3 +880,39 @@ async fn bootstrap_progress_is_one_run_keyed_by_a_correlation_and_node_id() {
         other => panic!("expected four bootstrap steps, got {other:?}"),
     }
 }
+
+/// A failed first load must not open the gate the store shares: the triggers were never
+/// installed, and an open gate would make every later load skip installing them. The next
+/// snapshot retries and, once the store is readable, captures commits completely.
+#[tokio::test]
+async fn failed_first_load_keeps_the_gate_closed_and_the_retry_captures() {
+    let (engine, dir) = engine("loadfail").await;
+    let db = rusqlite::Connection::open(dir.path().join("data").join("tmated.db")).unwrap();
+    db.execute_batch("ALTER TABLE todos RENAME TO todos_hidden")
+        .unwrap();
+    let _ = engine.epoch2.snapshot(&engine);
+    assert!(
+        !engine.epoch2.is_active(),
+        "a failed load must not open the gate"
+    );
+    db.execute_batch("ALTER TABLE todos_hidden RENAME TO todos")
+        .unwrap();
+    drop(db);
+
+    let mut probe = Probe::attach(&engine).await;
+    assert!(engine.epoch2.is_active());
+    call(
+        &engine,
+        ClientRequest::CreateTeam {
+            name: "alpha".into(),
+            description: String::new(),
+            members: vec![],
+        },
+    )
+    .await;
+    let events = probe.drain().await;
+    assert!(
+        matches!(entity_deltas(&events).as_slice(), [Event::TeamUpserted(t)] if t.name == "alpha"),
+        "{events:?}"
+    );
+}

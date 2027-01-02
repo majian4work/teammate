@@ -24,6 +24,12 @@ use tmate_protocol::epoch2::l1::{
 };
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 
+mod ipc;
+mod tail;
+
+pub use ipc::{IpcStream, connect_ipc, open_ipc, tail_ipc};
+pub use tail::{DeltaTail, TailEvent};
+
 #[derive(Debug, thiserror::Error)]
 pub enum L1ClientError {
     #[error(transparent)]

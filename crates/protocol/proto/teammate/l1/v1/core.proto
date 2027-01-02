@@ -208,6 +208,23 @@ message Pane {
   // Owner record version; newer wins.
   uint64 version = 14;
   int64 updated_at_ms = 15;
+  // Set when the pane was opened as a delegated child of another pane.
+  PaneSpawn spawn = 16;
+}
+
+// How a child pane was delegated from its parent.
+message PaneSpawn {
+  string parent_pane_id = 1;
+  // Mesh node that owns the parent pane.
+  string parent_node_id = 2;
+  // Launch task dispatch; absent when the child was opened without a task.
+  optional string launch_dispatch_id = 3;
+  // Display title of the launch task (its first line); display only.
+  string launch_dispatch_title = 4;
+  // Close the child once its launch task is terminal and the parent has the result.
+  bool close_when_done = 5;
+  // Depth in the delegation tree (a root pane's child is 1).
+  uint32 depth = 6;
 }
 
 enum Runtime {

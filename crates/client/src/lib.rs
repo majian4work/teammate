@@ -2522,7 +2522,7 @@ impl L1Subscription {
 }
 
 #[cfg(windows)]
-async fn open_windows_named_pipe(
+pub(crate) async fn open_windows_named_pipe(
     endpoint: &str,
 ) -> std::io::Result<tokio::net::windows::named_pipe::NamedPipeClient> {
     use tokio::net::windows::named_pipe::ClientOptions as PipeClientOptions;

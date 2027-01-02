@@ -541,7 +541,7 @@ a short deadline. Then:
 | Workspace (`ws-*`) including layout and Lead Pane | Upsert / Remove | `workspace.created`, `workspace.updated`, `workspace.renamed`, `workspace.scanned`, `workspace.layout_updated`, `workspace.checkpoint_policy`, `workspace.deleted`, `self_evolve.*` | yes |
 | Pane (`pane-*`) including working state | Upsert / Remove | `pane.created`, `pane.created_remote`, `pane.updated`, `pane.hook_event`, `pane.stopped`, `pane.exited`, `pane.restored`, `pane.retired`, `runner.reattached`, `runner.conflict` | yes |
 | Team (`team-*`) including members | Upsert / Remove | `team.deleted`, Team membership changes | yes |
-| Team message (message ID) | Append | `team.message_created` | no; applied only to loaded history |
+| Team message (message ID) | Append (idempotent by message ID; clients drop a repeat) | `team.message_created` | no; applied only to loaded history |
 | Team report (ID) | Upsert | `team.report_updated` | no |
 | Dispatch (ID) | Upsert | `dispatch.updated` (already typed) | no; see §10 |
 | Todo (`todo-*`) | Upsert / Remove (tombstone) | `todo.updated` | no; Todo panel (Desktop Phase 2, shipped in `v0.5.0`) |
@@ -566,7 +566,11 @@ localizable code plus arguments, not preformatted text. `test.marker` stays test
 - Stage 2 startup (`apps/desktop/src/lib.rs:2369–2390`) stops refetching the full
   snapshot. It loads only the data for the visible view (§10).
 - CLI waits (`apps/cli/src/main.rs:2540–2560`) apply pane and dispatch deltas instead
-  of re-listing panes and dispatches on each event.
+  of re-listing panes and dispatches on each event. Children come from `Pane.spawn`
+  (stable IDs only); dispatches are not core state, so their state before the wait, and
+  after each Resync, is loaded once. Until the cutover (E2-40) this path, and the
+  hidden `tmate watch`, run only when `TMATE_EPOCH2_IPC` names an Epoch 2 L1 endpoint
+  (`apps/cli/src/epoch2.rs`, `crates/client/src/epoch2/tail.rs`).
 - The 30 s file-watch lease is a liveness lease, not polling. It may later be tied to
   the subscription lifetime through `UpdateSubscription`; until then it stays.
 

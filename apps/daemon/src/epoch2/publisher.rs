@@ -126,6 +126,8 @@ struct Records {
 #[derive(Default)]
 struct PublishedState {
     loaded: bool,
+    /// A first load failed; the next attempt publishes instead of loading silently.
+    load_failed: bool,
     /// Last commit applied; older or repeated deliveries are skipped.
     last_seq: u64,
     records: Records,
@@ -257,10 +259,18 @@ impl Epoch2Publisher {
     pub fn snapshot(&self, engine: &TmatedEngine) -> CursorSnapshot {
         let mut st = self.inner.lock_state();
         if !st.loaded {
-            self.inner.load(engine, &mut st, false);
-            self.start_worker(engine);
+            // After a failed first load an earlier (empty) snapshot may have been served,
+            // so a retry publishes what it finds instead of loading silently.
+            let publish = st.load_failed;
+            if self.inner.load(engine, &mut st, publish) {
+                self.start_worker(engine);
+            } else {
+                st.load_failed = true;
+            }
         }
-        self.inner.drain(engine, &mut st);
+        if st.loaded {
+            self.inner.drain(engine, &mut st);
+        }
         let (snapshot, instance_id, revision) = self.inner.hub.snapshot_at(|| st.snapshot());
         CursorSnapshot {
             snapshot,
@@ -502,7 +512,7 @@ impl Inner {
             }
             if overflowed {
                 tracing::warn!("epoch2 publisher queue overflowed; reloading from storage");
-                self.load(engine, st, true);
+                let _ = self.load(engine, st, true);
             }
             for work in items {
                 self.apply(engine, st, work);
@@ -525,13 +535,14 @@ impl Inner {
 
     /// Reads every committed record. With `publish` false the state is loaded silently
     /// (first snapshot: no subscriber can hold an older state); otherwise the difference
-    /// from the published state is published.
-    fn load(&self, engine: &TmatedEngine, st: &mut PublishedState, publish: bool) {
+    /// from the published state is published. A failed read changes nothing and leaves the
+    /// shared gate as the store set it, so capture is never reported without its triggers.
+    fn load(&self, engine: &TmatedEngine, st: &mut PublishedState, publish: bool) -> bool {
         let load = match engine.store.load_observed() {
             Ok(load) => load,
             Err(e) => {
                 tracing::warn!("epoch2 publisher could not load committed state: {e}");
-                Default::default()
+                return false;
             }
         };
         // Also covers a store with no observer attached: signals still flow.
@@ -544,6 +555,7 @@ impl Inner {
         }
         st.records = records;
         self.reproject_all(engine, st, publish);
+        true
     }
 
     fn apply(&self, engine: &TmatedEngine, st: &mut PublishedState, work: Work) {
@@ -554,7 +566,7 @@ impl Inner {
                 }
                 st.last_seq = commit.seq;
                 if !commit.complete {
-                    self.load(engine, st, true);
+                    let _ = self.load(engine, st, true);
                     return;
                 }
                 let mut status = false;

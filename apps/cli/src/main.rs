@@ -1,6 +1,7 @@
 //! Standalone `tmate` CLI — shares `crates/client` with the GPUI desktop app
 //! and talks strictly to the local auto-spawned `tmated`.
 
+mod epoch2;
 mod todo;
 mod upgrade;
 
@@ -175,6 +176,16 @@ enum Commands {
         /// Maximum wait in seconds (default 60, max 600).
         #[arg(long)]
         timeout: Option<u32>,
+    },
+    /// Follow the Epoch 2 typed delta stream (opt-in via `TMATE_EPOCH2_IPC`; internal).
+    #[command(hide = true)]
+    Watch {
+        /// Stop after this many deltas.
+        #[arg(long)]
+        max_events: Option<usize>,
+        /// Stop after this many seconds.
+        #[arg(long)]
+        timeout: Option<u64>,
     },
     /// List, inspect, send input to, or stop panes.
     Panes {
@@ -1421,9 +1432,13 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                     anyhow::bail!("no parent pane: run inside a Teammate pane or pass --parent")
                 }
             };
-            let (timed_out, rows) =
-                wait_for_children(&client, &parent, children == ChildrenWaitArg::All, timeout)
-                    .await?;
+            let all = children == ChildrenWaitArg::All;
+            let (timed_out, rows) = match epoch2::endpoint() {
+                Some(endpoint) => {
+                    epoch2::wait_for_children(&client, &endpoint, &parent, all, timeout).await?
+                }
+                None => wait_for_children(&client, &parent, all, timeout).await?,
+            };
             if cli.json {
                 println!(
                     "{}",
@@ -1443,6 +1458,15 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                     }
                 }
             }
+        }
+        Commands::Watch {
+            max_events,
+            timeout,
+        } => {
+            let Some(endpoint) = epoch2::endpoint() else {
+                anyhow::bail!("`tmate watch` needs {} set", epoch2::ENDPOINT_ENV);
+            };
+            epoch2::watch(&endpoint, cli.json, max_events, timeout).await?;
         }
         Commands::Panes { action } => match action {
             PaneCmd::Ls => {

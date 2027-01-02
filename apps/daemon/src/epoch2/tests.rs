@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use buffa::Message;
 use bytes::{BufMut, BytesMut};
 use tmate_client::epoch2::{
-    CoreMirror, Cursor, L1Client, L1ClientError, PendingBudget, StreamEvent,
+    CoreMirror, Cursor, DeltaTail, L1Client, L1ClientError, PendingBudget, StreamEvent, TailEvent,
 };
 use tmate_protocol::epoch2::frame::{Layer, LayerLimits, PREFIX_LEN};
 use tmate_protocol::epoch2::hello::{
@@ -1516,4 +1516,82 @@ async fn client_skips_unknown_deltas_and_advances_the_cursor() {
         client.next_event().await.unwrap(),
         StreamEvent::Delta { revision: 12, .. }
     ));
+}
+
+fn team_message(id: &str) -> Event {
+    Event::TeamMessageAppended(Box::new(TeamMessage {
+        message_id: id.into(),
+        team_id: "team-1".into(),
+        body: "hello".into(),
+        ..Default::default()
+    }))
+}
+
+#[tokio::test]
+async fn delta_tail_shows_a_repeated_team_message_once() {
+    let world = World::new(DeltaHubConfig::default());
+    world.change(workspace("ws-1", "/repo"));
+    let mut tail = DeltaTail::connect(world.serve(64 * 1024), offer())
+        .await
+        .unwrap();
+    assert_eq!(tail.mirror(), &world.mirror(), "snapshot first");
+    world.change(team_message("tmsg-1"));
+    // The owner announces the same message again (Append is idempotent by message ID).
+    world.change(team_message("tmsg-1"));
+    world.change(team_message("tmsg-2"));
+    let mut shown = Vec::new();
+    for _ in 0..2 {
+        match tail.next().await.unwrap() {
+            TailEvent::Delta {
+                event: Event::TeamMessageAppended(m),
+                ..
+            } => shown.push(m.message_id.clone()),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    assert_eq!(shown, ["tmsg-1", "tmsg-2"]);
+    assert_eq!(
+        tail.cursor().unwrap().revision,
+        world.hub.current_revision(),
+        "the repeat still advanced the cursor"
+    );
+}
+
+#[tokio::test]
+async fn delta_tail_recovers_a_resync_with_one_snapshot_and_keeps_tailing() {
+    let world = World::new(DeltaHubConfig {
+        subscriber_queue: 4,
+        ..DeltaHubConfig::default()
+    });
+    // A small pipe the tail does not drain: the subscriber falls behind and is lagged.
+    let mut tail = DeltaTail::connect(world.serve(512), offer()).await.unwrap();
+    let long = "x".repeat(200);
+    for i in 0..64 {
+        world.change(workspace(&format!("ws-{i}"), &long));
+        tokio::task::yield_now().await;
+    }
+    let reason = loop {
+        match tail.next().await.unwrap() {
+            TailEvent::Delta { .. } => {}
+            TailEvent::Resynced(reason) => break reason,
+            TailEvent::Skipped { .. } => panic!("no unknown deltas were sent"),
+        }
+    };
+    assert_eq!(reason, ResyncReason::RESYNC_REASON_EVENT_STREAM_LAGGED);
+    assert_eq!(tail.resyncs(), 1);
+    assert_eq!(tail.mirror(), &world.mirror(), "reloaded from the snapshot");
+    assert_eq!(
+        tail.cursor().unwrap().revision,
+        world.hub.current_revision(),
+        "resubscribed from the new snapshot"
+    );
+    world.change(pane("pane-1", "ws-1"));
+    assert!(matches!(
+        tail.next().await.unwrap(),
+        TailEvent::Delta {
+            event: Event::PaneUpserted(_),
+            ..
+        }
+    ));
+    assert_eq!(tail.mirror(), &world.mirror());
 }
