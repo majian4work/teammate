@@ -24,3 +24,11 @@ release_tag = "v0.5.0"
 epoch = 1
 added_date = "2027-01-02"
 notes = "First tagged Epoch 1 release (Right Tool Rail & Todo panel, cross-machine SSH agent relay on Linux/Windows, tmate upgrade CLI, Team Chat history & idle wakeup, storage/Mesh perf fixes)."
+
+[[baseline]]
+id = "v0.5.1"
+git_ref = "de4eb1a8b7cc950b72a3685a21857839e3701d6f"
+release_tag = "v0.5.1"
+epoch = 1
+added_date = "2027-01-02"
+notes = "Epoch 1 stability & polish release (bundled tiered agent skills, MCP agent parity, on-demand Desktop low-frequency panels, opt-in Epoch 2 groundwork, .github/ci/ reorganization)."
