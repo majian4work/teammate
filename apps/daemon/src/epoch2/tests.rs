@@ -22,7 +22,9 @@ use tmate_protocol::epoch2::l1::{
 use tokio::io::{AsyncWriteExt, DuplexStream};
 
 use super::delta_hub::{DeltaHub, DeltaHubConfig, LiveEnd, Refused};
-use super::l1_server::{CoreSnapshotSource, L1ServerIdentity, ServeError, serve_l1_connection};
+use super::l1_server::{
+    CoreSnapshotSource, CursorSnapshot, L1ServerIdentity, ServeError, serve_l1_connection,
+};
 
 const NODE: &str = "node-test";
 const INSTANCE: &str = "instance-a";
@@ -40,8 +42,8 @@ struct World {
 }
 
 impl CoreSnapshotSource for World {
-    fn core_snapshot(&self) -> CoreSnapshot {
-        let snapshot = {
+    fn core_snapshot(&self) -> CursorSnapshot {
+        let (snapshot, instance_id, revision) = self.hub.snapshot_at(|| {
             let state = self.state.lock().unwrap();
             CoreSnapshot {
                 servers: state.servers.values().cloned().collect(),
@@ -50,11 +52,15 @@ impl CoreSnapshotSource for World {
                 teams: state.teams.values().cloned().collect(),
                 ..Default::default()
             }
-        };
+        });
         if let Some(event) = self.race_snapshot.lock().unwrap().take() {
             self.change(event);
         }
-        snapshot
+        CursorSnapshot {
+            snapshot,
+            instance_id,
+            revision,
+        }
     }
 }
 

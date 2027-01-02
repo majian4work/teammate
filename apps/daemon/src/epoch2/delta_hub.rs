@@ -349,18 +349,20 @@ impl DeltaHub {
         self.lock().instance_id.clone()
     }
 
-    /// Revision of the last published delta. Read it before reading the state a
-    /// snapshot returns: every delta at or below it was committed before it was
-    /// published, so the state includes it.
+    /// Revision of the last published delta. To label a snapshot with its revision use
+    /// [`Self::snapshot_at`] instead.
     pub fn current_revision(&self) -> u64 {
         self.lock().revision
     }
 
-    /// The current stream identity and revision, read together (see
-    /// [`Self::current_revision`]).
-    pub fn current_cursor(&self) -> (String, u64) {
+    /// Runs `read` with publishing held off and returns its result with the stream
+    /// identity and revision it corresponds to. A snapshot read this way contains exactly
+    /// the deltas at or below the revision, even across a stream restart, provided every
+    /// change to what `read` reads is published through this hub.
+    pub fn snapshot_at<T>(&self, read: impl FnOnce() -> T) -> (T, String, u64) {
         let state = self.lock();
-        (state.instance_id.clone(), state.revision)
+        let value = read();
+        (value, state.instance_id.clone(), state.revision)
     }
 
     /// Open subscriptions in the registry.

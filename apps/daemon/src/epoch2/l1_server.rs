@@ -69,12 +69,22 @@ fn cancel_request_id(frame: &Frame) -> Option<u64> {
     (envelope.kind.as_known() == Some(Kind::KIND_CANCEL)).then_some(envelope.request_id)
 }
 
+/// A core snapshot and the stream position it was read at: it contains every delta with
+/// a revision at or below `revision` in stream `instance_id`, and none above.
+#[derive(Debug, Clone, Default)]
+pub struct CursorSnapshot {
+    pub snapshot: CoreSnapshot,
+    pub instance_id: String,
+    pub revision: u64,
+}
+
 /// Supplies the core snapshot (§9.3 "Core snapshot" column) from committed state.
 ///
-/// An owner change is committed and published inside one [`DeltaHub::begin`] guard, so
-/// deltas leave in commit order; the snapshot reads the hub cursor before the state.
+/// The snapshot and its cursor must be read in one critical section with publishing (see
+/// [`DeltaHub::snapshot_at`]): a cursor read before the state would label later state with
+/// an older revision, and the replay above it would re-apply it.
 pub trait CoreSnapshotSource: Send + Sync {
-    fn core_snapshot(&self) -> CoreSnapshot;
+    fn core_snapshot(&self) -> CursorSnapshot;
 }
 
 /// Identity this daemon presents in the Hello Ack.
@@ -310,9 +320,11 @@ impl<W: AsyncWrite + Unpin> Connection<W> {
     }
 
     async fn send_snapshot(&mut self, request_id: u64) -> Result<(), ServeError> {
-        // Cursor first: see `DeltaHub::current_revision`.
-        let (instance_id, revision) = self.hub.current_cursor();
-        let snapshot = self.source.core_snapshot();
+        let CursorSnapshot {
+            snapshot,
+            instance_id,
+            revision,
+        } = self.source.core_snapshot();
         let mut header =
             self.response(request_id, Operation::OPERATION_GET_CORE_SNAPSHOT, revision);
         header.instance_id = Some(instance_id);

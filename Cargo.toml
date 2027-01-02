@@ -69,7 +69,7 @@ dirs = "6"
 clap = { version = "4", features = ["derive"] }
 glob = "0.3"
 # Storage, crypto & networking
-rusqlite = { version = "0.32", features = ["bundled", "backup"] }
+rusqlite = { version = "0.32", features = ["bundled", "backup", "hooks"] }
 sha2 = "0.10"
 hex = "0.4"
 rcgen = "0.13"

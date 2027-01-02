@@ -543,6 +543,8 @@ pub struct TmatedEngine {
         Arc<Mutex<std::collections::HashMap<String, std::time::Instant>>>,
     file_watcher: std::sync::OnceLock<Arc<file_watcher::WorkspaceFileWatcher>>,
     self_weak: std::sync::OnceLock<std::sync::Weak<Self>>,
+    /// Epoch 2 L1 delta stream (§9); idle until an Epoch 2 client takes a snapshot.
+    pub(crate) epoch2: epoch2::publisher::Epoch2Publisher,
     pub(crate) team_reports: team_reports::TeamReportRuntime,
     pub(crate) idle_wakeup: Arc<idle_wakeup::IdleWakeupRuntime>,
     pub(crate) ssh_relay: ssh_relay::SshRelayRuntime,
@@ -635,6 +637,7 @@ impl TmatedEngine {
         // Eagerly capture the original executable path before any in-place upgrade renames it.
         let _ = initial_current_exe();
 
+        let instance_id = new_id("inst");
         let engine = Arc::new(Self {
             config,
             node_id: identity.node_id.clone(),
@@ -648,7 +651,8 @@ impl TmatedEngine {
             peer_mirror_reconciled: Arc::new(Mutex::new(std::collections::HashSet::new())),
             remote_env_generation: AtomicU64::new(initial_gen.max(1)),
             started_at: Utc::now(),
-            instance_id: new_id("inst"),
+            epoch2: epoch2::publisher::Epoch2Publisher::new(&instance_id),
+            instance_id,
             events_tx,
             event_history: Arc::new(Mutex::new(Vec::new())),
             event_history_capacity: std::sync::atomic::AtomicUsize::new(1000),
@@ -686,6 +690,9 @@ impl TmatedEngine {
             shutdown_tx,
         });
         let _ = engine.self_weak.set(Arc::downgrade(&engine));
+        if let Err(e) = engine.epoch2.attach(&engine.store) {
+            tracing::warn!("epoch2 publisher could not observe commits: {e}");
+        }
         let fw_weak = Arc::downgrade(&engine);
         let _ = engine
             .file_watcher
@@ -1649,6 +1656,7 @@ impl TmatedEngine {
             let overflow = hist.len() - cap;
             hist.drain(0..overflow);
         }
+        self.epoch2.touch(event_type, entity_id, &ev.payload);
         let _ = self.events_tx.send(ev);
     }
 
@@ -2662,7 +2670,7 @@ impl TmatedEngine {
     /// unreachable/never-probed target, so it must not be auto-merged.
     ///
     /// Purely a presentation transform: the underlying stored records are left untouched.
-    fn dedupe_local_servers(&self, servers: Vec<ServerRecord>) -> Vec<ServerRecord> {
+    pub(crate) fn dedupe_local_servers(&self, servers: Vec<ServerRecord>) -> Vec<ServerRecord> {
         let local_srv = servers.iter().find(|s| s.source == ServerSource::Local);
         let local_hostname = local_srv
             .map(|s| s.capabilities.hostname.clone())

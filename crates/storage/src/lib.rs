@@ -20,7 +20,8 @@ pub const STORAGE_EPOCH: i64 = 1;
 pub const SCHEMA_VERSION: i64 = 2;
 
 /// `meta` key prefix of the durable Team report inbox (see [`Store::merge_team_report`]).
-const TEAM_REPORT_META_PREFIX: &str = "team_report:";
+/// `meta` key prefix of persisted Team report deliveries.
+pub const TEAM_REPORT_META_PREFIX: &str = "team_report:";
 /// Causal event `entity_type` that replicates Team report deliveries between owners.
 pub const TEAM_REPORT_ENTITY_TYPE: &str = "team_report";
 /// Team Chat keeps this many most recent UTC days that have messages, per Team.
@@ -77,6 +78,11 @@ impl TeamMessagePrune {
 /// Pre-v0.4.0 dev tables retired before the Epoch 1 baseline tag.
 /// Existing dev databases may still contain these tables; ignore them silently without dropping.
 mod causal_budget;
+mod commit_observer;
+use commit_observer::ObservedConn;
+pub use commit_observer::{
+    CommitObserver, OBSERVED_TABLES, ObservedCommit, ObservedLoad, ObservedRow,
+};
 mod causal_log;
 mod remote_events;
 pub use causal_budget::{
@@ -247,7 +253,7 @@ pub enum MirrorRecord<'a> {
 
 #[derive(Clone)]
 pub struct Store {
-    conn: Arc<Mutex<Connection>>,
+    conn: Arc<ObservedConn>,
     db_path: Option<PathBuf>,
     recent_allocs: Arc<Mutex<RecentAllocsMap>>,
     server_bindings: Arc<Mutex<()>>,
@@ -265,7 +271,7 @@ impl Store {
         }
         let conn = Connection::open(&path)?;
         let store = Self {
-            conn: Arc::new(Mutex::new(conn)),
+            conn: Arc::new(ObservedConn::new(conn)),
             db_path: Some(path),
             recent_allocs: Arc::new(Mutex::new(RecentAllocsMap::new())),
             server_bindings: Arc::new(Mutex::new(())),
@@ -280,7 +286,7 @@ impl Store {
     pub fn open_in_memory() -> Result<Self, StorageError> {
         let conn = Connection::open_in_memory()?;
         let store = Self {
-            conn: Arc::new(Mutex::new(conn)),
+            conn: Arc::new(ObservedConn::new(conn)),
             db_path: None,
             recent_allocs: Arc::new(Mutex::new(RecentAllocsMap::new())),
             server_bindings: Arc::new(Mutex::new(())),

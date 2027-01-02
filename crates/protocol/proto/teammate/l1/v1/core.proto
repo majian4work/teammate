@@ -19,6 +19,10 @@ message CoreSnapshot {
   repeated Workspace workspaces = 2;
   repeated Pane panes = 3;
   repeated Team teams = 4;
+  // Only approvals still waiting for a decision.
+  repeated Approval pending_approvals = 5;
+  DaemonStatus daemon_status = 6;
+  IncompatiblePeerSummary incompatible_peers = 7;
 }
 
 // Body of the `OPERATION_SUBSCRIBE` request.
@@ -50,6 +54,27 @@ message SubscriptionEvent {
     // Carries no revision of its own. The subscription ends; the client refetches the
     // core snapshot and subscribes again from its revision.
     ResyncRequired resync_required = 10;
+    // A pending approval; once decided or deleted it leaves via `approval_resolved`.
+    Approval approval_upserted = 11;
+    ApprovalResolved approval_resolved = 12;
+    DaemonStatus daemon_status_upserted = 13;
+    IncompatiblePeerSummary incompatible_peers_upserted = 14;
+
+    // Not core state: applied only to views that loaded the entity (§10).
+    TeamReport team_report_upserted = 15;
+    Dispatch dispatch_upserted = 16;
+    Todo todo_upserted = 17;
+    TodoRemoved todo_removed = 18;
+    // Low-frequency data changed; a view showing it refetches it.
+    Invalidated invalidated = 19;
+
+    // Signals: not entity state, never part of a snapshot.
+    WorkspaceFilesChanged workspace_files_changed = 20;
+    UpdateChecked update_checked = 21;
+    UpgradeProgress upgrade_progress = 22;
+    PaneIdleWakeup pane_idle_wakeup = 23;
+    TeamHopGuardBlocked team_hop_guard_blocked = 24;
+    ServerBootstrapProgress server_bootstrap_progress = 25;
   }
 }
 
@@ -269,4 +294,283 @@ enum TeamPostIntent {
   TEAM_POST_INTENT_DISPATCH = 1;
   TEAM_POST_INTENT_REPORT = 2;
   TEAM_POST_INTENT_DECISION = 3;
+}
+
+// An item in the Needs You queue, keyed by its approval ID.
+message Approval {
+  string approval_id = 1;
+  optional string pane_id = 2;
+  // Server that raised the approval.
+  string node_id = 3;
+  // Machine-readable approval kind, e.g. `team_decision`, `team_chain`.
+  string kind = 4;
+  string summary = 5;
+  ApprovalStatus status = 6;
+  uint64 version = 7;
+  int64 created_at_ms = 8;
+  bool expired = 9;
+  optional string executor_node_id = 10;
+}
+
+enum ApprovalStatus {
+  APPROVAL_STATUS_UNSPECIFIED = 0;
+  APPROVAL_STATUS_PENDING = 1;
+  APPROVAL_STATUS_APPROVED = 2;
+  APPROVAL_STATUS_REJECTED = 3;
+}
+
+// The approval left the pending queue. `status` is unspecified when it was deleted.
+message ApprovalResolved {
+  string approval_id = 1;
+  ApprovalStatus status = 2;
+}
+
+// Status of the local daemon shown in always-visible chrome.
+message DaemonStatus {
+  string node_id = 1;
+  // Canonical server slug; display only.
+  string slug = 2;
+  string daemon_version = 3;
+  bool sandbox_mode = 4;
+  uint32 online_servers = 5;
+  uint32 total_servers = 6;
+  uint32 ssh_candidates = 7;
+  uint32 active_panes = 8;
+  uint32 pending_approvals = 9;
+  int64 started_at_ms = 10;
+  uint32 incompatible_count = 11;
+  bool ignore_incompatible = 12;
+  optional uint32 terminal_scrollback_lines = 13;
+}
+
+// Per-peer summary of incompatible Mesh peers; the full report loads on demand (§10).
+message IncompatiblePeerSummary {
+  repeated IncompatiblePeer peers = 1;
+  uint32 incompatible_runner_count = 2;
+}
+
+message IncompatiblePeer {
+  string node_id = 1;
+  // Display only.
+  string display_name = 2;
+  string app_version = 3;
+  IncompatibleKind kind = 4;
+}
+
+enum IncompatibleKind {
+  INCOMPATIBLE_KIND_UNSPECIFIED = 0;
+  // Speaks a business protocol outside the supported range.
+  INCOMPATIBLE_KIND_PROTOCOL = 1;
+  // Another epoch; only an SSH reinstall helps.
+  INCOMPATIBLE_KIND_FOREIGN = 2;
+}
+
+// A Team report addressed to one recipient pane, keyed by `(message_id, recipient_pane_id)`.
+message TeamReport {
+  string message_id = 1;
+  string recipient_pane_id = 2;
+  string team_id = 3;
+  string recipient_node_id = 4;
+  TeamMessageAuthor author = 5;
+  string body = 6;
+  optional string reply_to_message_id = 7;
+  optional string reply_to_dispatch_id = 8;
+  int64 created_at_ms = 9;
+  // Absent while the report waits for delivery.
+  optional int64 delivered_at_ms = 10;
+  optional string delivered_via = 11;
+}
+
+message Dispatch {
+  string dispatch_id = 1;
+  string message_id = 2;
+  DispatchOrigin origin = 3;
+  DispatchMode mode = 4;
+  MentionTarget target = 5;
+  string resolved_pane_id = 6;
+  string resolved_node_id = 7;
+  // First characters of the payload; the full payload is fetched on demand.
+  string payload_preview = 8;
+  DispatchStatus status = 9;
+  string output_excerpt = 10;
+  int64 started_at_ms = 11;
+  optional int64 sent_at_ms = 12;
+  optional int64 acked_at_ms = 13;
+  optional int64 last_activity_at_ms = 14;
+  optional int64 finished_at_ms = 15;
+  optional uint32 deadline_s = 16;
+  optional string parent_dispatch_id = 17;
+  optional string error_code = 18;
+  optional string error_message = 19;
+  optional int32 exit_code = 20;
+  bool no_completion_signal = 21;
+  optional string blocked_reason = 22;
+}
+
+message DispatchOrigin {
+  DispatchOriginKind kind = 1;
+  // Set for `DISPATCH_ORIGIN_KIND_TEAM_MESSAGE`.
+  optional string team_id = 2;
+  // Set for `DISPATCH_ORIGIN_KIND_MCP`.
+  optional string caller_pane_id = 3;
+}
+
+enum DispatchOriginKind {
+  DISPATCH_ORIGIN_KIND_UNSPECIFIED = 0;
+  DISPATCH_ORIGIN_KIND_CLI = 1;
+  DISPATCH_ORIGIN_KIND_TEAM_MESSAGE = 2;
+  DISPATCH_ORIGIN_KIND_MCP = 3;
+}
+
+enum DispatchMode {
+  DISPATCH_MODE_UNSPECIFIED = 0;
+  DISPATCH_MODE_PTY = 1;
+  DISPATCH_MODE_CONTEXT = 2;
+}
+
+enum DispatchStatus {
+  DISPATCH_STATUS_UNSPECIFIED = 0;
+  DISPATCH_STATUS_QUEUED = 1;
+  DISPATCH_STATUS_SENT = 2;
+  DISPATCH_STATUS_RUNNING = 3;
+  DISPATCH_STATUS_UNDELIVERED = 4;
+  DISPATCH_STATUS_DONE = 5;
+  DISPATCH_STATUS_FAILED = 6;
+  DISPATCH_STATUS_CANCELLED = 7;
+}
+
+// Who an `@mention` addressed.
+message MentionTarget {
+  MentionTargetKind kind = 1;
+  optional string node_id = 2;
+  optional string workspace_id = 3;
+  optional string pane_id = 4;
+  // The `tN` number of a tab target; display only.
+  optional uint32 tab_number = 5;
+  // Display only.
+  string label = 6;
+}
+
+enum MentionTargetKind {
+  MENTION_TARGET_KIND_UNSPECIFIED = 0;
+  MENTION_TARGET_KIND_ALL = 1;
+  MENTION_TARGET_KIND_WORKSPACE = 2;
+  MENTION_TARGET_KIND_TAB = 3;
+  MENTION_TARGET_KIND_PANE = 4;
+}
+
+message Todo {
+  string todo_id = 1;
+  string title = 2;
+  TodoStatus status = 3;
+  TodoPriority priority = 4;
+  optional string note = 5;
+  optional string assignee_pane_id = 6;
+  // Display only.
+  optional string assignee_pane_label = 7;
+  optional string workspace_id = 8;
+  optional string team_id = 9;
+  optional string created_by_pane_id = 10;
+  int64 created_at_ms = 11;
+  int64 updated_at_ms = 12;
+}
+
+enum TodoStatus {
+  TODO_STATUS_UNSPECIFIED = 0;
+  TODO_STATUS_PENDING = 1;
+  TODO_STATUS_IN_PROGRESS = 2;
+  TODO_STATUS_BLOCKED = 3;
+  TODO_STATUS_DONE = 4;
+}
+
+enum TodoPriority {
+  TODO_PRIORITY_UNSPECIFIED = 0;
+  TODO_PRIORITY_P0 = 1;
+  TODO_PRIORITY_P1 = 2;
+  TODO_PRIORITY_P2 = 3;
+}
+
+message TodoRemoved {
+  string todo_id = 1;
+}
+
+// Data outside the core snapshot changed. Carries only its category and ID.
+message Invalidated {
+  InvalidateCategory category = 1;
+  // Entity inside the category, e.g. a bot rule or credential ID; may be empty.
+  string id = 2;
+}
+
+enum InvalidateCategory {
+  INVALIDATE_CATEGORY_UNSPECIFIED = 0;
+  INVALIDATE_CATEGORY_ENVIRONMENT = 1;
+  INVALIDATE_CATEGORY_SHARED_SETTINGS = 2;
+  INVALIDATE_CATEGORY_CREDENTIALS = 3;
+  INVALIDATE_CATEGORY_BOT_RULES = 4;
+  INVALIDATE_CATEGORY_BOT_RUNS = 5;
+}
+
+// Files under `rel_dir` of a watched workspace changed.
+message WorkspaceFilesChanged {
+  string workspace_id = 1;
+  string rel_dir = 2;
+}
+
+message UpdateChecked {
+  optional string latest_release_version = 1;
+  // Human-readable diagnostic; not stable, never parsed.
+  optional string error = 2;
+}
+
+message UpgradeProgress {
+  string node_id = 1;
+  UpgradeStage stage = 2;
+  optional string new_version = 3;
+  optional string error_code = 4;
+}
+
+// One step of installing or upgrading Teammate on a server over SSH. The target may not be
+// a Mesh node yet, so a run is identified by `correlation_id`, not by the server.
+message ServerBootstrapProgress {
+  // The same for every step of one run, from its first step to its finish.
+  string correlation_id = 1;
+  // The target, once it is a known node.
+  optional string node_id = 2;
+  // The target as the user named it; presentation only.
+  string display_name = 3;
+  BootstrapStage stage = 4;
+  // The peer the run was delegated to or fetches artifacts from.
+  optional string delegate_node_id = 5;
+  optional uint64 fetched_bytes = 6;
+  optional uint64 total_bytes = 7;
+}
+
+enum BootstrapStage {
+  BOOTSTRAP_STAGE_UNSPECIFIED = 0;
+  BOOTSTRAP_STAGE_DELEGATING = 1;
+  BOOTSTRAP_STAGE_FETCHING = 2;
+  BOOTSTRAP_STAGE_INSTALLING = 3;
+  BOOTSTRAP_STAGE_STARTING = 4;
+  BOOTSTRAP_STAGE_SUCCEEDED = 5;
+  BOOTSTRAP_STAGE_FAILED = 6;
+}
+
+enum UpgradeStage {
+  UPGRADE_STAGE_UNSPECIFIED = 0;
+  UPGRADE_STAGE_STARTING = 1;
+  UPGRADE_STAGE_COMPLETED = 2;
+  UPGRADE_STAGE_FAILED = 3;
+}
+
+// A pending Team report woke an idle agent pane.
+message PaneIdleWakeup {
+  string pane_id = 1;
+}
+
+// Agent-to-agent `@mentions` in a message stopped at the hop limit.
+message TeamHopGuardBlocked {
+  string team_id = 1;
+  string message_id = 2;
+  uint32 hop_depth = 3;
+  uint32 max_hops = 4;
 }

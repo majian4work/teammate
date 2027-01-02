@@ -18,9 +18,9 @@ use tmate_protocol::epoch2::hello::{
 };
 use tmate_protocol::epoch2::io::{FrameReader, encode_protobuf_frame, read_hello_async};
 use tmate_protocol::epoch2::l1::{
-    CoreSnapshot, Envelope, Error as ErrorBody, ErrorCode, GetCoreSnapshotRequest, Kind, Operation,
-    Pane, ResyncReason, Server, SubscribeRequest, SubscriptionEvent, Team, TeamMessage, Workspace,
-    subscription_event::Event,
+    Approval, ApprovalStatus, CoreSnapshot, DaemonStatus, Envelope, Error as ErrorBody, ErrorCode,
+    GetCoreSnapshotRequest, IncompatiblePeerSummary, Kind, Operation, Pane, ResyncReason, Server,
+    SubscribeRequest, SubscriptionEvent, Team, Workspace, subscription_event::Event,
 };
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 
@@ -476,6 +476,24 @@ pub struct CoreMirror {
     pub workspaces: BTreeMap<String, Workspace>,
     pub panes: BTreeMap<String, Pane>,
     pub teams: BTreeMap<String, Team>,
+    /// Pending approvals only.
+    pub approvals: BTreeMap<String, Approval>,
+    pub daemon_status: Option<DaemonStatus>,
+    pub incompatible_peers: Option<IncompatiblePeerSummary>,
+}
+
+/// How [`CoreMirror::apply`] treated an event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Applied {
+    /// Core state changed.
+    Core,
+    /// Belongs to data loaded on demand (chat history, reports, dispatches, todos) or
+    /// invalidates such data; the caller routes it to the views that loaded it.
+    NonCore,
+    /// A transient signal carrying no entity state.
+    Signal,
+    /// Resync marker or a variant this client does not know; nothing to apply.
+    Ignored,
 }
 
 impl CoreMirror {
@@ -491,11 +509,13 @@ impl CoreMirror {
         self.workspaces = keyed(&snapshot.workspaces, |w| &w.workspace_id);
         self.panes = keyed(&snapshot.panes, |p| &p.pane_id);
         self.teams = keyed(&snapshot.teams, |t| &t.team_id);
+        self.approvals = keyed(&snapshot.pending_approvals, |a| &a.approval_id);
+        self.daemon_status = snapshot.daemon_status.as_option().cloned();
+        self.incompatible_peers = snapshot.incompatible_peers.as_option().cloned();
     }
 
-    /// Applies one whole-entity delta. Returns the appended Team message, which belongs
-    /// to loaded chat history rather than the core state.
-    pub fn apply(&mut self, event: &Event) -> Option<TeamMessage> {
+    /// Applies one whole-entity delta to the core state.
+    pub fn apply(&mut self, event: &Event) -> Applied {
         match event {
             Event::ServerUpserted(s) => {
                 self.servers.insert(s.node_id.clone(), (**s).clone());
@@ -522,10 +542,35 @@ impl CoreMirror {
             Event::TeamRemoved(t) => {
                 self.teams.remove(&t.team_id);
             }
-            Event::TeamMessageAppended(m) => return Some((**m).clone()),
-            Event::ResyncRequired(_) => {}
+            Event::ApprovalUpserted(a) => {
+                if a.status.as_known() == Some(ApprovalStatus::APPROVAL_STATUS_PENDING) {
+                    self.approvals.insert(a.approval_id.clone(), (**a).clone());
+                } else {
+                    self.approvals.remove(&a.approval_id);
+                }
+            }
+            Event::ApprovalResolved(a) => {
+                self.approvals.remove(&a.approval_id);
+            }
+            Event::DaemonStatusUpserted(d) => self.daemon_status = Some((**d).clone()),
+            Event::IncompatiblePeersUpserted(p) => {
+                self.incompatible_peers = Some((**p).clone());
+            }
+            Event::TeamMessageAppended(_)
+            | Event::TeamReportUpserted(_)
+            | Event::DispatchUpserted(_)
+            | Event::TodoUpserted(_)
+            | Event::TodoRemoved(_)
+            | Event::Invalidated(_) => return Applied::NonCore,
+            Event::WorkspaceFilesChanged(_)
+            | Event::UpdateChecked(_)
+            | Event::UpgradeProgress(_)
+            | Event::PaneIdleWakeup(_)
+            | Event::TeamHopGuardBlocked(_)
+            | Event::ServerBootstrapProgress(_) => return Applied::Signal,
+            Event::ResyncRequired(_) => return Applied::Ignored,
         }
-        None
+        Applied::Core
     }
 }
 
