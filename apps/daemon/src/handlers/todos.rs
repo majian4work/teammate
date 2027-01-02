@@ -535,6 +535,10 @@ pub(crate) fn todo_mcp_tool_definitions() -> Vec<Value> {
                         "type": "string",
                         "description": "Optional Team alias (e.g. 'dev-win' or '@dev-win') or pane-* id."
                     },
+                    "workspace_id": {
+                        "type": "string",
+                        "description": "Optional ws-* id: only that workspace's todos (scope then defaults to 'all')."
+                    },
                     "status": { "type": "string", "enum": status_enum },
                     "include_done": { "type": "boolean", "description": "Include done todos (default false)." }
                 }
@@ -660,9 +664,17 @@ pub(crate) fn execute_todo_mcp_tool(
                 Err(e) => return bad(e),
             };
             let caller_team = caller.and_then(|p| engine.todo_caller_team(p));
+            let workspace = non_empty(args.get("workspace_id").and_then(Value::as_str));
             let scope = non_empty(args.get("scope").and_then(Value::as_str))
                 .map(str::to_ascii_lowercase)
-                .unwrap_or_else(|| if caller_team.is_some() { "team" } else { "all" }.into());
+                .unwrap_or_else(|| {
+                    if caller_team.is_some() && workspace.is_none() {
+                        "team"
+                    } else {
+                        "all"
+                    }
+                    .into()
+                });
             let mut filter = TodoFilter {
                 status,
                 include_done: args.get("include_done").and_then(Value::as_bool) == Some(true),
@@ -688,6 +700,9 @@ pub(crate) fn execute_todo_mcp_tool(
                 other => {
                     return bad(format!("invalid scope '{other}' (mine|team|workspace|all)"));
                 }
+            }
+            if let Some(ws) = workspace {
+                filter.workspace_id = Some(ws.to_string());
             }
             if let Some(raw) = non_empty(args.get("assignee").and_then(Value::as_str)) {
                 let (pane, label) = split_assignee(raw);
@@ -1061,6 +1076,21 @@ mod tests {
             Some("pane-x"),
         );
         assert_eq!(ids(&ws), ["d-other-team"]);
+        // An explicit workspace_id widens the default scope to `all`, even for a Team member.
+        let by_ws = call(
+            &engine,
+            "tmate_todo_list",
+            json!({"workspace_id": "ws-x"}),
+            Some("pane-lead"),
+        );
+        assert_eq!(ids(&by_ws), ["d-other-team"]);
+        let team_and_ws = call(
+            &engine,
+            "tmate_todo_list",
+            json!({"scope": "team", "workspace_id": "ws-x"}),
+            Some("pane-lead"),
+        );
+        assert!(ids(&team_and_ws).is_empty(), "{team_and_ws}");
         let only_done = call(
             &engine,
             "tmate_todo_list",

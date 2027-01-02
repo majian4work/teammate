@@ -1855,6 +1855,7 @@ fn mcp_tool_definitions() -> Value {
         }
     ]);
     if let Some(arr) = defs.as_array_mut() {
+        arr.extend(crate::handlers::team_mcp::team_mcp_tool_definitions());
         arr.extend(crate::handlers::todos::todo_mcp_tool_definitions());
     }
     defs
@@ -1868,6 +1869,11 @@ async fn execute_mcp_tool(
 ) -> (String, bool) {
     if let Some(result) =
         crate::handlers::todos::execute_todo_mcp_tool(engine, tool_name, args, caller_pane)
+    {
+        return result;
+    }
+    if let Some(result) =
+        crate::handlers::team_mcp::execute_team_mcp_tool(engine, tool_name, args, caller_pane)
     {
         return result;
     }
@@ -3335,8 +3341,11 @@ mod tests {
             .collect();
         assert!(names.contains(&"tmate_open_pane"));
         assert!(names.contains(&"tmate_list_servers"));
-        for todo_tool in crate::handlers::todos::TODO_MCP_TOOLS {
-            assert!(names.contains(&todo_tool), "{todo_tool} missing");
+        for tool in crate::handlers::todos::TODO_MCP_TOOLS
+            .into_iter()
+            .chain(crate::handlers::team_mcp::TEAM_MCP_TOOLS)
+        {
+            assert!(names.contains(&tool), "{tool} missing");
         }
         assert!(names.contains(&"tmate_dispatch_pane"));
         assert!(names.contains(&"tmate_await_dispatch"));
@@ -3344,6 +3353,29 @@ mod tests {
         assert!(names.contains(&"tmate_cancel_dispatch"));
         assert!(names.contains(&"tmate_await_children"));
         assert!(names.contains(&"tmate_list_children"));
+    }
+
+    #[test]
+    fn every_mcp_tool_named_by_the_bundled_collab_skill_exists() {
+        let defs = mcp_tool_definitions();
+        let names: Vec<&str> = defs
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|item| item.get("name").and_then(Value::as_str))
+            .collect();
+        let skill = tmate_agent_adapters::skills::BUNDLED_SKILLS
+            .iter()
+            .find(|s| s.name == "teammate")
+            .expect("bundled collab skill");
+        let mut mentioned = 0;
+        for (start, _) in skill.content.match_indices("`tmate_") {
+            let rest = &skill.content[start + 1..];
+            let tool = &rest[..rest.find('`').unwrap()];
+            assert!(names.contains(&tool), "skill names unknown MCP tool {tool}");
+            mentioned += 1;
+        }
+        assert!(mentioned >= 10, "only {mentioned} tools mentioned");
     }
 
     #[test]

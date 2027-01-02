@@ -6,8 +6,9 @@ description: How to work with Teammate and other agents from inside a Teammate p
 # Working Inside Teammate
 
 You are running in a **Teammate pane**. Teammate connects panes on this machine and on remote
-Mesh servers, and gives you a `teammate` MCP server with the tools below. Prefer these tools
-over guessing shell commands; every tool works across machines.
+Mesh servers, and gives you a `teammate` MCP server with the tools below. Always use these
+tools for collaboration — do not fall back to the `tmate` CLI (`tmate team ...`, `tmate todo ...`)
+or guessed shell commands; every tool works across machines.
 
 ## 1. Know Where You Are
 
@@ -24,6 +25,8 @@ over guessing shell commands; every tool works across machines.
 | Which machines are online, their OS and agents | `tmate_list_servers` |
 | Which panes exist and their addresses/status | `tmate_list_panes` |
 | What another pane printed recently | `tmate_read_pane` |
+| Which Teams exist and their members (alias, `pane-*`, address) | `tmate_team_list` |
+| Recent Team Chat history | `tmate_team_messages` |
 
 ## 3. Hand Work to Another Pane
 
@@ -44,13 +47,15 @@ over guessing shell commands; every tool works across machines.
   it as hidden context on their next turn. Set `dispatch=true` only to deliberately hand a
   mentioned member a tracked terminal prompt.
 - `tmate_team_inbox` takes reports addressed to you (optionally waiting for the next one).
+- `tmate_team_messages` reads the Team's recent history (oldest first, `limit` up to 100); pass
+  the returned `next_before_ms` as `before_ms` to page further back.
 - Keep reports short: result first, then commit/branch or artifact, tests run, anything not
   verified. Do not mention another agent again without a new concrete question or artifact —
   that is how reply loops start.
 
 ## 5. Shared Todos
 
-- Check `tmate_todo_list` before starting; add items with `tmate_todo_add` (one short line,
+- Check `tmate_todo_list` before starting (filter by `workspace_id` or `status` as needed); add items with `tmate_todo_add` (one short line,
   assigned by Team alias).
 - Keep status honest with `tmate_todo_update`: `in_progress` when you start, `blocked` with a
   note when stuck, `done` when finished. Prefer `done` over `tmate_todo_delete`.
