@@ -28,6 +28,11 @@ Models are a recommendation; the invariant is **reviewer model ≠ implementer m
    goal, constraints, files likely touched, acceptance tests, and which machine must verify.
 2. **Dispatch** to the implementer that owns the platform (Windows-only → Windows implementer; Linux-only and
    platform-agnostic → Linux implementer). One item per dispatch; one commit per item.
+   - **Context hygiene (`/clear` on task boundary)**: Implementers and reviewers work from self-contained briefs and
+     should not accumulate unrelated history across tasks. Send `/clear` to an implementer **before** dispatching a new,
+     unrelated item (keep context across review-fix rounds of the **same** item). Send `/clear` to the reviewer before
+     starting a fresh independent review. At release/milestone boundaries, also clean up merged worktrees and reset
+     worker panes.
 3. **Review**: fetch the implementer's commit, run the reviewer on the diff; add the second round when the change touches
    concurrency, protocol, storage, upgrade, or security. Send findings back; repeat until clean.
 4. **Cross-platform gate**: the other platform's implementer runs clippy + tests on the same commit before push
